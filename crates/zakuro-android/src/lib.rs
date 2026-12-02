@@ -3,6 +3,8 @@
 mod archive;
 #[cfg(any(target_os = "android", test))]
 mod logo;
+#[cfg(any(target_os = "android", test))]
+mod cart_art;
 #[cfg(target_os = "android")]
 mod audio;
 // The desktop frontend's managed queue and time stretcher, shared by path (no cpal in it).

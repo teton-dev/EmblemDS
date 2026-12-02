@@ -31,8 +31,16 @@ build recipe at <https://github.com/termux/termux-packages/tree/master/packages/
 
 Each Rust crate ExaltDS links keeps its own license; `Cargo.lock` lists them.
 
-Fire Emblem is a trademark of Nintendo. ExaltDS is not affiliated with Nintendo or Intelligent
-Systems.
+The game picker's cartridge is based on "3DS Cartridge"
+(<https://sketchfab.com/3d-models/3ds-cartridge-e075af04a56f4d31bbd7d92365f1d8fc>) by SGLilac
+(<https://sketchfab.com/SGLilac>), licensed under CC BY 4.0
+(<http://creativecommons.org/licenses/by/4.0/>). Changed: converted to a mesh by
+`android/exalt/cart3ds.py`, and the model's sample label and back stamp are painted over; each game's
+label is drawn from the player's own copy of the game. `assets/licenses/3DS-CARTRIDGE-MODEL.txt`
+repeats this credit.
+
+Fire Emblem is a trademark of Nintendo. EmblemDS (formerly ExaltDS) is not affiliated with Nintendo or
+Intelligent Systems.
 
 
 FFmpeg is under the LGPL: its libraries are shipped as their own shared libraries, built unmodified

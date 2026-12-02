@@ -55,19 +55,31 @@ public final class Game extends NativeActivity {
         try { GameSettings.load(this,id).apply(next,GameImport.active(this,id)); pendingRestart=next; finish(); }
         catch(Exception e) { showNativeMessage(e.getMessage()); nativeCommand(RESUME); }
     }
-    /** ExaltDS: leaves the game for the start screen (Set up the game again…, saves), which otherwise only shows after a failed start. */
-    private boolean pendingHome;
+    /**
+     * EmblemDS: what opens once the game has closed: this game's page (ExaltHome: set it up again, saves) or the game
+     * picker (GamePicker: switch or add a game). Null: nothing.
+     */
+    private android.content.Intent pendingHome;
     void confirmHome() {
         confirmHome("Set up the game again?", "The game closes and the setup screen opens. Unsaved progress is lost; in-game saves, save states, mods and textures are kept.");
     }
-    /** Closes the game for the start screen, after asking: title and message say why. */
+    /** Closes the game for its start screen, after asking: title and message say why. */
     void confirmHome(String title, String message) {
+        confirmLeave(title, message, new android.content.Intent(getApplicationContext(), ExaltHome.class)
+                .putExtra("home", true).putExtra(ExaltHome.EXTRA_GAME, getIntent().getStringExtra("game_id")));
+    }
+    /** Closes the game for the game picker, after warning that unsaved progress is lost. */
+    void confirmPicker() {
+        confirmLeave("Switch or add a game?", "The game closes and the game picker opens. Unsaved progress will be lost; in-game saves, save states, mods and textures are kept.",
+                new android.content.Intent(getApplicationContext(), GamePicker.class).putExtra(GamePicker.EXTRA_CHOOSE, true));
+    }
+    private void confirmLeave(String title, String message, android.content.Intent next) {
         confirm(new AlertDialog.Builder(this,palette.dialogTheme()).setTitle(title).setMessage(message)
-                .setPositiveButton("Continue",(d,w) -> { pendingHome=true; finish(); }).setNegativeButton("Cancel",null)
-                .setOnDismissListener(d -> { if (!pendingHome) nativeCommand(RESUME); }));
+                .setPositiveButton("Continue",(d,w) -> { pendingHome=next; finish(); }).setNegativeButton("Cancel",null)
+                .setOnDismissListener(d -> { if (pendingHome == null) nativeCommand(RESUME); }));
     }
     void confirmQuit() {
-        confirm(new AlertDialog.Builder(this,palette.dialogTheme()).setTitle("Quit ExaltDS?").setMessage("Unsaved progress is lost. In-game saves and save states are kept.")
+        confirm(new AlertDialog.Builder(this,palette.dialogTheme()).setTitle("Quit EmblemDS?").setMessage("Unsaved progress is lost. In-game saves and save states are kept.")
                 .setPositiveButton("Quit",(d,w) -> { nativeCommand(EXIT); finishAndRemoveTask(); }).setNegativeButton("Cancel",null)
                 .setOnDismissListener(d -> nativeCommand(RESUME)));
     }
@@ -570,6 +582,7 @@ public final class Game extends NativeActivity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         exalt=Exalt.is(this);
+        if (exalt) GamePicker.setRunningGame(this, getIntent().getStringExtra("game_id")); // the picker warns before ending it
         palette=new Palette(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         fullscreen();
@@ -586,8 +599,8 @@ public final class Game extends NativeActivity {
             if (isFinishing() || isDestroyed() || errorDialog != null) return;
             runtimeError = message == null || message.trim().isEmpty()
                     ? "The game could not start. Please check the imported build." : message;
-            // ExaltDS starts straight into the game; after a failure its home screen shows instead, to fix the files
-            if (exalt) Exalt.prefs(this).edit().putBoolean("launch_failed", true).commit();
+            // EmblemDS starts straight into the game; after a failure the game's own page shows instead, to fix the files
+            if (exalt) EmblemGames.setLaunchFailed(this, getIntent().getStringExtra("game_id"), true);
             errorDialog = new AlertDialog.Builder(this, palette.dialogTheme())
                     .setTitle("Game stopped")
                     .setMessage(runtimeError)
@@ -647,14 +660,14 @@ public final class Game extends NativeActivity {
         if (errorDialog != null) { errorDialog.dismiss(); errorDialog = null; }
         // NativeActivity unload joins android_main; only then may a new native session start.
         super.onDestroy();
+        if (exalt && java.util.Objects.equals(GamePicker.runningGame(this), getIntent().getStringExtra("game_id"))) GamePicker.setRunningGame(this, null);
         if (saveGuard != null) {
             try { saveGuard.close(); } catch (java.io.IOException e) { android.util.Log.w("Zakuro", "Closing save lock", e); }
             saveGuard = null;
         }
-        if (pendingHome) {
-            pendingHome = false;
-            android.content.Intent home = new android.content.Intent(getApplicationContext(), ExaltHome.class)
-                    .putExtra("home", true).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (pendingHome != null) {
+            android.content.Intent home = pendingHome.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            pendingHome = null;
             android.content.Context application = getApplicationContext();
             new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> application.startActivity(home));
         }

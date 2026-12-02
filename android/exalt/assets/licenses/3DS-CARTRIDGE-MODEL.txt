@@ -1,0 +1,13 @@
+Model Information:
+* title:	3DS Cartridge
+* source:	https://sketchfab.com/3d-models/3ds-cartridge-e075af04a56f4d31bbd7d92365f1d8fc
+* author:	SGLilac (https://sketchfab.com/SGLilac)
+
+Model License:
+* license type:	CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)
+* requirements:	Author must be credited. Commercial use is allowed.
+
+If you use this 3D model in your project be sure to copy paste this credit wherever you share it:
+This work is based on "3DS Cartridge" (https://sketchfab.com/3d-models/3ds-cartridge-e075af04a56f4d31bbd7d92365f1d8fc) by SGLilac (https://sketchfab.com/SGLilac) licensed under CC-BY-4.0 (http://creativecommons.org/licenses/by/4.0/)
+
+Changed for EmblemDS: the sample label and the code on the back are painted over; the game picker draws each game's own label (its icon and banner, read from the player's copy) and code there.

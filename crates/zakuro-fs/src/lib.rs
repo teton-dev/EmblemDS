@@ -13,6 +13,7 @@ pub mod patch;
 mod reader;
 pub mod romfs;
 pub mod romfs_build;
+pub mod smdh;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 

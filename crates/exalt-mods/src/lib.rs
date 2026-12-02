@@ -11,11 +11,42 @@ pub mod naga;
 pub const USA: u64 = 0x0004_0000_000A_0500;
 pub const EUR: u64 = 0x0004_0000_0009_F100;
 
-/// ExaltDS's game-code overrides for the USA release, compiled into title.so with the game's own
-/// code (3dsrecomp's overrides): Recall Fate in the battle map menu, the feet ground hook, and the
-/// SpotPass bonuses on by default.
-pub const OVERRIDES: &[(&str, &str)] = &[
+/// Fire Emblem Echoes: Shadows of Valentia, USA (CTR-P-AJJE)
+pub const ECHOES_USA: u64 = 0x0004_0000_001B_4000;
+
+/// ExaltDS's game-code overrides for Awakening's USA release, compiled into title.so with the
+/// game's own code (3dsrecomp's overrides): Recall Fate in the battle map menu, the feet ground
+/// hook, and the SpotPass bonuses on by default.
+const AWAKENING_USA_OVERRIDES: &[(&str, &str)] = &[
     ("recall_fate.c", include_str!("../overrides/recall_fate.c")),
     ("feet.c", include_str!("../overrides/feet.c")),
     ("bonus_box.c", include_str!("../overrides/bonus_box.c")),
 ];
+
+/// The game-code overrides for a title. 3dsrecomp replaces functions by address with no check of
+/// the title, so each set belongs to one release only and every other title gets none.
+pub fn overrides(program_id: u64) -> &'static [(&'static str, &'static str)] {
+    match program_id {
+        USA => AWAKENING_USA_OVERRIDES,
+        _ => &[],
+    }
+}
+
+/// Whether the Awakening layers (the feet models, Naga's Tear) are made for this title.
+pub fn awakening_layers(program_id: u64) -> bool {
+    program_id == USA
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_awakening_usa_gets_its_overrides() {
+        assert_eq!(overrides(USA).len(), 3);
+        assert!(overrides(ECHOES_USA).is_empty());
+        assert!(overrides(EUR).is_empty());
+        assert!(awakening_layers(USA));
+        assert!(!awakening_layers(ECHOES_USA));
+    }
+}

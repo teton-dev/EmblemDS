@@ -45,7 +45,7 @@ final class ModLayout {
     /** The game's region as the names mods use for it in file names. */
     private static String[] regionNames(String titleId) {
         switch (titleId.toUpperCase(Locale.ROOT)) {
-            case "00040000000A0500": return new String[]{"na", "us", "usa"};
+            case "00040000000A0500": case "00040000001B4000": return new String[]{"na", "us", "usa"};
             case "000400000009F100": return new String[]{"eu", "pal", "eur"};
             default: return new String[]{"jp", "jpn"};
         }

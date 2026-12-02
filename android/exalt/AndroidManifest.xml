@@ -1,5 +1,7 @@
-<!-- ExaltDS: the Zakuroishi app built as its own package for Fire Emblem Awakening (classes stay in io.github.zakuro.android,
-     so the native bridge's JNI names are shared). The launcher starts straight into the game; the sidebar holds the rest. -->
+<!-- EmblemDS (formerly ExaltDS): the Zakuroishi app built as its own package for the 3DS Fire Emblem games (classes stay in
+     io.github.zakuro.android, so the native bridge's JNI names are shared). The package name stays io.github.exaltds so
+     that installs of ExaltDS update in place with their saves. The launcher is the game picker, which starts straight into
+     the game when only one is set up; the sidebar holds the rest. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.exaltds" android:versionCode="7" android:versionName="0.1.6">
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35" />
     <!-- update checks against GitHub and opt-in diagnostics; installing an update the player accepted -->
@@ -10,14 +12,15 @@
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00403000" android:required="true" />
-    <application android:label="ExaltDS" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:allowBackup="false" android:extractNativeLibs="true" android:isGame="true" android:theme="@style/Theme.ExaltDS" android:hasCode="true">
+    <application android:label="EmblemDS" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:allowBackup="false" android:extractNativeLibs="true" android:isGame="true" android:theme="@style/Theme.ExaltDS" android:hasCode="true">
         <profileable android:shell="true" />
-        <activity android:name="io.github.zakuro.android.ExaltHome" android:exported="true" android:screenOrientation="sensorLandscape">
+        <activity android:name="io.github.zakuro.android.GamePicker" android:exported="true" android:launchMode="singleTask" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name="io.github.zakuro.android.ExaltHome" android:exported="false" android:screenOrientation="sensorLandscape" />
         <provider android:name="io.github.zakuro.android.SavesProvider" android:authorities="io.github.exaltds.saves" android:exported="true" android:grantUriPermissions="true" android:permission="android.permission.MANAGE_DOCUMENTS">
             <intent-filter><action android:name="android.content.action.DOCUMENTS_PROVIDER" /></intent-filter>
         </provider>

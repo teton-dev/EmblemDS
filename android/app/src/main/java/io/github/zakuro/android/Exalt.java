@@ -41,11 +41,6 @@ final class Exalt {
     /** 0 off, 1 FPS, 2 FPS and frame times with a graph, 3 adds the CPU and GPU temperatures. */
     static int perfLevel(Context c) { return Math.max(0, Math.min(3, prefs(c).getInt("perf_level", 0))); }
 
-    /** The one imported game (ExaltDS holds just Awakening), or null before setup. */
-    static String gameId(Context c) {
-        SortedSet<String> ids = GameImport.importedIds(c.getFilesDir());
-        return ids.isEmpty() ? null : ids.first();
-    }
 
     // ---- mod layers ----
 

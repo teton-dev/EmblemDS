@@ -17,10 +17,11 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 /**
- * ExaltDS's setup from the player's own files: Fire Emblem Awakening (US) as a decrypted .3ds/.cci/.cia and, optionally,
- * its DLC .cia. The files are copied into the app; the native side (crates/zakuro-android/src/setup.rs) builds the feet and
- * Naga's Tear layers from them and recompiles the game's code into title.so with the compiler the APK carries; then the
- * game is installed (GameImport.installBuilt) with its layers. Nothing of the game comes with the app.
+ * EmblemDS's setup from the player's own files: one of the games it plays (EmblemGames) as a decrypted .3ds/.cci/.cia
+ * and, optionally, its DLC .cia. The files are copied into the app; the native side (crates/zakuro-android/src/setup.rs)
+ * says which game it is, recompiles the game's code into title.so with the compiler the APK carries and, for
+ * Awakening, builds the feet and Naga's Tear layers; then the game is installed (GameImport.installBuilt), with its
+ * layers, and its cartridge art is read for the picker. Nothing of any game comes with the app.
  */
 final class ExaltSetup {
     static { System.loadLibrary("zakuro_android"); }
@@ -30,8 +31,6 @@ final class ExaltSetup {
     private static native int[] nativeProgress();
     static native void nativeCancel();
 
-    /** Fire Emblem Awakening, US. */
-    static final String TITLE = "00040000000A0500";
     static final String FEET = "Feet", NAGA = "Naga's Tear";
     /** about what setup needs besides the game and DLC: the C (~200 MB), objects, the layers and some room */
     private static final long WORK_BYTES = 1L << 30;
@@ -115,13 +114,13 @@ final class ExaltSetup {
      * modules are staged in a folder of the build's own, so the game's live one is left alone), and the feet and Naga's
      * Tear layers into setup/layers when asked. Gives the folder of the layers.
      */
-    private static File build(Context c, File game, File setup, boolean feet, boolean naga, Ui ui) throws Exception {
+    private static File build(Context c, String id, File game, File setup, boolean feet, boolean naga, Ui ui) throws Exception {
         File kit = kit(c, ui);
         File work = new File(setup, "work"), layers = new File(setup, "layers"), data = new File(setup, "data");
         GameImport.mkdir(work); GameImport.mkdir(layers);
-        File mods = GameImport.modsDir(setup, TITLE);
+        File mods = GameImport.modsDir(setup, id);
         GameImport.mkdir(mods);
-        Exalt.stage(c, TITLE, mods, true);
+        Exalt.stage(c, id, mods, true);
 
         // progress from the native side while it builds
         String[] error = {null};
@@ -140,21 +139,21 @@ final class ExaltSetup {
     }
 
     /** After a build was installed: the mods' romfs and code go into the new game folder, and the library matches them. */
-    private static void finish(Context c) throws Exception {
-        Exalt.apply(c, TITLE, true);
-        Exalt.markCodeBuilt(c, TITLE);
+    private static void finish(Context c, String id) throws Exception {
+        Exalt.apply(c, id, true);
+        Exalt.markCodeBuilt(c, id);
     }
 
     /**
      * Builds the game's code again from the mods switched on now (Exalt.codePending says when that is due), keeping the
      * game, its DLC, saves and settings. Blocking: a worker thread.
      */
-    static void rebuild(Context c, Ui ui) throws Exception {
+    static void rebuild(Context c, String id, Ui ui) throws Exception {
         File setup = new File(c.getFilesDir(), "setup");
         GameImport.remove(setup);
         GameImport.mkdir(setup);
         try {
-            File version = GameImport.active(c, TITLE);
+            File version = GameImport.active(c, id);
             File rom = new File(version, "game/game.3ds"), dlc = new File(version, "dlc/dlc.cia");
             if (!rom.isFile()) throw new IOException("The game's file is missing. Set the game up again.");
             long free = new StatFs(c.getFilesDir().getAbsolutePath()).getAvailableBytes();
@@ -164,10 +163,10 @@ final class ExaltSetup {
             link(rom, romFile);
             if (dlcFile != null) link(dlc, dlcFile);
             ui.say("Checking the mods…");
-            build(c, romFile, setup, false, false, ui);
+            build(c, id, romFile, setup, false, false, ui);
             ui.say("Installing…");
-            GameImport.installBuilt(c, TITLE, "Fire Emblem Awakening", romFile, new File(setup, "work/title.so"), dlcFile);
-            finish(c);
+            GameImport.installBuilt(c, id, EmblemGames.entry(id).name, romFile, new File(setup, "work/title.so"), dlcFile);
+            finish(c, id);
         } finally {
             GameImport.remove(setup);
         }
@@ -178,7 +177,10 @@ final class ExaltSetup {
         catch (IOException | UnsupportedOperationException e) { Files.copy(from.toPath(), to.toPath()); }
     }
 
-    /** Sets the game up; gives the title ID. Blocking: a worker thread. naga: switch Naga's Tear on. */
+    /**
+     * Sets up whichever supported game the file is; gives its title ID. Blocking: a worker thread. naga: switch
+     * Naga's Tear on (Awakening only; the other games have none of EmblemDS's Awakening mods).
+     */
     static String run(Context c, Uri rom, Uri dlc, boolean naga, Ui ui) throws Exception {
         File setup = new File(c.getFilesDir(), "setup");
         GameImport.remove(setup);
@@ -191,25 +193,34 @@ final class ExaltSetup {
             copy(c, rom, romFile, "game", ui);
             if (dlc != null) copy(c, dlc, dlcFile, "DLC", ui);
             ui.say("Checking the game…");
-            String problem = nativeInspect(romFile.getAbsolutePath(), dlcFile == null ? "" : dlcFile.getAbsolutePath());
-            if (problem != null) throw new IOException(problem);
-            File built = build(c, romFile, setup, true, naga, ui);
+            // the title ID when the files can be used, else why not
+            String answer = nativeInspect(romFile.getAbsolutePath(), dlcFile == null ? "" : dlcFile.getAbsolutePath());
+            if (answer == null || !answer.matches("[0-9A-F]{16}")) throw new IOException(answer == null ? "The game file can't be checked." : answer);
+            String id = answer;
+            EmblemGames.Entry game = EmblemGames.entry(id);
+            boolean awakening = game.awakeningMods;
+            ui.say("This is " + game.name + ".");
+            File built = build(c, id, romFile, setup, awakening, awakening && naga, ui);
             ui.say("Installing…");
-            GameImport.installBuilt(c, TITLE, "Fire Emblem Awakening", romFile, new File(setup, "work/title.so"), dlcFile);
-            // the layers: the feet on, Naga's Tear as chosen
-            File home = Exalt.layers(c, TITLE);
-            GameImport.mkdir(home);
-            for (Exalt.Layer l : Exalt.list(c, TITLE)) if (l.feet() || l.naga()) Exalt.delete(c, TITLE, l.name);
-            for (String name : new String[]{FEET, NAGA}) {
-                File layer = new File(built, name);
-                if (layer.isDirectory()) Files.move(layer.toPath(), new File(home, name).toPath());
+            GameImport.installBuilt(c, id, game.name, romFile, new File(setup, "work/title.so"), dlcFile);
+            if (awakening) {
+                // the layers: the feet on, Naga's Tear as chosen
+                File home = Exalt.layers(c, id);
+                GameImport.mkdir(home);
+                for (Exalt.Layer l : Exalt.list(c, id)) if (l.feet() || l.naga()) Exalt.delete(c, id, l.name);
+                for (String name : new String[]{FEET, NAGA}) {
+                    File layer = new File(built, name);
+                    if (layer.isDirectory()) Files.move(layer.toPath(), new File(home, name).toPath());
+                }
+                Exalt.setOn(c, id, FEET, true);
+                Exalt.setOn(c, id, NAGA, naga);
             }
-            Exalt.setOn(c, TITLE, FEET, true);
-            Exalt.setOn(c, TITLE, NAGA, naga);
-            finish(c);
-            Exalt.firstSetup(c, TITLE);
-            Exalt.prefs(c).edit().putBoolean("launch_failed", false).commit();
-            return TITLE;
+            finish(c, id);
+            if (awakening) Exalt.firstSetup(c, id);
+            CartArt.refresh(c, id);
+            EmblemGames.setLaunchFailed(c, id, false);
+            EmblemGames.setCurrent(c, id);
+            return id;
         } finally {
             GameImport.remove(setup);
         }

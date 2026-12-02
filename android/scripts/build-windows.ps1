@@ -37,7 +37,7 @@ New-Item -ItemType Directory -Force "$work/classes", "$work/dex", "$work/lib/arm
 $log = Join-Path $out "build-$run.log"
 $apk = Join-Path $out ($(if ($Flavor -eq 'exalt') { 'exaltds' } else { 'zakuro-android-test' }) + "-$run.apk")
 $package = if ($Flavor -eq 'exalt') { 'io.github.exaltds' } else { 'io.github.zakuro.android' }
-$launcherActivity = if ($Flavor -eq 'exalt') { 'io.github.zakuro.android.ExaltHome' } else { 'io.github.zakuro.android.Launcher' }
+$launcherActivity = if ($Flavor -eq 'exalt') { 'io.github.zakuro.android.GamePicker' } else { 'io.github.zakuro.android.Launcher' }
 $appDir = if ($Flavor -eq 'exalt') { 'android/exalt' } else { 'android/app/src/main' }
 function Invoke-Tool([string]$Exe, [string[]]$Arguments) {
     # Windows PowerShell 5.1 turns native stderr into terminating errors under Stop;
@@ -144,6 +144,10 @@ try {
         Copy-Item -LiteralPath "$work/kit/assets/clang-kit.zip" -Destination "$work/assets/clang-kit.zip"
         Copy-Item -LiteralPath "$work/kit/assets/licenses/LLVM.txt" -Destination "$work/assets/licenses/LLVM.txt"
         Copy-Item -LiteralPath "$repo/crates/exalt-mods/NOTICE.md" -Destination "$work/assets/licenses/EXALT-MODS.txt"
+        # the game picker's 3DS cartridge (android/exalt/cart3ds.py; CC BY 4.0, credited in the license file)
+        New-Item -ItemType Directory -Force "$work/assets/cart" | Out-Null
+        foreach ($cart in @('cart3ds.mesh','body.png')) { Copy-Item -LiteralPath "$repo/android/exalt/assets/cart/$cart" -Destination "$work/assets/cart/$cart" }
+        Copy-Item -LiteralPath "$repo/android/exalt/assets/licenses/3DS-CARTRIDGE-MODEL.txt" -Destination "$work/assets/licenses/3DS-CARTRIDGE-MODEL.txt"
     }
     Invoke-Tool "$JavaHome/bin/jar.exe" @('--update','--file',"$work/unsigned.apk",'--no-manifest',
         '--no-compress','-C',"$work/dex",'classes.dex','-C',$work,'lib','-C',$work,'assets')
@@ -212,7 +216,7 @@ try {
         if ('lib/arm64-v8a/libzakuro_android.so' -notin $entries) { throw 'Native library missing' }
         $allowedAssets = @('assets/licenses/ADRENOTOOLS.txt','assets/licenses/LINKERNSBYPASS.txt','assets/licenses/LSFG.txt','assets/licenses/ZAKURO.txt')
         # ExaltDS's compiler kit (headers and runtime only: no game data)
-        if ($Flavor -eq 'exalt') { $allowedAssets += @('assets/clang-kit.zip','assets/licenses/LLVM.txt','assets/licenses/EXALT-MODS.txt') }
+        if ($Flavor -eq 'exalt') { $allowedAssets += @('assets/clang-kit.zip','assets/licenses/LLVM.txt','assets/licenses/EXALT-MODS.txt','assets/cart/cart3ds.mesh','assets/cart/body.png','assets/licenses/3DS-CARTRIDGE-MODEL.txt') }
         if ($FFmpeg) {
             $allowedAssets += 'assets/licenses/FFMPEG.txt'
             foreach ($library in @('libexalt_ffmpeg.so','libavutil.so','libswscale.so','libavcodec.so','libavformat.so','libavfilter.so')) {

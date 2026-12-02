@@ -95,10 +95,10 @@ final class Sidebar {
             game.runOnUiThread(() -> {
                 if (failed != null) { toast("Could not check: " + failed); return; }
                 String current = ExaltUpdater.currentVersion(game);
-                if (!ExaltUpdater.newer(release.tag, current)) { toast("ExaltDS " + current + " is the latest version."); return; }
+                if (!ExaltUpdater.newer(release.tag, current)) { toast("EmblemDS " + current + " is the latest version."); return; }
                 String notes = release.notes == null ? "" : release.notes.trim();
                 if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
-                AlertDialog d = new AlertDialog.Builder(ui(), game.palette().dialogTheme()).setTitle("ExaltDS " + release.tag + " is available")
+                AlertDialog d = new AlertDialog.Builder(ui(), game.palette().dialogTheme()).setTitle("EmblemDS " + release.tag + " is available")
                         .setMessage((notes.isEmpty() ? "" : notes + "\n\n") + String.format(Locale.ROOT, "Download %.0f MB and install it? Your game, saves and settings stay.", release.size / 1048576.0))
                         .setPositiveButton("Update", (x, w) -> update(release)).setNegativeButton("Not now", null).create();
                 show(d); game.palette().dialog(d, false);
@@ -108,14 +108,14 @@ final class Sidebar {
 
     private void update(ExaltUpdater.Release release) {
         if (!ExaltUpdater.canInstall(game)) {
-            toast("Allow ExaltDS to install apps, then choose Check for updates again.");
+            toast("Allow EmblemDS to install apps, then choose Check for updates again.");
             ExaltUpdater.openInstallSettings(game);
             return;
         }
         new Thread(() -> {
             try {
                 java.io.File apk = ExaltUpdater.download(game, release, m -> game.runOnUiThread(() -> toast(m)));
-                game.runOnUiThread(() -> toast("Installing " + release.tag + "… ExaltDS closes when it is done."));
+                game.runOnUiThread(() -> toast("Installing " + release.tag + "… EmblemDS closes when it is done."));
                 ExaltUpdater.install(game, apk, error -> game.runOnUiThread(() -> { if (error != null) toast("The update was not installed: " + error); }));
             } catch (Exception e) {
                 game.runOnUiThread(() -> toast("The update failed: " + e.getMessage()));
@@ -343,14 +343,16 @@ final class Sidebar {
         panel.setClickable(true);
         root.addView(panel, new FrameLayout.LayoutParams(panelWidth(), -1, Gravity.START));
 
-        TextView title = text("ExaltDS", 22, Exalt.INK);
+        TextView title = text("EmblemDS", 22, Exalt.INK);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         String version = "";
         try { version = "  v" + game.getPackageManager().getPackageInfo(game.getPackageName(), 0).versionName; } catch (Exception ignored) { }
-        android.text.SpannableString ss = new android.text.SpannableString("ExaltDS" + version);
-        ss.setSpan(new android.text.style.RelativeSizeSpan(0.55f), 7, ss.length(), 0);
-        ss.setSpan(new android.text.style.ForegroundColorSpan(Exalt.MUTED), 7, ss.length(), 0);
-        ss.setSpan(new android.text.style.StyleSpan(Typeface.NORMAL), 7, ss.length(), 0);
+        String name = "EmblemDS";
+        android.text.SpannableString ss = new android.text.SpannableString(name + version);
+        // the version after the name, small and muted
+        ss.setSpan(new android.text.style.RelativeSizeSpan(0.55f), name.length(), ss.length(), 0);
+        ss.setSpan(new android.text.style.ForegroundColorSpan(Exalt.MUTED), name.length(), ss.length(), 0);
+        ss.setSpan(new android.text.style.StyleSpan(Typeface.NORMAL), name.length(), ss.length(), 0);
         title.setText(ss);
         title.setPadding(0, 0, 0, 0);
         // the game's wordmark on the right, beside the X (read from the game's own file; absent until it is read, or where it can't be)
@@ -380,7 +382,9 @@ final class Sidebar {
         header.addView(x, xp);
         panel.addView(header, new LinearLayout.LayoutParams(-1, -2));
         new Thread(() -> {
-            android.graphics.Bitmap mark = Logo.load(game, id);
+            android.graphics.Bitmap found = EmblemGames.isAwakening(id) ? Logo.load(game, id) : CartArt.banner(game, id);
+            // an opaque banner picture (no logo in the banner) is no wordmark: the name alone then
+            android.graphics.Bitmap mark = found != null && found.hasAlpha() ? found : null;
             if (mark != null) game.runOnUiThread(() -> { logo.setImageBitmap(mark); logo.setVisibility(View.VISIBLE); });
         }, "exalt-logo").start();
         View accent = new View(game);
@@ -440,12 +444,14 @@ final class Sidebar {
         main.addView(divider());
 
         main.addView(label("Takes effect after Apply and restart"));
+        // EmblemDS's own Awakening options (its enhancements, overrides and layers are at Awakening's addresses)
+        boolean awakening = EmblemGames.isAwakening(id);
         Button combat = row("", null);
         combat.setText("Combat: " + COMBAT[Exalt.combat(s)] + "  ▾");
         combat.setOnClickListener(v -> choose("Combat", COMBAT, Exalt.combat(s), i -> {
             Exalt.setCombat(s, i); save(); combat.setText("Combat: " + COMBAT[i] + "  ▾");
         }));
-        main.addView(combat);
+        if (awakening) main.addView(combat);
         String[] scales = {"1× (native)", "2×", "3×", "4×"};
         Button res = row("", null);
         res.setText("Resolution: " + scales[s.resolution - 1] + "  ▾");
@@ -453,14 +459,14 @@ final class Sidebar {
             s.resolution = i + 1; save(); res.setText("Resolution: " + scales[i] + "  ▾");
         }));
         main.addView(res);
-        main.addView(check("16:9 widescreen", Exalt.wide(s), on -> { Exalt.setWide(s, on); save(); }));
+        if (awakening) main.addView(check("16:9 widescreen", Exalt.wide(s), on -> { Exalt.setWide(s, on); save(); }));
         Exalt.Layer feet = Exalt.feet(game, id);
         CheckBox feetBox = check("Feet on the ground (feet mod)", feet != null && feet.on, on -> {
             Exalt.Layer f = Exalt.feet(game, id);
             if (f != null) { Exalt.setOn(game, id, f.name, on); modsChanged = true; refreshApply(); }
         });
         if (feet == null) { feetBox.setEnabled(false); feetBox.setAlpha(0.45f); feetBox.setText("Feet mod: import it in Mods / textures"); }
-        main.addView(feetBox);
+        if (awakening) main.addView(feetBox);
         // Naga's Tear: offers the relic to campaigns that don't have it yet (Robin and Chrom's scene on the world map).
         // A campaign that has it keeps it in its save; turning this off only stops offering it.
         Exalt.Layer naga = Exalt.naga(game, id);
@@ -470,10 +476,10 @@ final class Sidebar {
             if (on) notice("Naga's Tear", NAGA_NOTICE);
         });
         if (naga == null) { nagaBox.setEnabled(false); nagaBox.setAlpha(0.45f); nagaBox.setText("Naga's Tear: set it up from the start page"); }
-        main.addView(nagaBox);
+        if (awakening) main.addView(nagaBox);
         // SpotPass bonuses (exalt-mods' bonus_box.c): Nintendo's servers are gone, so the Bonus Box gets everything they
         // delivered. A save keeps what it received when this goes off.
-        main.addView(check("Unlock bonus box content", s.flag("bonus_box"), on -> { s.values.put("bonus_box", on); save(); }));
+        if (awakening) main.addView(check("Unlock bonus box content", s.flag("bonus_box"), on -> { s.values.put("bonus_box", on); save(); }));
         boolean pack = hasPack();
         CheckBox hd = check("HD textures", pack && s.textures, on -> { s.textures = on; save(); });
         if (!pack) { hd.setEnabled(false); hd.setAlpha(0.45f); hd.setText("HD textures: import a pack in Mods / textures"); }
@@ -495,8 +501,9 @@ final class Sidebar {
         if (ExaltUpdater.available(game)) main.addView(row("Check for updates", Glyph.Kind.UPDATE, v -> checkUpdate()));
         main.addView(divider());
         main.addView(row("Restart game", Glyph.Kind.RESTART, v -> { close(true); game.confirmRestart(); }));
+        main.addView(row("Switch or add game", Glyph.Kind.SWITCH, v -> { close(true); game.confirmPicker(); }));
         main.addView(row("Set up the game again", Glyph.Kind.SETUP, v -> { close(true); game.confirmHome(); }));
-        Button quit = row("Quit ExaltDS", Glyph.Kind.QUIT, v -> { close(true); game.confirmQuit(); });
+        Button quit = row("Quit EmblemDS", Glyph.Kind.QUIT, v -> { close(true); game.confirmQuit(); });
         quit.setTextColor(Exalt.DANGER);
         main.addView(quit);
     }
@@ -547,13 +554,15 @@ final class Sidebar {
         mods.addView(row("Import from ZIP", v -> pick(PICK_ZIP)));
         mods.addView(row("Import from folder", v -> pick(PICK_MOD)));
         rebuildRow = row("Rebuild for these mods (5-15 minutes)", v -> { close(true); game.confirmHome("Rebuild for these mods?",
-                "Mods that patch the game's code already work, but the patched parts run in a slower mode. Rebuilding builds them into the game's library. The game closes and the start screen opens: press Rebuild for these mods there. It takes 5 to 15 minutes; keep ExaltDS open and the device charging. Unsaved progress is lost; saves, save states, mods and textures are kept."); });
+                "Mods that patch the game's code already work, but the patched parts run in a slower mode. Rebuilding builds them into the game's library. The game closes and the start screen opens: press Rebuild for these mods there. It takes 5 to 15 minutes; keep EmblemDS open and the device charging. Unsaved progress is lost; saves, save states, mods and textures are kept."); });
         mods.addView(rebuildRow);
         mods.addView(row("Remove a mod", v -> removeMod()));
         mods.addView(row("Remove texture pack", v -> removePack()));
-        mods.addView(row("HD movies from your video", v -> pickVideo()));
-        mods.addView(row("Remove HD movies", v -> removeMovies()));
-        TextView note = text("Choose ZIPs or 7z archives as downloaded (several at once is fine) or an extracted folder. A mod holds a romfs folder (like the feet mod), code patches (ips) or modpacks; a texture pack holds PNG pictures and is added to the installed pack. HD movies: choose your own video of the game's anime movies (a disc rip or a recording); ExaltDS finds each movie in it and plays it in place of the game's. That takes a while. Changes apply after Apply and restart.", 12, Exalt.MUTED);
+        // HD movies know Awakening's movies only
+        boolean movies = EmblemGames.isAwakening(id);
+        if (movies) mods.addView(row("HD movies from your video", v -> pickVideo()));
+        if (movies) mods.addView(row("Remove HD movies", v -> removeMovies()));
+        TextView note = text("Choose ZIPs or 7z archives as downloaded (several at once is fine) or an extracted folder. A mod holds a romfs folder (like the feet mod), code patches (ips) or modpacks; a texture pack holds PNG pictures and is added to the installed pack." + (movies ? " HD movies: choose your own video of the game's anime movies (a disc rip or a recording); EmblemDS finds each movie in it and plays it in place of the game's. That takes a while." : "") + " Changes apply after Apply and restart.", 12, Exalt.MUTED);
         note.setPadding(px(20), px(8), px(20), px(12));
         mods.addView(note);
     }
@@ -653,7 +662,7 @@ final class Sidebar {
 
     private void exportSaves() {
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip").addCategory(Intent.CATEGORY_OPENABLE)
-                .putExtra(Intent.EXTRA_TITLE, "ExaltDS-saves.zip");
+                .putExtra(Intent.EXTRA_TITLE, "EmblemDS-saves.zip");
         try { launch(intent, EXPORT_SAVES); }
         catch (android.content.ActivityNotFoundException e) { toast("No file picker is available."); }
     }

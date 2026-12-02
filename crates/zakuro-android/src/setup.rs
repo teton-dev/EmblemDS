@@ -1,9 +1,10 @@
-//! ExaltDS's setup, on the device: from the player's own Fire Emblem Awakening (USA) and,
-//! optionally, its DLC, it builds the mod layers (exalt-mods: the feet models, Naga's Tear) and the
-//! game's native code: 3dsrecomp writes the game's code as C with ExaltDS's overrides (Recall
-//! Fate, the feet ground hook), and the clang the APK carries (android/exalt/clang-kit.py) compiles
-//! and links it into title.so. ExaltSetup.java copies the files in, calls these, and installs the
-//! result as the game. Nothing of the game is shipped with the app.
+//! EmblemDS's setup, on the device: from the player's own copy of one of the games it plays
+//! ([`Game`]) and, optionally, its DLC, it builds the game's native code: 3dsrecomp writes the
+//! game's code as C and the clang the APK carries (android/exalt/clang-kit.py) compiles and links
+//! it into title.so. For Fire Emblem Awakening it also builds the mod layers (exalt-mods: the feet
+//! models, Naga's Tear) and compiles in Awakening's overrides (Recall Fate, the feet ground hook,
+//! the Bonus Box); the other games get none of them. ExaltSetup.java copies the files in, calls
+//! these, and installs the result as the game. Nothing of the game is shipped with the app.
 //!
 //! The clang programs sit in the app's native library folder (the only place Android lets an app
 //! run programs from), their libraries beside them (LD_LIBRARY_PATH), and their headers and
@@ -23,8 +24,43 @@ static DONE: AtomicU32 = AtomicU32::new(0);
 static TOTAL: AtomicU32 = AtomicU32::new(0);
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
-const USA: u64 = exalt_mods::USA;
-/// clang's target: the API level ExaltDS starts at (Android 11)
+/// The games setup accepts. EmblemGames.java lists the same games with what the picker shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Game {
+    /// Fire Emblem Awakening, USA: the only one with EmblemDS's own mods.
+    Awakening,
+    /// Fire Emblem Echoes: Shadows of Valentia, USA (CTR-P-AJJE).
+    Echoes,
+    /// Fire Emblem Fates Special Edition, USA: all three paths on one card. Recognised by its
+    /// product code, CTR-P-BFZE, until a dump confirms its title ID.
+    FatesSpecial,
+}
+
+const FATES_SPECIAL_CODE: &str = "CTR-P-BFZE";
+
+impl Game {
+    fn of(title: &zakuro_fs::Title) -> Result<Game, String> {
+        match title.program_id() {
+            exalt_mods::USA => return Ok(Game::Awakening),
+            exalt_mods::ECHOES_USA => return Ok(Game::Echoes),
+            exalt_mods::EUR => return Err("This is the European release of Fire Emblem Awakening. EmblemDS supports the US release (00040000000A0500) for now.".into()),
+            _ => {}
+        }
+        if title.ncch.product_code.trim_end_matches('\0') == FATES_SPECIAL_CODE {
+            return Ok(Game::FatesSpecial);
+        }
+        Err(format!(
+            "EmblemDS doesn't support this game ({:016X}, {}). It plays the US releases of Fire Emblem Awakening, Fire Emblem Echoes: Shadows of Valentia and Fire Emblem Fates Special Edition.",
+            title.program_id(),
+            title.ncch.product_code.trim_end_matches('\0')
+        ))
+    }
+
+    /// Whether EmblemDS's Awakening layers (feet, Naga's Tear) apply; its overrides come from
+    /// exalt_mods::overrides by title.
+    fn has_awakening_mods(self) -> bool { self == Game::Awakening }
+}
+/// clang's target: the API level EmblemDS starts at (Android 11)
 const TARGET: &str = "--target=aarch64-linux-android30";
 
 fn stage(stage: u32, done: u32, total: u32) {
@@ -47,21 +83,19 @@ fn answer(env: &mut JNIEnv, text: Option<String>) -> jstring {
     }
 }
 
-/// Whether the files are a game setup can use: null when they are, else why not.
-fn inspect(rom: &Path, dlc: Option<&Path>) -> Result<(), String> {
+/// Whether the files are a game setup can use: its title ID ("%016X") when they are, else why not.
+fn inspect(rom: &Path, dlc: Option<&Path>) -> Result<String, String> {
     let title = zakuro_fs::Title::load(rom).map_err(|e| format!("The game file can't be read: {e}. It must be a decrypted .3ds, .cci or .cia."))?;
-    match title.program_id() {
-        USA => {}
-        exalt_mods::EUR => return Err("This is the European release. ExaltDS supports the US release (00040000000A0500) for now.".into()),
-        other => return Err(format!("This is not Fire Emblem Awakening (US) but title {other:016X}.")),
-    }
+    Game::of(&title)?;
+    let program_id = title.program_id();
     if let Some(dlc) = dlc {
         let dlc = zakuro_fs::Dlc::load(dlc).map_err(|e| format!("The DLC file can't be used: {e}. It must be the decrypted DLC .cia."))?;
-        if dlc.title_id & 0xFFFF_FFFF != USA & 0xFFFF_FFFF {
+        // DLC shares the game's unique ID (the low half); its high half says it is DLC
+        if dlc.title_id & 0xFFFF_FFFF != program_id & 0xFFFF_FFFF {
             return Err(format!("The DLC file is DLC for another game ({:016X}).", dlc.title_id));
         }
     }
-    Ok(())
+    Ok(format!("{program_id:016X}"))
 }
 
 #[no_mangle]
@@ -74,7 +108,8 @@ pub extern "system" fn Java_io_github_zakuro_android_ExaltSetup_nativeInspect<'a
     crate::platform::init_log();
     let (rom, dlc) = (string(&mut env, &rom), string(&mut env, &dlc));
     let result = inspect(Path::new(&rom), (!dlc.is_empty()).then(|| Path::new(&dlc)));
-    answer(&mut env, result.err())
+    // the title ID (16 hex digits) when the files can be used, else why not
+    answer(&mut env, Some(result.unwrap_or_else(|problem| problem)))
 }
 
 /// [stage, done, total]
@@ -118,7 +153,7 @@ pub extern "system" fn Java_io_github_zakuro_android_ExaltSetup_nativeBuild<'a>(
     CANCEL.store(false, Ordering::Release);
     let result = build(&rom, &work, &kit, &programs, &layers, data.as_deref(), feet != 0, naga != 0);
     if let Err(error) = &result {
-        log::error!("ExaltDS setup: {error}");
+        log::error!("EmblemDS setup: {error}");
     }
     stage(if result.is_ok() { 6 } else { 0 }, 0, 0);
     answer(&mut env, result.err())
@@ -129,15 +164,19 @@ pub extern "system" fn Java_io_github_zakuro_android_ExaltSetup_nativeBuild<'a>(
 fn build(rom: &Path, work: &Path, kit: &Path, programs: &Path, layers: &Path, data: Option<&Path>, feet: bool, naga: bool) -> Result<(), String> {
     let started = std::time::Instant::now();
     let title = zakuro_fs::Title::load(rom).map_err(|e| format!("The game file can't be read: {e}"))?;
+    let game = Game::of(&title)?;
+    if (feet || naga) && !game.has_awakening_mods() {
+        return Err(format!("The feet mod and Naga's Tear are for Fire Emblem Awakening only, not {game:?}."));
+    }
     if feet {
         stage(1, 0, 0);
         let made = exalt_mods::feet::build(&title, &layers.join("Feet"), &|done, total| stage(1, done as u32, total as u32))?;
-        log::info!("ExaltDS setup: feet for {made} bodies");
+        log::info!("EmblemDS setup: feet for {made} bodies");
     }
     if naga {
         stage(2, 0, 0);
         exalt_mods::naga::layer(&title, &layers.join("Naga's Tear"))?;
-        log::info!("ExaltDS setup: Naga's Tear layer built");
+        log::info!("EmblemDS setup: Naga's Tear layer built");
     }
     let program_id = title.program_id();
     drop(title);
@@ -145,10 +184,12 @@ fn build(rom: &Path, work: &Path, kit: &Path, programs: &Path, layers: &Path, da
         return Err("Setup was stopped.".into());
     }
 
-    // the overrides, as files 3dsrecomp reads
+    // the overrides, as files 3dsrecomp reads: each title's own (exalt_mods::overrides; only
+    // Awakening USA has any), since 3dsrecomp replaces functions by address with no title check
     let overrides = work.join("overrides");
+    let _ = std::fs::remove_dir_all(&overrides);
     std::fs::create_dir_all(&overrides).map_err(|e| e.to_string())?;
-    for (name, text) in exalt_mods::OVERRIDES {
+    for (name, text) in exalt_mods::overrides(program_id) {
         std::fs::write(overrides.join(name), text).map_err(|e| format!("{name}: {e}"))?;
     }
     let generated = work.join("generated");
@@ -171,12 +212,12 @@ fn build(rom: &Path, work: &Path, kit: &Path, programs: &Path, layers: &Path, da
     let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
     let compiler = recomp3ds::compile::Compiler::new(programs.join("libexalt-clang.so"), &flags);
     if !compiler.runs() {
-        return Err("The compiler that comes with ExaltDS does not run on this device.".into());
+        return Err("The compiler that comes with EmblemDS does not run on this device.".into());
     }
     stage(3, 0, 0);
     let changes = zakuro_core::recompile_changes::Changes::read(rom, None, program_id, data);
     if let Some(changes) = &changes {
-        log::info!("ExaltDS setup: the mods change {}", changes.describe());
+        log::info!("EmblemDS setup: the mods change {}", changes.describe());
     }
     let modules = |path: &str| changes.as_ref()?.module(path);
     let mut options = recomp3ds::build::Options {
@@ -191,12 +232,12 @@ fn build(rom: &Path, work: &Path, kit: &Path, programs: &Path, layers: &Path, da
     }
     let library = recomp3ds::build::build(rom, &options, &|event| match event {
         recomp3ds::build::Event::Generated { files, bytes, overrides } => {
-            log::info!("ExaltDS setup: game code written as C, {files} files, {} MB, {overrides} overrides", bytes >> 20);
+            log::info!("EmblemDS setup: game code written as C, {files} files, {} MB, {overrides} overrides", bytes >> 20);
             stage(4, 0, files as u32);
         }
         recomp3ds::build::Event::Compiled { done, total } => stage(if done == total { 5 } else { 4 }, done as u32, total as u32),
-        recomp3ds::build::Event::Note(note) => log::info!("ExaltDS setup: {note}"),
-        other => log::info!("ExaltDS setup: {other:?}"),
+        recomp3ds::build::Event::Note(note) => log::info!("EmblemDS setup: {note}"),
+        other => log::info!("EmblemDS setup: {other:?}"),
     })
     .map_err(|e| if e == "stopped" { "Setup was stopped.".to_owned() } else { format!("Building the game code failed: {e}") })?;
     std::fs::rename(&library, work.join("title.so"))
@@ -204,6 +245,6 @@ fn build(rom: &Path, work: &Path, kit: &Path, programs: &Path, layers: &Path, da
         .map_err(|e| format!("title.so: {e}"))?;
     // the C and the objects are big and no longer needed
     let _ = std::fs::remove_dir_all(&generated);
-    log::info!("ExaltDS setup: built in {:.0} s", started.elapsed().as_secs_f64());
+    log::info!("EmblemDS setup: built in {:.0} s", started.elapsed().as_secs_f64());
     Ok(())
 }

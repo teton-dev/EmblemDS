@@ -12,42 +12,38 @@ import android.widget.*;
 import java.util.Locale;
 
 /**
- * ExaltDS's launcher activity. Once the game is set up it starts the game straight away (the sidebar holds everything
- * else); before that, or after a failed start, it shows this page: set the game up from the player's own files
- * (ExaltSetup: the game, optional DLC, Naga's Tear), and move in-game saves in and out as Zakuroishi save ZIPs.
+ * One game's page, opened from the game picker (GamePicker) or from the game's menu: set the game up from the
+ * player's own files (ExaltSetup), or, once it is set up, play it, rebuild its code for new mods, set it up again,
+ * and move its in-game saves in and out as save ZIPs.
+ *
+ * <p>Setup is three steps on one page: the game file (any game EmblemDS plays: setup says which it is), the DLC if
+ * the player has it, and the game's options (Naga's Tear, for Awakening); then Set up, with its progress below.
  */
 public final class ExaltHome extends Activity {
+    /** The installed game's title ID; or, with none, EXTRA_ENTRY: the game to set up (EmblemGames.ALL's index). */
+    static final String EXTRA_GAME = "emblem_game", EXTRA_ENTRY = "emblem_entry";
     private static final int PICK_GAME = 1, EXPORT_SAVES = 2, RESTORE_SAVES = 3, PICK_DLC = 4;
-    private TextView status;
+    private TextView heading, status;
     private ProgressBar progress;
     private LinearLayout actions;
     private boolean busy, setupOpen;
+    /** The installed game this page is for, or null while setting one up. */
+    private String id;
+    /** The game the player came to set up (may turn out to be another: setup takes whichever the file is). */
+    private EmblemGames.Entry entry;
     private Uri game, dlc;
-    /** Naga's Tear is on unless the player unticks it */
+    /** Naga's Tear is on unless the player unticks it (Awakening). */
     private boolean naga = true;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        String id = Exalt.gameId(this);
-        boolean failed = Exalt.prefs(this).getBoolean("launch_failed", false);
-        if (state == null && id != null && !failed && !getIntent().getBooleanExtra("home", false) && !askDiagnostics()) { play(); return; }
+        EmblemGames.migrate(this);
+        id = getIntent().getStringExtra(EXTRA_GAME);
+        if (id != null && !EmblemGames.installed(this).contains(id)) id = null;
+        int index = getIntent().getIntExtra(EXTRA_ENTRY, -1);
+        entry = id != null ? EmblemGames.entry(id) : index >= 0 && index < EmblemGames.ALL.length ? EmblemGames.ALL[index] : null;
+        setupOpen = id == null;
         build();
-        if (id != null) askDiagnostics();
-    }
-
-    /** Asks once (in a build with a diagnostics server) whether to share anonymous diagnostics; true while it asks. */
-    private boolean asking;
-    private boolean askDiagnostics() {
-        if (asking || !ExaltTelemetry.available(this) || ExaltTelemetry.consent(this) != null) return asking;
-        asking = true;
-        if (actions == null) build();
-        AlertDialog d = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Share anonymous diagnostics?")
-                .setMessage(ExaltTelemetry.QUESTION).setCancelable(false)
-                .setPositiveButton("Share", (x, w) -> { ExaltTelemetry.setConsent(this, true); asking = false; })
-                .setNegativeButton("No thanks", (x, w) -> { ExaltTelemetry.setConsent(this, false); asking = false; })
-                .create();
-        d.show();
-        return true;
     }
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
@@ -61,27 +57,25 @@ public final class ExaltHome extends Activity {
         page.setBackground(bg);
         page.setPadding(dp(32), dp(28), dp(32), dp(24));
 
-        ImageView logo = new ImageView(this);
-        logo.setImageResource(getApplicationInfo().icon);
-        page.addView(logo, new LinearLayout.LayoutParams(dp(88), dp(88)));
-        TextView title = new TextView(this);
-        title.setText("ExaltDS"); title.setTextSize(34); title.setTextColor(Exalt.INK); title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setGravity(Gravity.CENTER);
-        page.addView(title);
+        TextView brand = new TextView(this);
+        brand.setText("EmblemDS"); brand.setTextSize(15); brand.setTextColor(Exalt.GOLD); brand.setTypeface(Typeface.DEFAULT_BOLD);
+        brand.setLetterSpacing(0.12f); brand.setGravity(Gravity.CENTER);
+        page.addView(brand);
+        heading = new TextView(this);
+        heading.setTextSize(28); heading.setTextColor(Exalt.INK); heading.setTypeface(Typeface.DEFAULT_BOLD);
+        heading.setGravity(Gravity.CENTER);
+        page.addView(heading);
         View bar = new View(this);
         GradientDrawable gold = new GradientDrawable(); gold.setColor(Exalt.GOLD); gold.setCornerRadius(dp(2));
         bar.setBackground(gold);
-        LinearLayout.LayoutParams barSize = new LinearLayout.LayoutParams(dp(40), dp(3)); barSize.setMargins(0, dp(6), 0, dp(10));
+        LinearLayout.LayoutParams barSize = new LinearLayout.LayoutParams(dp(40), dp(3)); barSize.setMargins(0, dp(8), 0, dp(8));
         page.addView(bar, barSize);
-        TextView sub = new TextView(this);
-        sub.setText("Fire Emblem Awakening, recompiled"); sub.setTextSize(15); sub.setTextColor(Exalt.MUTED); sub.setGravity(Gravity.CENTER);
-        page.addView(sub);
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setIndeterminate(true);
         progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(Exalt.GOLD));
         progress.setVisibility(View.GONE);
-        LinearLayout.LayoutParams ps = new LinearLayout.LayoutParams(dp(360), dp(4)); ps.setMargins(0, dp(16), 0, 0);
+        LinearLayout.LayoutParams ps = new LinearLayout.LayoutParams(dp(420), dp(4)); ps.setMargins(0, dp(12), 0, 0);
         page.addView(progress, ps);
         status = new TextView(this);
         status.setTextSize(14); status.setTextColor(Exalt.MUTED); status.setGravity(Gravity.CENTER);
@@ -90,7 +84,7 @@ public final class ExaltHome extends Activity {
 
         actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.VERTICAL);
-        page.addView(actions, new LinearLayout.LayoutParams(dp(420), -2));
+        page.addView(actions, new LinearLayout.LayoutParams(dp(440), -2));
         refresh();
 
         ScrollView scroll = new ScrollView(this);
@@ -102,45 +96,82 @@ public final class ExaltHome extends Activity {
         if (c != null) { c.hide(WindowInsets.Type.systemBars()); c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE); }
     }
 
+    private String name() { return entry != null ? entry.name : "a game"; }
+    private boolean awakening() { return entry == null || entry.awakeningMods; }
+
     private void refresh() {
         actions.removeAllViews();
-        String id = Exalt.gameId(this);
+        heading.setText(setupOpen ? "Set up " + (entry != null ? entry.name : "a game") : name());
         if (busy) {
             actions.addView(button("Stop", false, v -> { ExaltSetup.nativeCancel(); status.setText("Stopping…"); }));
-        } else if (id == null || setupOpen) {
-            if (status.getText().length() == 0 || !setupOpen) status.setText(SETUP_TEXT);
-            setupOpen = true;
-            actions.addView(button(game == null ? "Choose your game file" : "Game: " + ExaltSetup.displayName(this, game), game == null, v -> pick(PICK_GAME)));
-            actions.addView(button(dlc == null ? "Add the DLC (optional)" : "DLC: " + ExaltSetup.displayName(this, dlc), false, v -> pick(PICK_DLC)));
-            actions.addView(check("Naga's Tear (experimental)", naga, on -> {
-                naga = on;
-                if (on) new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Naga's Tear")
-                        .setMessage("You'll receive Naga's Tear the next time you enter the world map: Robin and Chrom find it, and "
-                                + "Recall Fate appears in the map menu during battles.\n\nNaga's Tear is experimental. You can turn it "
-                                + "off or on later in the sidebar (it then needs Apply and restart).")
-                        .setPositiveButton("OK", null).show();
-            }));
+        } else if (setupOpen) {
+            if (status.getText().length() == 0) status.setText(setupText());
+            actions.addView(step("1", "Your game file", game == null ? "A decrypted .3ds, .cci or .cia" : ExaltSetup.displayName(this, game)));
+            actions.addView(button(game == null ? "Choose the game file" : "Choose another file", game == null, v -> pick(PICK_GAME)));
+            actions.addView(step("2", "DLC (optional)", dlc == null ? "The game's decrypted DLC .cia, if you have it" : ExaltSetup.displayName(this, dlc)));
+            actions.addView(button(dlc == null ? "Add the DLC" : "Choose another DLC file", false, v -> pick(PICK_DLC)));
+            if (awakening()) {
+                actions.addView(step("3", "Options", "Fire Emblem Awakening only"));
+                actions.addView(check("Naga's Tear (experimental)", naga, on -> {
+                    naga = on;
+                    if (on) new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Naga's Tear")
+                            .setMessage("You'll receive Naga's Tear the next time you enter the world map: Robin and Chrom find it, and "
+                                    + "Recall Fate appears in the map menu during battles.\n\nNaga's Tear is experimental. You can turn it "
+                                    + "off or on later in the menu (it then needs Apply and restart).")
+                            .setPositiveButton("OK", null).show();
+                }));
+            }
             Button go = button("Set up", game != null, v -> setup());
             go.setEnabled(game != null);
             go.setAlpha(game != null ? 1f : 0.5f);
             actions.addView(go);
             if (id != null) actions.addView(button("Cancel", false, v -> { setupOpen = false; status.setText(""); refresh(); }));
+            else actions.addView(button("Back to the games", false, v -> games()));
         } else {
-            if (status.getText().length() == 0) status.setText(Exalt.prefs(this).getBoolean("launch_failed", false)
+            if (status.getText().length() == 0) status.setText(EmblemGames.launchFailed(this, id)
                     ? "The game stopped last time. Set it up again if its files are damaged, or try again." : "Ready.");
-            actions.addView(button("Play", true, v -> { Exalt.prefs(this).edit().putBoolean("launch_failed", false).commit(); play(); }));
+            actions.addView(button("Play", true, v -> { EmblemGames.setLaunchFailed(this, id, false); play(); }));
             if (Exalt.codePending(this, id)) actions.addView(button("Rebuild for these mods (5-15 minutes)", false, v -> rebuild()));
-            actions.addView(button("Set up the game again", false, v -> { setupOpen = true; status.setText(SETUP_TEXT); refresh(); }));
+            actions.addView(button("Set up the game again", false, v -> { setupOpen = true; status.setText(setupText()); refresh(); }));
             actions.addView(button("Export in-game saves", false, v -> pickSaves(true)));
             actions.addView(button("Restore in-game saves", false, v -> pickSaves(false)));
+            actions.addView(button("Back to the games", false, v -> games()));
         }
-        View first = actions.getChildAt(0);
+        View first = actions.getChildAt(setupOpen && !busy ? 1 : 0);
         if (first != null) first.post(first::requestFocusFromTouch);
     }
 
-    private static final String SETUP_TEXT = "Choose your own decrypted Fire Emblem Awakening (US) as a .3ds, .cci or .cia file, and its DLC "
-            + ".cia if you have it. ExaltDS builds the game's code for this device from it: this takes about 5 to 10 minutes. "
-            + "Keep ExaltDS open and the device charging. Your saves stay as they are.";
+    private String setupText() {
+        return "Choose your own decrypted copy of " + name() + " (the US release" + (entry == EmblemGames.FATES ? ", Special Edition" : "")
+                + "). EmblemDS builds the game's code for this device from it: this takes about 5 to 15 minutes. "
+                + "Keep EmblemDS open and the device charging. Your saves stay as they are.";
+    }
+
+    /** A step's number, title and note above its button. */
+    private View step(String number, String title, String note) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(14), 0, 0);
+        TextView badge = new TextView(this);
+        badge.setText(number); badge.setTextSize(14); badge.setTypeface(Typeface.DEFAULT_BOLD);
+        badge.setTextColor(0xFF1A1405); badge.setGravity(Gravity.CENTER);
+        GradientDrawable dot = new GradientDrawable(); dot.setShape(GradientDrawable.OVAL); dot.setColor(Exalt.GOLD);
+        badge.setBackground(dot);
+        row.addView(badge, new LinearLayout.LayoutParams(dp(26), dp(26)));
+        LinearLayout words = new LinearLayout(this);
+        words.setOrientation(LinearLayout.VERTICAL);
+        words.setPadding(dp(12), 0, 0, 0);
+        TextView t = new TextView(this);
+        t.setText(title); t.setTextSize(16); t.setTextColor(Exalt.INK); t.setTypeface(Typeface.DEFAULT_BOLD);
+        words.addView(t);
+        TextView n = new TextView(this);
+        n.setText(note); n.setTextSize(13); n.setTextColor(Exalt.MUTED); n.setSingleLine(true);
+        n.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        words.addView(n);
+        row.addView(words, new LinearLayout.LayoutParams(0, -2, 1f));
+        return row;
+    }
 
     private Button button(String label, boolean primary, View.OnClickListener l) {
         Button b = new Button(this);
@@ -189,22 +220,39 @@ public final class ExaltHome extends Activity {
             if (e.getAction() == KeyEvent.ACTION_UP && getCurrentFocus() != null) getCurrentFocus().performClick();
             return true;
         }
-        if (e.getKeyCode() == KeyEvent.KEYCODE_BUTTON_B) { if (e.getAction() == KeyEvent.ACTION_UP && !busy) finish(); return true; }
+        if (e.getKeyCode() == KeyEvent.KEYCODE_BUTTON_B) { if (e.getAction() == KeyEvent.ACTION_UP && !busy) games(); return true; }
         return super.dispatchKeyEvent(e);
     }
 
-    @Override public void onBackPressed() { if (!busy) super.onBackPressed(); }
+    @Override public void onBackPressed() { if (!busy) games(); }
+
+    /** Back to the game picker. */
+    private void games() {
+        startActivity(new Intent(this, GamePicker.class).putExtra(GamePicker.EXTRA_CHOOSE, true));
+        finish();
+    }
 
     private void play() {
-        String id = Exalt.gameId(this);
-        try {
-            GameLaunch.start(this, GameLaunch.intent(this, id));
-            finish();
-        } catch (Exception e) {
-            Exalt.prefs(this).edit().putBoolean("launch_failed", true).commit();
-            if (actions == null) build();
-            status.setText("The game could not start: " + e.getMessage());
-        }
+        if (busy) return;
+        String game = id;
+        busy = true;
+        EmblemGames.setCurrent(this, game);
+        // another game's process ends first (this page is only reached with no game open: through the game's menu,
+        // which warned, or from the picker)
+        android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            GamePicker.endOtherGame(app, game);
+            runOnUiThread(() -> {
+                busy = false;
+                try {
+                    GameLaunch.start(this, GameLaunch.intent(this, game));
+                    finish();
+                } catch (Exception e) {
+                    EmblemGames.setLaunchFailed(this, game, true);
+                    status.setText("The game could not start: " + e.getMessage());
+                }
+            });
+        }, "emblem-play").start();
     }
 
     private void pick(int request) {
@@ -216,7 +264,8 @@ public final class ExaltHome extends Activity {
     private void pickSaves(boolean export) {
         if (busy) return;
         Intent i = new Intent(export ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(export ? "application/zip" : "*/*");
-        if (export) i.putExtra(Intent.EXTRA_TITLE, "ExaltDS-saves-" + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date()) + ".zip");
+        if (export) i.putExtra(Intent.EXTRA_TITLE, "EmblemDS-" + (entry == null ? id : entry.code.replace("CTR-P-", "")) + "-saves-"
+                + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date()) + ".zip");
         startActivityForResult(i, export ? EXPORT_SAVES : RESTORE_SAVES);
     }
 
@@ -237,13 +286,14 @@ public final class ExaltHome extends Activity {
                 if (succeeded && setupOpen) { setupOpen = false; game = null; dlc = null; }
                 status.setText(text); refresh();
             });
-        }, "exalt-home").start();
+        }, "emblem-home").start();
     }
 
     private void rebuild() {
         if (busy) return;
+        String rebuilt = id;
         run("Starting the rebuild…", () -> {
-            ExaltSetup.rebuild(getApplicationContext(), text -> runOnUiThread(() -> status.setText(text)));
+            ExaltSetup.rebuild(getApplicationContext(), rebuilt, text -> runOnUiThread(() -> status.setText(text)));
             return "The game's code is rebuilt for your mods. Press Play.";
         });
     }
@@ -251,11 +301,14 @@ public final class ExaltHome extends Activity {
     private void setup() {
         if (busy || game == null) return;
         Uri g = game, d = dlc;
-        boolean n = naga;
+        boolean n = naga && awakening();
         run("Starting setup…", () -> {
-            ExaltSetup.run(getApplicationContext(), g, d, n, text -> runOnUiThread(() -> status.setText(text)));
-            return "The game is set up. Press Play; the sidebar (Back in game) has the settings, mods and textures."
-                    + (n ? "\n\nNaga's Tear is on (experimental): you'll receive it the next time you enter the world map." : "");
+            String made = ExaltSetup.run(getApplicationContext(), g, d, n, text -> runOnUiThread(() -> status.setText(text)));
+            EmblemGames.Entry madeEntry = EmblemGames.entry(made);
+            runOnUiThread(() -> { id = made; entry = madeEntry; });
+            boolean nagaOn = n && madeEntry.awakeningMods;
+            return madeEntry.name + " is set up. Press Play; the menu (Back in game) has the settings, mods and textures."
+                    + (nagaOn ? "\n\nNaga's Tear is on (experimental): you'll receive it the next time you enter the world map." : "");
         });
     }
 
@@ -265,17 +318,17 @@ public final class ExaltHome extends Activity {
         Uri uri = data.getData();
         if (request == PICK_GAME) { game = uri; refresh(); return; }
         if (request == PICK_DLC) { dlc = uri; refresh(); return; }
-        String id = Exalt.gameId(this);
-        if (id == null) return;
+        String saves = id;
+        if (saves == null) return;
         if (request == EXPORT_SAVES || request == RESTORE_SAVES) run(request == EXPORT_SAVES ? "Exporting saves…" : "Restoring saves…", () -> {
-            try (SaveArchive.Guard ignored = SaveArchive.lock(getFilesDir(), id)) {
-                SaveArchive.recover(getFilesDir(), id);
+            try (SaveArchive.Guard ignored = SaveArchive.lock(getFilesDir(), saves)) {
+                SaveArchive.recover(getFilesDir(), saves);
                 if (request == EXPORT_SAVES) try (java.io.OutputStream out = getContentResolver().openOutputStream(uri, "w")) {
                     if (out == null) throw new java.io.IOException("Cannot write the chosen file.");
-                    SaveArchive.exportZip(getFilesDir(), id, out);
+                    SaveArchive.exportZip(getFilesDir(), saves, out);
                 } else try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
                     if (in == null) throw new java.io.IOException("Cannot read the chosen file.");
-                    SaveArchive.restoreZip(getFilesDir(), id, in);
+                    SaveArchive.restoreZip(getFilesDir(), saves, in);
                 }
             }
             return request == EXPORT_SAVES ? "Saves exported." : "Saves restored. Your previous saves are kept as a recovery copy.";

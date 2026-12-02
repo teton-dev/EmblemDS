@@ -13,7 +13,7 @@ import android.graphics.drawable.Drawable;
  * gold, sharp and light). Drawn with paths, so they are sharp at any size and need no picture files.
  */
 final class Glyph extends Drawable {
-    enum Kind { APPLY, RESUME, QUICK_SAVE, QUICK_LOAD, SLOT_SAVE, SLOT_LOAD, EXPORT, IMPORT, MODS, GPU, SETTINGS, LOG, UPDATE, RESTART, SETUP, QUIT, CLOSE }
+    enum Kind { APPLY, RESUME, QUICK_SAVE, QUICK_LOAD, SLOT_SAVE, SLOT_LOAD, EXPORT, IMPORT, MODS, GPU, SETTINGS, LOG, UPDATE, RESTART, SETUP, SWITCH, QUIT, CLOSE }
 
     private final Kind kind;
     private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG), outline = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -119,6 +119,13 @@ final class Glyph extends Drawable {
                 p(c, path(3.5f, 11.5f, 12, 4, 20.5f, 11.5f));
                 p(c, path(6, 10, 6, 20, 18, 20, 18, 10));
                 p(c, path(10, 20, 10, 14.5f, 14, 14.5f, 14, 20));
+                break;
+            }
+            case SWITCH: {
+                // two cartridges, one behind the other: the game picker
+                p(c, path(9, 3.5f, 19.5f, 3.5f, 19.5f, 15, 17, 15));
+                p(c, path(4.5f, 8.5f, 15, 8.5f, 15, 20.5f, 4.5f, 20.5f, 4.5f, 8.5f));
+                p(c, path(7, 12, 12.5f, 12, 12.5f, 17, 7, 17, 7, 12));
                 break;
             }
             case CLOSE: p(c, path(5, 5, 19, 19)); p(c, path(19, 5, 5, 19)); break;
