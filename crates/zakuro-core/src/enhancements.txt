@@ -177,3 +177,54 @@ Combat 60 fps (original speed) | rev0 | Awakening-Port | As Combat 60 fps (faste
 002FB010 3F800000
 002FB014 004BDEFC
 002FB018 3F000000
+
+= 00040000001B4000 Fire Emblem Echoes: Shadows of Valentia (USA)
+No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its battles' 3D, a haze meant for the console's small screen. Its pass shrinks the scene three times and blurs it, which on this hardware means reading the picture back from the GPU several times a frame. The swirls into and out of a battle and the flash of a special attack still draw with the game's own pass; the rest of the time the GPU brightens and saturates the scene instead, after the 3D and before the battle's 2D, by a curve that lifts it about as much without spreading light around anything
+# the code at 0x527100 (the zeros after the text), its source; assembled with the NDK's clang
+# (--target=armv6k-none-eabi) and ld.lld -Ttext=0x527100, the game's functions by --defsym:
+#   cave:   ldr r12, =0x5F0D9C        @ the glow's state
+#           ldrb r1, [r12, #9]         @ the swirls' and the flash's blend
+#           ldrb r2, [r12, #10]        @ a timer set around them
+#           orr r1, r1, r2
+#           ldrb r2, [r12, #0x14]      @ the radial path
+#           orrs r1, r1, r2
+#           beq steady
+#           push {r4-r11, lr}          @ the pass's own first instruction, then the pass
+#           b 0x19AF34
+#   steady: push {r4, lr}
+#           sub sp, sp, #16
+#           bl 0x113684                @ ends the draw buffer, the scene's draws first
+#           bl 0x10B370                @ the scene's color buffer
+#           mov r3, r0
+#           ldr r1, =0x64000           @ 256x400 RGBA8, one run
+#           mov r2, #0
+#           str r1, [sp]
+#           str r2, [sp, #4]
+#           str r1, [sp, #8]
+#           bl 0x4EAFDC                @ texture copy (input, width, gap, output; width, gap, size)
+#           add sp, sp, #16
+#           pop {r4, pc}
+00527100 E59FC050
+00527104 E5DC1009
+00527108 E5DC200A
+0052710C E1811002
+00527110 E5DC2014
+00527114 E1911002
+00527118 0A000001
+0052711C E92D4FF0
+00527120 EAF1CF83
+00527124 E92D4010
+00527128 E24DD010
+0052712C EBEFB154
+00527130 EBEF908E
+00527134 E1A03000
+00527138 E3A01919
+0052713C E3A02000
+00527140 E58D1000
+00527144 E58D2004
+00527148 E58D1008
+0052714C EBFF0FA2
+00527150 E28DD010
+00527154 E8BD8010
+00527158 005F0D9C
+0019AF30 EA0E3072

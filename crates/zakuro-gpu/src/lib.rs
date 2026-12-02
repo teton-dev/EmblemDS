@@ -685,6 +685,13 @@ impl Gpu {
             }
         }
 
+        // a copy onto itself, line for line, changes no byte: the marker an enhancement can make
+        // for the tone above, and nothing else to do
+        if input_paddr == output_paddr && input_gap == output_gap {
+            self.transfers += 1;
+            return;
+        }
+
         #[cfg(feature = "vulkan")]
         if input_skip == 0 && output_skip == 0 {
             if let Some(hardware) = self.resources.hardware.as_mut() {
@@ -1727,6 +1734,20 @@ mod tests {
         }
         halve_tiles(&input, input_width, &mut output, output_width, size);
         assert_eq!(output, expected);
+    }
+
+    /// a texture copy onto itself, line for line, changes nothing and counts as done; one
+    /// moving bytes elsewhere still copies.
+    #[test]
+    fn a_texture_copy_onto_itself_changes_nothing() {
+        let mut memory = FlatMemory((0..0x400u32).map(|i| i as u8).collect());
+        let before = memory.0.clone();
+        let mut gpu = Gpu::new();
+        gpu.texture_copy(&mut memory, 0x100, 0x100, 0x100, 0, 0);
+        assert_eq!(memory.0, before);
+        assert_eq!(gpu.transfers, 1);
+        gpu.texture_copy(&mut memory, 0x100, 0x300, 0x40, 0, 0);
+        assert_eq!(memory.0[0x300..0x340], before[0x100..0x140]);
     }
 
     #[test]

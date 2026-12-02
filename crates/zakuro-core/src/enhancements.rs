@@ -61,14 +61,25 @@ pub fn for_title(program_id: u64, build: &str) -> Vec<Enhancement> {
 /// enhancements that leave out a title's own glow and have its 3D scene brightened in its
 /// place: the title, the build, the enhancement, and the copy of the scene the title still
 /// makes where the glow went, which marks the moment, after the 3D and before the 2D.
-const TONED: [(u64, &str, &str, zakuro_gpu::ToneCopy); 1] = [(
-    0x0004_0000_000A_0500,
-    "rev0",
-    "No glow",
-    // Fire Emblem Awakening's scene, 256x416 RGBA8, into its glow's buffer
-    // the lift, then 133% brightness, 102% contrast and 110% more saturation, chosen by eye
-    zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1838_0000, size: 0x6_8000, lift: 1.0, gain: 1.33, contrast: 1.02, saturation: 1.375 },
-)];
+const TONED: [(u64, &str, &str, zakuro_gpu::ToneCopy); 2] = [
+    (
+        0x0004_0000_000A_0500,
+        "rev0",
+        "No glow",
+        // Fire Emblem Awakening's scene, 256x416 RGBA8, into its glow's buffer
+        // the lift, then 133% brightness, 102% contrast and 110% more saturation, chosen by eye
+        zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1838_0000, size: 0x6_8000, lift: 1.0, gain: 1.33, contrast: 1.02, saturation: 1.375 },
+    ),
+    (
+        0x0004_0000_001B_4000,
+        "rev0",
+        "No glow",
+        // Fire Emblem Echoes' battle scene, 256x400 RGBA8, copied onto itself where the bloom
+        // was left out (enhancements.txt). the values fitted to the bloom's own picture over
+        // 17 steady battle frames: its mean colour, its chroma and its brightness percentiles
+        zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1800_0000, size: 0x6_4000, lift: 0.15, gain: 1.25, contrast: 1.08, saturation: 0.93 },
+    ),
+];
 
 /// the buffers a title draws twice as wide as the screen and halves itself, its own
 /// supersampling, which the host's GPU draws at half the scale across above 1x: the title,
@@ -184,6 +195,21 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].0.as_str(), found[0].1.input, found[0].1.output, found[0].1.size), ("No glow", 0x1800_0000, 0x1838_0000, 0x6_8000));
         assert!(tones(id, "rev1").is_empty());
+    }
+
+    /// Echoes' glow pass branches into code of its own at the end of the text, which leaves
+    /// the pass out on steady frames and copies the scene onto itself for the tone.
+    #[test]
+    fn echoes_usa_without_glow_marks_the_scene_with_a_copy_onto_itself() {
+        let id = 0x0004_0000_001B_4000;
+        let plain = for_title(id, "rev0").into_iter().find(|code| code.name == "No glow").unwrap();
+        // the branch goes in last, once what it reaches is there: b 0x527100 from 0x19AF30
+        let branch = plain.lines.last().unwrap();
+        assert_eq!(branch, "0019AF30 EA0E3072");
+        assert_eq!(0x0019_AF30 + 8 + 4 * (0xEA0E_3072u32 & 0x00FF_FFFF), 0x0052_7100);
+        assert!(plain.lines[..plain.lines.len() - 1].iter().all(|line| line.starts_with("00527")));
+        let found = tones(id, "rev0");
+        assert_eq!((found.len(), found[0].0.as_str(), found[0].1.input, found[0].1.output, found[0].1.size), (1, "No glow", 0x1800_0000, 0x1800_0000, 0x6_4000));
     }
 
     #[test]
