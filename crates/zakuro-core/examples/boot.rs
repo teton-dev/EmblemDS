@@ -239,6 +239,7 @@ fn main() {
         Some((at.parse().ok()?, file.to_owned()))
     });
     let mut frame = first;
+    let mut frame_parts = [0u64; zakuro_gpu::FRAME_PARTS.len()];
     while frame < frames {
         if enhance_off_at == Some(frame) {
             for cheat in system.cheats.iter_mut().filter(|cheat| cheat.builtin && cheat.enabled) {
@@ -340,6 +341,10 @@ fn main() {
         let faults = system.memory.fault_summary().len();
         outcome = system.run_frame();
         executed = frame + 1;
+        // the emulation thread's GPU work by kind, summed for the report
+        for (sum, part) in frame_parts.iter_mut().zip(&zakuro_gpu::FRAME_NS) {
+            *sum += part.swap(0, std::sync::atomic::Ordering::Relaxed);
+        }
         betweens += system.shows_between() as u64;
         // when a new unmapped page is touched, which frame it was
         if system.memory.fault_summary().len() != faults {
@@ -414,6 +419,10 @@ fn main() {
     }
     println!("\n--- result ---");
     println!("outcome:       {outcome:?} after {executed} frames in {elapsed:.2?}");
+    let ran = (executed - first).max(1) as f64;
+    let parts: Vec<String> =
+        zakuro_gpu::FRAME_PARTS.iter().zip(&frame_parts).map(|(name, ns)| format!("{name} {:.2}", *ns as f64 / ran / 1e6)).collect();
+    println!("gpu work:      ms a frame, {}", parts.join(", "));
     // ZAKURO_SLOW=25 lists the frames that took longer than 25 ms, to see
     // when a stutter happens
     if let Some(limit) = std::env::var("ZAKURO_SLOW").ok().and_then(|ms| ms.parse::<f64>().ok()) {

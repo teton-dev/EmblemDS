@@ -1046,6 +1046,81 @@ fn rows_filled(surface: &Surface, addr: u32, len: u32) -> Option<(u32, u32)> {
     (surface.tiled && end > start && partial && whole(start) && whole(end)).then(|| ((start / row) as u32, (end / row) as u32))
 }
 
+/// which of a draw's buffers it replaces every sample of over all the rows
+/// it may touch, whatever they held, the way a fill does.
+#[derive(Clone, Copy, Default)]
+struct Replaces {
+    color: bool,
+    depth: bool,
+}
+
+/// works out what a draw replaces: one placed on the CPU as a single
+/// rectangle over every row, as wide as its scissor, with nothing that
+/// keeps a pixel of what was there or lets a fragment fail. the scissor has
+/// to leave out no more than a sixteenth of the columns, the padding of a
+/// screen's width rounded up for the buffer (240 of 256, 480 of 512), which
+/// is never drawn: the bytes there keep what memory held rather than what a
+/// buffer of another shape drew over them.
+fn replaces(draw: &Draw) -> Replaces {
+    let r = draw.registers;
+    let none = Replaces::default();
+    let [left, bottom, right, top] = draw.scissor;
+    let (width, height) = (draw.width as i32, draw.height as i32);
+    let Geometry::Placed { vertices, indices } = draw.geometry else { return none };
+    if left != 0 || bottom != 0 || top != height || right <= 0 || width - right > width / 16 {
+        return none;
+    }
+    // the output merger in its usual mode, no fragment dropped for its
+    // alpha, and the draw's own experiments, which skip draws, off
+    let usual = r[REG_COLOR_OPERATION] & 3 == 0 && r[REG_ALPHA_TEST] & 1 == 0;
+    if !usual || crate::EXPERIMENT.load(Ordering::Relaxed) != 0 || !covers(vertices, indices, (right as f32, top as f32)) {
+        return none;
+    }
+    let mask = r[REG_DEPTH_COLOR_MASK];
+    // the depth test passes always or is off, the stencil test is off
+    let depth_passes = draw.depth.is_none() || mask & 1 == 0 || (mask >> 4) & 7 == 1;
+    let stencil_passes = draw.depth.is_none_or(|(_, bytes)| bytes != 4) || r[REG_STENCIL_TEST] & 1 == 0;
+    // every channel written, from the fragment alone: blending ONE, ZERO
+    // and adding, or the logic op copying
+    let blend = r[REG_BLEND_FUNC];
+    let copies = match r[REG_COLOR_OPERATION] & 0x100 != 0 {
+        true => blend & 0x0707 == 0 && (blend >> 16) & 0xF == 1 && (blend >> 20) & 0xF == 0 && (blend >> 24) & 0xF == 1 && blend >> 28 == 0,
+        false => LogicOp::read(r).is_none(),
+    };
+    let color = r[REG_COLOR_BUFFER_WRITE] != 0 && (mask >> 8) & 0xF == 0xF && copies && depth_passes && stencil_passes;
+    // the test on and passing always, depth written, a buffer with no
+    // stencil the draw would have to replace as well
+    let writes_depth = r[REG_DEPTH_STENCIL_WRITE] != 0 && mask & (1 << 12) != 0;
+    let depth = draw.depth.is_some_and(|(_, bytes)| bytes != 4) && mask & 1 != 0 && (mask >> 4) & 7 == 1 && writes_depth;
+    Replaces { color, depth }
+}
+
+/// whether two triangles are the halves of one rectangle, split along a
+/// diagonal, that holds the window from its corner to (right, top).
+fn covers(vertices: &[Screen], indices: &[u32], (right, top): (f32, f32)) -> bool {
+    let Some(points) = (indices.len() == 6)
+        .then(|| indices.iter().map(|&i| vertices.get(i as usize).map(|v| (v.x, v.y))).collect::<Option<Vec<_>>>())
+        .flatten()
+    else {
+        return false;
+    };
+    let (x0, x1) = points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.0), hi.max(p.0)));
+    let (y0, y1) = points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
+    if x0 > 0.0 || y0 > 0.0 || x1 < right || y1 < top {
+        return false;
+    }
+    // each point a corner, as a bit each for right and top
+    let corner = |(x, y): (f32, f32)| {
+        ((x == x0 || x == x1) && (y == y0 || y == y1)).then_some((x == x1) as u8 | ((y == y1) as u8) << 1)
+    };
+    let Some(corners) = points.into_iter().map(corner).collect::<Option<Vec<u8>>>() else { return false };
+    let set = |t: &[u8]| t.iter().fold(0u8, |set, &c| set | 1 << c);
+    let (a, b) = (set(&corners[..3]), set(&corners[3..]));
+    // three corners each, two of them shared and across from each other
+    let shared = a & b;
+    a.count_ones() == 3 && b.count_ones() == 3 && a != b && (shared == 0b1001 || shared == 0b0110)
+}
+
 /// the rows of a span left once other rows are taken out of it, which can
 /// only shorten it at either end, rows in its middle leave all of it.
 fn without((start, end): (u32, u32), (from, to): (u32, u32)) -> Option<(u32, u32)> {
@@ -3121,7 +3196,7 @@ impl Hardware {
         kind: Kind,
         tiled: bool,
     ) -> Result<usize, String> {
-        self.surface_rows(memory, addr, size, kind, tiled, None)
+        self.surface_rows(memory, addr, size, kind, tiled, None, false)
     }
 
     /// the surface for a guest buffer, matching guest memory over the rows
@@ -3251,6 +3326,9 @@ impl Hardware {
         Ok(self.surfaces.len() - 1)
     }
 
+    // the buffer's own description, the rows used and whether the draw
+    // replaces them, which the lookups in draw pass apart for color and depth
+    #[allow(clippy::too_many_arguments)]
     fn surface_rows<M: GpuMemory>(
         &mut self,
         memory: &mut M,
@@ -3259,6 +3337,7 @@ impl Hardware {
         kind: Kind,
         tiled: bool,
         rows: Option<(u32, u32)>,
+        replaced: bool,
     ) -> Result<usize, String> {
         let index = match self
             .surfaces
@@ -3276,9 +3355,28 @@ impl Hardware {
         let size = self.surfaces[index].size();
         let row = self.surfaces[index].row_bytes();
         let (from, to) = rows.map_or((addr, size), |(start, end)| (addr + start * row, (end - start) * row));
-        let others: Vec<usize> = (0..self.surfaces.len())
+        let mut others: Vec<usize> = (0..self.surfaces.len())
             .filter(|&i| i != index && self.surfaces[i].dirty_overlaps(from, to))
             .collect();
+        if replaced {
+            // the draw about to go into these rows replaces what they hold,
+            // so what the others drew there is gone as a fill would leave
+            // it, and needs no trip through memory, which waits for the GPU.
+            // Echoes draws its scene into buffers twice as wide as the
+            // screens and copies it down over the same memory every frame
+            others.retain(|&i| !self.surfaces[i].supersede(from, to));
+            if rows.is_some_and(|(start, end)| start == 0 && end == self.surfaces[index].height) {
+                // and what this one drew before, and what memory has newer
+                // than it, the padding columns keeping whichever the image
+                // holds
+                let surface = &mut self.surfaces[index];
+                surface.dirty = None;
+                surface.stale = None;
+                surface.guarded = None;
+                surface.write_guarded = None;
+                surface.cleared = None;
+            }
+        }
         if !others.is_empty() {
             let t = std::time::Instant::now();
             let done = self.write_back(memory, others);
@@ -4180,6 +4278,11 @@ impl Hardware {
                     if left.is_none() {
                         // nothing it drew is left to come down around them
                         surface.stale = None;
+                    } else {
+                        // the image holds what memory does over the rows
+                        // cleared, none of them stale any more
+                        let bytes = (rows.0 * row as u32, rows.1 * row as u32);
+                        surface.stale = surface.stale.and_then(|stale| without(stale, bytes));
                     }
                     if left.is_some() {
                         surface.cleared = Some(surface.cleared.map_or(rows, |(from, to)| (from.min(rows.0), to.max(rows.1))));
@@ -4815,12 +4918,15 @@ impl Hardware {
             _ => height,
         };
         let raise = (height - draw.height) as i32;
+        // what the draw replaces, in a buffer of its own height alone, where
+        // its rows are the window's
+        let replaces = if raise == 0 { replaces(draw) } else { Replaces::default() };
         // a flush looking one of them up drops what the other had checked
         let (color, depth) = loop {
             let size = (draw.width, height);
-            let color = self.surface_rows(memory, draw.target, size, Kind::Color(draw.format), true, Some(rows))?;
+            let color = self.surface_rows(memory, draw.target, size, Kind::Color(draw.format), true, Some(rows), replaces.color)?;
             let depth = match draw.depth {
-                Some((addr, bytes)) => Some(self.surface_rows(memory, addr, size, Kind::Depth(bytes), true, Some(rows))?),
+                Some((addr, bytes)) => Some(self.surface_rows(memory, addr, size, Kind::Depth(bytes), true, Some(rows), replaces.depth)?),
                 None => None,
             };
             if self.surfaces[color].checked && depth.is_none_or(|d| self.surfaces[d].checked) {
@@ -5609,8 +5715,8 @@ impl Hardware {
         loop {
             let (sa, sw, sh) = { let s = &self.surfaces[source]; (s.addr, s.width, s.height) };
             let (ta, tw, th) = { let t = &self.surfaces[target]; (t.addr, t.width, t.height) };
-            let source_again = self.surface_rows(memory, sa, (sw, sh), kind, true, Some((from, from + rows)))?;
-            let target_again = self.surface_rows(memory, ta, (tw, th), kind, true, Some((to, to + rows)))?;
+            let source_again = self.surface_rows(memory, sa, (sw, sh), kind, true, Some((from, from + rows)), false)?;
+            let target_again = self.surface_rows(memory, ta, (tw, th), kind, true, Some((to, to + rows)), false)?;
             if source_again != source || target_again != target {
                 return Ok(false);
             }
@@ -5668,7 +5774,7 @@ impl Hardware {
             (s.addr, s.width, s.height)
         };
         let target = loop {
-            let source_again = self.surface_rows(memory, sa, (sw, sh), kind, true, Some((y, y + height)))?;
+            let source_again = self.surface_rows(memory, sa, (sw, sh), kind, true, Some((y, y + height)), false)?;
             let target = self.surface(memory, output, (width, height), kind, true)?;
             if source_again != source || target == source {
                 return Ok(false);
@@ -5796,7 +5902,7 @@ impl Hardware {
         // a flush looking one of them up drops what the other had checked
         let (source, target) = loop {
             // the rows it reads, what is drawn over the rest stays on the GPU
-            let source = self.surface_rows(memory, addr, input_size, input_kind, tiled, Some((row, row + rows)))?;
+            let source = self.surface_rows(memory, addr, input_size, input_kind, tiled, Some((row, row + rows)), false)?;
             let target = self.surface(memory, t.output, output_size, output_kind, t.output_tiled)?;
             if self.surfaces[source].checked && self.surfaces[target].checked {
                 break (source, target);
@@ -7575,6 +7681,36 @@ fn pick(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_rectangle_split_on_a_diagonal_covers_the_window() {
+        let at = |x: f32, y: f32| Screen {
+            x,
+            y,
+            z: 0.0,
+            inv_w: 1.0,
+            color_over_w: [0.0; 4],
+            texcoords_over_w: [[0.0; 2]; 3],
+            quaternion_over_w: [0.0; 4],
+            view_over_w: [0.0; 3],
+            texcoord0_w_over_w: 1.0,
+        };
+        // Echoes' copy down of its scene, 240 of a 256-wide buffer
+        let quad = [at(0.0, 400.0), at(0.0, 0.0), at(240.0, 400.0), at(240.0, 0.0)];
+        assert!(covers(&quad, &[0, 1, 2, 2, 1, 3], (240.0, 400.0)));
+        // past the window is fine, short of it is not
+        let wide = [at(-8.0, 410.0), at(-8.0, -2.0), at(250.0, 410.0), at(250.0, -2.0)];
+        assert!(covers(&wide, &[0, 1, 2, 2, 1, 3], (240.0, 400.0)));
+        let short = [at(1.0, 400.0), at(1.0, 0.0), at(240.0, 400.0), at(240.0, 0.0)];
+        assert!(!covers(&short, &[0, 1, 2, 2, 1, 3], (240.0, 400.0)));
+        // the same half twice, halves along different diagonals, one triangle
+        assert!(!covers(&quad, &[0, 1, 2, 2, 1, 0], (240.0, 400.0)));
+        assert!(!covers(&quad, &[0, 1, 2, 0, 1, 3], (240.0, 400.0)));
+        assert!(!covers(&quad, &[0, 1, 2], (240.0, 400.0)));
+        // a point inside the rectangle
+        let inner = [at(0.0, 400.0), at(0.0, 0.0), at(240.0, 400.0), at(120.0, 200.0)];
+        assert!(!covers(&inner, &[0, 1, 2, 2, 1, 3], (240.0, 400.0)));
+    }
 
     #[test]
     fn pooled_ranges_are_carved_and_joined() {
