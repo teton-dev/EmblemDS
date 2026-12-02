@@ -3417,6 +3417,10 @@ impl Hardware {
             }
         }
         if !others.is_empty() {
+            self.begin()?;
+            others.retain(|&other| !self.copy_held_rows(other, index));
+        }
+        if !others.is_empty() {
             self.log_write_back(format_args!("{}x{} {kind:?} at 0x{addr:08X} rows {rows:?}", width, height), &others);
             let t = std::time::Instant::now();
             let done = self.write_back(memory, others);
@@ -5626,7 +5630,7 @@ impl Hardware {
     }
 
     /// records copying a rectangle of one surface's scaled image, `size` pixels at column
-    /// and memory row `from`, to `to` in another's, both color surfaces of the same format.
+    /// and memory row `from`, to `to` in another's, both of the same kind, color or depth.
     fn copy_rect(&mut self, source: usize, from: (u32, u32), target: usize, to: (u32, u32), size: (u32, u32)) {
         self.end_rendering();
         self.barrier();
@@ -5640,7 +5644,8 @@ impl Hardware {
         let (src_w, dst_w) = (across(size.0, src_columns, src.width), across(size.0, dst_columns, dst.width));
         let (src_y, dst_y) = (((src.height - from.1 - size.1) * scale) as i32, ((dst.height - to.1 - size.1) * scale) as i32);
         let rows = (size.1 * scale) as i32;
-        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        let aspect = surface_image(src.kind, self.depth_format).2;
+        let layers = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
         // SAFETY: recording, outside rendering, between two images of the same format in the
         // general layout made for transfers, the rows inside both (callers check)
         unsafe {
@@ -5749,6 +5754,55 @@ impl Hardware {
             self.surfaces[inner].addr, width, inner_height
         );
         Ok(true)
+    }
+
+    /// rows another surface of the same kind and width drew over this one's memory and
+    /// memory lacks, copied into this one on the GPU rather than written back and uploaded,
+    /// a wait for the GPU and, for depth on a GPU that can't blit it, scaling on the CPU
+    /// both ways. Echoes draws a 256x256 picture over the depth of its 256x400 battle
+    /// scene, and the rows went back and forth between the two that way every frame. false
+    /// where the write-back has to do it: a start not a whole number of tile rows from this
+    /// one's, rows that would leave either surface's drawn rows in two spans, squeezed
+    /// columns differing, twins, or a fill either holds that its image lacks.
+    fn copy_held_rows(&mut self, other: usize, index: usize) -> bool {
+        let (o, s) = (&self.surfaces[other], &self.surfaces[index]);
+        let plain = |s: &Surface| s.tiled && !s.retired && !s.twinned && s.stale.is_none() && s.cleared.is_none();
+        if o.kind != s.kind || o.width != s.width || !plain(o) || !plain(s) || self.columns(other) != self.columns(index) {
+            return false;
+        }
+        let Some((first, last)) = o.dirty else { return false };
+        let row = s.row_bytes() as i64;
+        let offset = s.addr as i64 - o.addr as i64;
+        if offset % (row * 8) != 0 {
+            return false;
+        }
+        // this one's first row among the other's, and the other's drawn rows it holds
+        let k = offset / row;
+        let (from, to) = ((first as i64).max(k), (last as i64).min(k + s.height as i64));
+        if from >= to {
+            return false;
+        }
+        let rest = match (from == first as i64, to == last as i64) {
+            (true, true) => None,
+            (true, false) => Some((to as u32, last)),
+            (false, true) => Some((first, from as u32)),
+            (false, false) => return false,
+        };
+        let (start, end) = ((from - k) as u32, (to - k) as u32);
+        if s.dirty.is_some_and(|(a, b)| b < start || end < a) {
+            return false;
+        }
+        let (width, rows) = (o.width, (to - from) as u32);
+        self.copy_rect(other, (0, from as u32), index, (0, start), (width, rows));
+        self.surfaces[index].drew((start, end));
+        self.surfaces[other].dirty = rest;
+        log::debug!(
+            target: "zakuro_gpu::writeback",
+            "copied rows {from}..{to} of 0x{:08X} {}x{} into 0x{:08X} {}x{} on the GPU",
+            self.surfaces[other].addr, width, self.surfaces[other].height,
+            self.surfaces[index].addr, width, self.surfaces[index].height
+        );
+        true
     }
 
     /// B04 D1 for a draw's texture: rows of a buffer the texture starts before, see
