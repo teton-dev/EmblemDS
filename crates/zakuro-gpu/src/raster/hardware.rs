@@ -1071,7 +1071,8 @@ fn replaces(draw: &Draw) -> Replaces {
         return none;
     }
     // the output merger in its usual mode, no fragment dropped for its
-    // alpha, and the draw's own experiments, which skip draws, off
+    // alpha, and the experiments that skip draws or drop depth off (the
+    // shading ones still write every pixel)
     let usual = r[REG_COLOR_OPERATION] & 3 == 0 && r[REG_ALPHA_TEST] & 1 == 0;
     if !usual || crate::EXPERIMENT.load(Ordering::Relaxed) != 0 || !covers(vertices, indices, (right as f32, top as f32)) {
         return none;

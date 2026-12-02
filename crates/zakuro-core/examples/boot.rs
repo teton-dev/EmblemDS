@@ -240,6 +240,13 @@ fn main() {
     });
     let mut frame = first;
     let mut frame_parts = [0u64; zakuro_gpu::FRAME_PARTS.len()];
+    // ZAKURO_EXPERIMENT=bits turns on zakuro_gpu::EXPERIMENT's A/B switches, as the Android
+    // runtime's debug.zakuro.experiment does
+    if let Some(bits) = std::env::var("ZAKURO_EXPERIMENT").ok().and_then(|bits| bits.parse().ok()) {
+        zakuro_gpu::EXPERIMENT.store(bits, std::sync::atomic::Ordering::Relaxed);
+    }
+    // the waits counted while loading are not the run's
+    let _ = (zakuro_gpu::take_wait_stats(), zakuro_gpu::take_caller_stats());
     while frame < frames {
         if enhance_off_at == Some(frame) {
             for cheat in system.cheats.iter_mut().filter(|cheat| cheat.builtin && cheat.enabled) {
@@ -423,6 +430,17 @@ fn main() {
     let parts: Vec<String> =
         zakuro_gpu::FRAME_PARTS.iter().zip(&frame_parts).map(|(name, ns)| format!("{name} {:.2}", *ns as f64 / ran / 1e6)).collect();
     println!("gpu work:      ms a frame, {}", parts.join(", "));
+    // the emulation thread blocked on the GPU: fence waits, readbacks (which hold fence waits of
+    // their own), and the write-backs by what asked for them
+    let (waits, wait_time, reads, read_time) = zakuro_gpu::take_wait_stats();
+    let per = |count: u32, time: std::time::Duration| format!("{:.2} for {:.2} ms", count as f64 / ran, time.as_secs_f64() * 1e3 / ran);
+    let callers: Vec<String> = ["sync", "fill", "rows", "read", "flush", "picture", "room"]
+        .iter()
+        .zip(zakuro_gpu::take_caller_stats())
+        .filter(|(_, (count, _))| *count > 0)
+        .map(|(name, (count, time))| format!("{name} {}", per(count, time)))
+        .collect();
+    println!("gpu waits:     a frame, fences {}, readbacks {}, write-backs [{}]", per(waits, wait_time), per(reads, read_time), callers.join(", "));
     // ZAKURO_SLOW=25 lists the frames that took longer than 25 ms, to see
     // when a stutter happens
     if let Some(limit) = std::env::var("ZAKURO_SLOW").ok().and_then(|ms| ms.parse::<f64>().ok()) {
