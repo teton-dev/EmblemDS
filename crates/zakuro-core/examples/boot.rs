@@ -240,6 +240,11 @@ fn main() {
     });
     let mut frame = first;
     let mut frame_parts = [0u64; zakuro_gpu::FRAME_PARTS.len()];
+    // ZAKURO_RIGHT_EYE=0 leaves out the title's copies into the right eye's
+    // buffers, as a frontend showing no stereo does
+    if std::env::var("ZAKURO_RIGHT_EYE").is_ok_and(|v| v == "0") {
+        system.gpu.right_eye_shown = false;
+    }
     // ZAKURO_EXPERIMENT=bits turns on zakuro_gpu::EXPERIMENT's A/B switches, as the Android
     // runtime's debug.zakuro.experiment does
     if let Some(bits) = std::env::var("ZAKURO_EXPERIMENT").ok().and_then(|bits| bits.parse().ok()) {

@@ -216,10 +216,12 @@ impl Surface {
         } else {
             (empty.clone(), None)
         };
-        let right = if shown
+        // with no stereo mode on, the title's copies into the right eye's
+        // buffers are left out
+        system.gpu.right_eye_shown = shown
             .iter()
-            .any(|(_, s)| matches!(s, zakuro_gpu::Shown::Right | zakuro_gpu::Shown::Both))
-        {
+            .any(|(_, s)| matches!(s, zakuro_gpu::Shown::Right | zakuro_gpu::Shown::Both));
+        let right = if system.gpu.right_eye_shown {
             right_picture(system, self.shared)
         } else {
             None

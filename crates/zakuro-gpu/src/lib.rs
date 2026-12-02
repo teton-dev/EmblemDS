@@ -156,6 +156,12 @@ impl FramebufferConfig {
         ColorFormat::from_raw(self.format & 7)
     }
 
+    /// whether an address is one of the right eye's two buffers, apart from
+    /// the left eye's.
+    pub fn is_right_buffer(&self, addr: u32) -> bool {
+        (addr == self.address_a_right && addr != self.address_a_left) || (addr == self.address_b_right && addr != self.address_b_left)
+    }
+
     /// true when the framebuffer is interleaved for stereoscopic output.
     pub fn is_stereo(&self) -> bool {
         let right = self.address_right();
@@ -235,6 +241,11 @@ pub struct Gpu {
 
     /// one config per screen, index 0 is the top screen, 1 the bottom.
     pub framebuffers: [FramebufferConfig; 2],
+    /// whether anything shows the top screen's right-eye picture. while
+    /// nothing does, display transfers into its buffers are left out: titles
+    /// copy the left picture there every frame even with the 3D off, a whole
+    /// screen at the render scale for nothing.
+    pub right_eye_shown: bool,
 
     /// counters for the diagnostics overlay.
     pub command_lists: u64,
@@ -285,6 +296,7 @@ impl Gpu {
             immediate: Immediate::default(),
             pending_jump: None,
             framebuffers: [FramebufferConfig::default(); 2],
+            right_eye_shown: true,
             command_lists: 0,
             draw_calls: 0,
             fills: 0,
@@ -442,6 +454,10 @@ impl Gpu {
         output_dimensions: u32,
         flags: u32,
     ) {
+        if !self.right_eye_shown && self.framebuffers[0].is_right_buffer(output_paddr) {
+            log::debug!("display transfer into the right eye's buffer 0x{output_paddr:08X} left out, nothing shows it");
+            return;
+        }
         let input_width = input_dimensions & 0xFFFF;
         let input_height = input_dimensions >> 16;
 
@@ -2546,6 +2562,28 @@ mod tests {
         gpu.display_transfer(&mut memory, 0x100, 0x180, 4 | (2 << 16), 4 | (2 << 16), flags);
         let red_at = |i: usize| ColorFormat::Rgba8.decode(&memory.0[0x180 + i * 4..0x184 + i * 4])[0];
         assert_eq!([red_at(0), red_at(1)], [50, 100]);
+    }
+
+    /// a transfer into the top screen's right-eye buffer happens only while
+    /// something shows the right eye, one into the left eye's always.
+    #[test]
+    fn a_transfer_into_an_unshown_right_eye_is_left_out() {
+        let transfer = |gpu: &mut Gpu, output: u32| {
+            let mut memory = FlatMemory(vec![0; 0x400]);
+            ColorFormat::Rgba8.encode([255, 0, 0, 255], &mut memory.0[0x100..0x104]);
+            // linear in and out, RGBA8, one pixel
+            gpu.display_transfer(&mut memory, 0x100, output, 1 | (1 << 16), 1 | (1 << 16), (1 << 1) | (1 << 5));
+            memory.0[output as usize]
+        };
+        let mut gpu = Gpu::new();
+        gpu.framebuffers[0] = FramebufferConfig { address_a_left: 0x200, address_a_right: 0x300, ..Default::default() };
+        assert_eq!(transfer(&mut gpu, 0x300), 255, "shown by default");
+        gpu.right_eye_shown = false;
+        assert_eq!(transfer(&mut gpu, 0x300), 0, "the right eye's buffer left as it was");
+        assert_eq!(transfer(&mut gpu, 0x200), 255, "the left eye's still written");
+        // a screen without 3D has the same buffer for both eyes
+        gpu.framebuffers[0].address_a_right = 0x200;
+        assert_eq!(transfer(&mut gpu, 0x200), 255);
     }
 
     /// a flipped transfer cropping its input's lines writes its output as
