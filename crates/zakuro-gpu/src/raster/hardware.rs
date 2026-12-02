@@ -2244,6 +2244,11 @@ pub struct Hardware {
     /// whether draws go into twins at all, which frame interpolation turns
     /// on for a title drawing a picture every other refresh.
     twins: bool,
+    /// the color and depth buffers, by address and width, that the title draws twice as wide
+    /// as the screen and halves itself, a supersampling of its own. above the console's
+    /// resolution they are drawn at half the scale across, into the left half of their
+    /// images, so the title's halving meets the screen's own pixels, see set_squeezed.
+    squeezed: Vec<(u32, u32)>,
     /// draws waiting to go into twins, after the rendering they follow ends,
     /// so that each run of draws into the same buffers renders into their
     /// twins once rather than once a draw.
@@ -2505,6 +2510,7 @@ impl Hardware {
                 rendering: None,
                 pass: Pass::Real,
                 twins: false,
+                squeezed: Vec::new(),
                 twin_draws: Vec::new(),
                 twin_copies: QuickMap::default(),
                 twinned_inputs: None,
@@ -3461,6 +3467,25 @@ impl Hardware {
 
     /// draws pictures in between into twins of the surfaces from now on,
     /// for frame interpolation, or stops, the twins no longer different.
+    /// the buffers drawn at half the scale across from now on, see squeezed. set before the
+    /// title draws into them, a buffer drawn already keeps what it holds as it was drawn.
+    pub(crate) fn set_squeezed(&mut self, buffers: Vec<(u32, u32)>) {
+        self.squeezed = buffers;
+    }
+
+    /// whether a surface is drawn at half the scale across, see squeezed.
+    fn squeezed(&self, index: usize) -> bool {
+        let s = &self.surfaces[index];
+        self.scale > 1 && self.squeezed.contains(&(s.addr, s.width))
+    }
+
+    /// the columns of a surface's scaled image its pixels take, all of them but where it is
+    /// squeezed, the left half.
+    fn columns(&self, index: usize) -> u32 {
+        let columns = self.surfaces[index].width * self.scale;
+        if self.squeezed(index) { columns / 2 } else { columns }
+    }
+
     pub(crate) fn set_twins(&mut self, twins: bool) {
         if !twins {
             // what waits for them goes first, it may draw into them
@@ -3589,9 +3614,10 @@ impl Hardware {
                 // up scales, through a buffer of its own when that is more
                 // than the ring takes
                 let n = if self.surfaces[index].native.is_some() { 1 } else { self.scale };
+                let columns = if n > 1 { self.columns(index) } else { width };
                 if n > 1 {
-                    values = scale_up(&values, width, height, n);
-                    stencil = scale_up(&stencil, width, height, n);
+                    values = scale_up(&values, width, height, columns, n);
+                    stencil = scale_up(&stencil, width, height, columns, n);
                 }
                 let texels = values.len() as u64;
                 let in_ring = n == 1 || (texels * 5 <= RING_PICTURE && self.used + texels * 5 + 16 <= RING_FLUSH);
@@ -3616,7 +3642,7 @@ impl Hardware {
                     *word = if floats { float_depth(value).to_bits() } else { value }.to_le_bytes();
                 }
                 bytes.copy_from_slice(&stencil);
-                let extent = vk::Extent3D { width: width * n, height: height * n, depth: 1 };
+                let extent = vk::Extent3D { width: columns, height: height * n, depth: 1 };
                 let regions = [region(depths, vk::ImageAspectFlags::DEPTH).image_extent(extent), region(stencils, vk::ImageAspectFlags::STENCIL).image_extent(extent)];
                 // SAFETY: as above, the regions lie inside the ring or the
                 // buffer made for them
@@ -3654,7 +3680,7 @@ impl Hardware {
         let layers = vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
         let corner = |width: u32, height: u32| [vk::Offset3D::default(), vk::Offset3D { x: width as i32, y: height as i32, z: 1 }];
         let small = corner(s.width, s.height);
-        let big = corner(s.width * self.scale, s.height * self.scale);
+        let big = corner(self.columns(index), s.height * self.scale);
         let (from, to, from_corner, to_corner) =
             if up { (native.image, s.image.image, small, big) } else { (s.image.image, native.image, big, small) };
         let region = [vk::ImageBlit::default()
@@ -5038,8 +5064,14 @@ impl Hardware {
         }
         let texture_config = (r[REG_TEXTURE_CONFIG] & !7) | enabled;
         words.extend([r[REG_UPDATE_BUFFER], r[REG_BUFFER_COLOR], r[REG_ALPHA_TEST], texture_config]);
-        for base in TEXTURE_UNIT_BASES {
-            words.extend([r[base + 2], r[base], 0, 0]);
+        // a texture drawn into a squeezed buffer is read at half its u, where the left half
+        // holds it, 0 standing for 1
+        let u_scales: [u32; 3] = std::array::from_fn(|unit| {
+            let source = draw.textures[unit].as_ref().and_then(|bound| bound.drawn).and_then(|drawn| self.texture_source(&drawn));
+            if source.is_some_and(|(i, _)| self.squeezed(i)) { 0.5f32.to_bits() } else { 0 }
+        });
+        for (unit, base) in TEXTURE_UNIT_BASES.into_iter().enumerate() {
+            words.extend([r[base + 2], r[base], u_scales[unit], 0]);
         }
         let depth_flags = depth_map.w_buffer as u32 | (shaded.is_some() as u32) << 1;
         // the depth map goes through the viewport where it fits, and what
@@ -5230,15 +5262,17 @@ impl Hardware {
             entry.1 += (indices.len() / 3) as u64;
             entry.2 += area;
         }
+        // a draw into a squeezed buffer goes into its left half, see squeezed
+        let squeeze = if self.squeezed(color) { 2 } else { 1 };
         let recorded = Recorded {
             skip,
             color,
             depth,
             pipeline,
             viewport: vk::Viewport {
-                x: x * scale as f32,
+                x: x * scale as f32 / squeeze as f32,
                 y: y * scale as f32,
-                width: viewport_width * scale as f32,
+                width: viewport_width * scale as f32 / squeeze as f32,
                 height: viewport_height * scale as f32,
                 min_depth: depth_range.0,
                 max_depth: depth_range.1,
@@ -5247,8 +5281,8 @@ impl Hardware {
             // left without the fragments, and whether the time follows them
             scissor: match experiment & (4096 | 8192) {
                 0 => vk::Rect2D {
-                    offset: vk::Offset2D { x: left * scale as i32, y: bottom * scale as i32 },
-                    extent: vk::Extent2D { width: (right - left) as u32 * scale, height: (top - bottom) as u32 * scale },
+                    offset: vk::Offset2D { x: left * scale as i32 / squeeze, y: bottom * scale as i32 },
+                    extent: vk::Extent2D { width: (right - left) as u32 * scale / squeeze as u32, height: (top - bottom) as u32 * scale },
                 },
                 e if e & 4096 != 0 => vk::Rect2D { offset: vk::Offset2D { x: left * scale as i32, y: bottom * scale as i32 }, extent: vk::Extent2D { width: 1, height: 1 } },
                 _ => vk::Rect2D {
@@ -5578,19 +5612,37 @@ impl Hardware {
         self.barrier();
         self.mark(Work::Copy, false);
         let scale = self.scale;
+        // a squeezed surface's columns are half as many, see columns
+        let (src_columns, dst_columns) = (self.columns(source), self.columns(target));
         let (src, dst) = (&self.surfaces[source], &self.surfaces[target]);
+        let across = |x: u32, columns: u32, width: u32| (x * columns / width) as i32;
+        let (src_x, dst_x) = (across(from.0, src_columns, src.width), across(to.0, dst_columns, dst.width));
+        let (src_w, dst_w) = (across(size.0, src_columns, src.width), across(size.0, dst_columns, dst.width));
+        let (src_y, dst_y) = (((src.height - from.1 - size.1) * scale) as i32, ((dst.height - to.1 - size.1) * scale) as i32);
+        let rows = (size.1 * scale) as i32;
         let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-        let region = [vk::ImageCopy::default()
-            .src_subresource(layers)
-            .dst_subresource(layers)
-            .src_offset(vk::Offset3D { x: (from.0 * scale) as i32, y: ((src.height - from.1 - size.1) * scale) as i32, z: 0 })
-            .dst_offset(vk::Offset3D { x: (to.0 * scale) as i32, y: ((dst.height - to.1 - size.1) * scale) as i32, z: 0 })
-            .extent(vk::Extent3D { width: size.0 * scale, height: size.1 * scale, depth: 1 })];
         // SAFETY: recording, outside rendering, between two images of the same format in the
         // general layout made for transfers, the rows inside both (callers check)
         unsafe {
             self.unfenced = true;
-            self.device.cmd_copy_image(self.commands, src.image.image, vk::ImageLayout::GENERAL, dst.image.image, vk::ImageLayout::GENERAL, &region);
+            if src_w == dst_w {
+                let region = [vk::ImageCopy::default()
+                    .src_subresource(layers)
+                    .dst_subresource(layers)
+                    .src_offset(vk::Offset3D { x: src_x, y: src_y, z: 0 })
+                    .dst_offset(vk::Offset3D { x: dst_x, y: dst_y, z: 0 })
+                    .extent(vk::Extent3D { width: src_w as u32, height: rows as u32, depth: 1 })];
+                self.device.cmd_copy_image(self.commands, src.image.image, vk::ImageLayout::GENERAL, dst.image.image, vk::ImageLayout::GENERAL, &region);
+            } else {
+                // one squeezed and the other not, the columns stretched or halved
+                let corners = |x: i32, y: i32, w: i32| [vk::Offset3D { x, y, z: 0 }, vk::Offset3D { x: x + w, y: y + rows, z: 1 }];
+                let region = [vk::ImageBlit::default()
+                    .src_subresource(layers)
+                    .src_offsets(corners(src_x, src_y, src_w))
+                    .dst_subresource(layers)
+                    .dst_offsets(corners(dst_x, dst_y, dst_w))];
+                self.device.cmd_blit_image(self.commands, src.image.image, vk::ImageLayout::GENERAL, dst.image.image, vk::ImageLayout::GENERAL, &region, vk::Filter::NEAREST);
+            }
         }
         self.uploads = true;
     }
@@ -5944,6 +5996,11 @@ impl Hardware {
                     false
                 }
             };
+        // the transfer shader works in whole scaled pixels; a squeezed buffer on either side
+        // goes through memory, its blits taking care of the columns
+        if self.squeezed(source) || self.squeezed(target) {
+            return Ok(false);
+        }
         let views = (self.surfaces[source].image.view, self.surfaces[target].image.view);
         let size = (t.copy.0 * self.scale, t.copy.1 * self.scale);
         self.dispatch_transfer(views, constants, size)?;
@@ -6140,8 +6197,10 @@ impl Hardware {
             self.end_rendering();
             self.barrier();
             let n = self.scale;
+            // into the left half of a squeezed surface's copy, as the rows drawn are
+            let across = if self.squeezed(source) { 2 } else { 1 };
             let rect = |n: u32| {
-                let (width, top, bottom) = ((texture.width * n) as i32, (rows * n) as i32, (texture.height * n) as i32);
+                let (width, top, bottom) = ((texture.width * n / if n > 1 { across } else { 1 }) as i32, (rows * n) as i32, (texture.height * n) as i32);
                 [vk::Offset3D { x: 0, y: top, z: 0 }, vk::Offset3D { x: width, y: bottom, z: 1 }]
             };
             let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
@@ -7093,14 +7152,20 @@ impl Hardware {
         // comes back at its scaled size and is scaled down here
         let scale = self.scale;
         let factor = move |s: &Surface| if scale > 1 && s.native.is_none() && matches!(s.kind, Kind::Depth(_)) { scale } else { 1 };
-        let size_of = |s: &Surface| {
-            let pixels = (s.width * s.height * factor(s) * factor(s)) as u64;
-            match s.kind {
-                Kind::Color(_) => pixels * 4,
-                Kind::Depth(_) => pixels * 5,
-            }
-        };
-        let total: u64 = dirty.iter().map(|&i| size_of(&self.surfaces[i])).sum();
+        // the columns each comes back with, its scaled image's left half where it is squeezed
+        let columns: Vec<u32> = (0..self.surfaces.len()).map(|i| if factor(&self.surfaces[i]) > 1 { self.columns(i) } else { self.surfaces[i].width }).collect();
+        let sizes: Vec<u64> = (0..self.surfaces.len())
+            .map(|i| {
+                let s = &self.surfaces[i];
+                let pixels = (columns[i] * s.height * factor(s)) as u64;
+                match s.kind {
+                    Kind::Color(_) => pixels * 4,
+                    Kind::Depth(_) => pixels * 5,
+                }
+            })
+            .collect();
+        let size_of = |i: usize| sizes[i];
+        let total: u64 = dirty.iter().map(|&i| size_of(i)).sum();
         if total > self.readback.as_ref().map_or(0, |b| b.size) {
             if let Some(old) = self.readback.take() {
                 // SAFETY: the old buffer was last used by a batch already
@@ -7126,14 +7191,14 @@ impl Hardware {
         for &i in &dirty {
             let s = &self.surfaces[i];
             let n = factor(s);
-            let extent = vk::Extent3D { width: s.width * n, height: s.height * n, depth: 1 };
+            let extent = vk::Extent3D { width: columns[i], height: s.height * n, depth: 1 };
             let region = |at: u64, aspect: vk::ImageAspectFlags| {
                 vk::BufferImageCopy::default()
                     .buffer_offset(at)
                     .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
                     .image_extent(extent)
             };
-            let pixels = (s.width * s.height * n * n) as u64;
+            let pixels = (columns[i] * s.height * n) as u64;
             let regions: Vec<_> = match s.kind {
                 Kind::Color(_) => vec![region(offset, vk::ImageAspectFlags::COLOR)],
                 Kind::Depth(_) => vec![
@@ -7147,7 +7212,7 @@ impl Hardware {
             self.unfenced = true;
             unsafe { self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, readback, &regions) };
             offsets.push(offset);
-            offset += size_of(s);
+            offset += size_of(i);
         }
         let to_host = [vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -7169,12 +7234,12 @@ impl Hardware {
         for (&i, &offset) in dirty.iter().zip(&offsets) {
             // SAFETY: the GPU finished writing the buffer, and the range was
             // sized for this surface
-            let data = unsafe { std::slice::from_raw_parts(mapped.add(offset as usize), size_of(&self.surfaces[i]) as usize) };
+            let data = unsafe { std::slice::from_raw_parts(mapped.add(offset as usize), size_of(i) as usize) };
             match factor(&self.surfaces[i]) {
                 1 => self.store(memory, i, data),
                 n => {
                     let (width, height) = (self.surfaces[i].width, self.surfaces[i].height);
-                    let data = scale_down_depth(data, width, height, n);
+                    let data = scale_down_depth(data, width, height, columns[i], n);
                     self.store(memory, i, &data);
                 }
             }
@@ -7448,14 +7513,15 @@ fn logic_op(op: LogicOp) -> vk::LogicOp {
 
 /// texels, rows of width, at n times their size each way, each the square
 /// of them that a nearest blit up makes of it.
-fn scale_up<T: Copy>(texels: &[T], width: u32, height: u32, n: u32) -> Vec<T> {
-    let (width, height, n) = (width as usize, height as usize, n as usize);
-    let mut scaled = Vec::with_capacity(texels.len() * n * n);
+fn scale_up<T: Copy>(texels: &[T], width: u32, height: u32, columns: u32, n: u32) -> Vec<T> {
+    let (width, height, columns, n) = (width as usize, height as usize, columns as usize, n as usize);
+    let mut scaled = Vec::with_capacity(columns * height * n);
     for row in texels.chunks(width).take(height) {
         let start = scaled.len();
-        scaled.extend(row.iter().flat_map(|&texel| std::iter::repeat_n(texel, n)));
+        // each column the texel it falls in, n of them a texel at the full scale
+        scaled.extend((0..columns).map(|x| row[x * width / columns]));
         for _ in 1..n {
-            scaled.extend_from_within(start..start + width * n);
+            scaled.extend_from_within(start..start + columns);
         }
     }
     scaled
@@ -7466,15 +7532,16 @@ fn scale_up<T: Copy>(texels: &[T], width: u32, height: u32, n: u32) -> Vec<T> {
 /// takes, the one at the middle of the square it was scaled to. at an even
 /// n the middle falls between two texels, where GPUs' blits pick either
 /// one as their rounding goes, and this takes the one the spec's floor does.
-fn scale_down_depth(data: &[u8], width: u32, height: u32, n: u32) -> Vec<u8> {
+fn scale_down_depth(data: &[u8], width: u32, height: u32, columns: u32, n: u32) -> Vec<u8> {
     let (width, height, n) = (width as usize, height as usize, n as usize);
-    let scaled = width * n;
-    let (words, stencil) = data.split_at(width * height * n * n * 4);
+    let scaled = columns as usize;
+    let (words, stencil) = data.split_at(scaled * height * n * 4);
     let mut out = vec![0u8; width * height * 5];
     let (out_words, out_stencil) = out.split_at_mut(width * height * 4);
     for y in 0..height {
         for x in 0..width {
-            let from = (y * n + n / 2) * scaled + x * n + n / 2;
+            // the middle of the columns it was scaled to, x * n + n / 2 at the full scale
+            let from = (y * n + n / 2) * scaled + (2 * x + 1) * scaled / (2 * width);
             let to = y * width + x;
             out_words[to * 4..to * 4 + 4].copy_from_slice(&words[from * 4..from * 4 + 4]);
             out_stencil[to] = stencil[from];
@@ -7980,7 +8047,7 @@ mod tests {
         let words: Vec<u32> = (0..width * height).map(|i| 0x0100_0000 * (i % 3) + i * 0x1111).collect();
         let stencil: Vec<u8> = (0..width * height).map(|i| (i * 7) as u8).collect();
         for n in 1..=8 {
-            let (up_words, up_stencil) = (scale_up(&words, width, height, n), scale_up(&stencil, width, height, n));
+            let (up_words, up_stencil) = (scale_up(&words, width, height, width * n, n), scale_up(&stencil, width, height, width * n, n));
             assert_eq!(up_words.len(), (width * height * n * n) as usize);
             // each texel fills its square of n by n
             let scaled = (width * n) as usize;
@@ -7992,7 +8059,7 @@ mod tests {
             data.extend_from_slice(&up_stencil);
             let mut expected: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             expected.extend_from_slice(&stencil);
-            assert_eq!(scale_down_depth(&data, width, height, n), expected, "n {n}");
+            assert_eq!(scale_down_depth(&data, width, height, width * n, n), expected, "n {n}");
         }
         // down, the middle of each square: x * n + n / 2, 4 * 3 + 2 at 4x
         let n = 4;
@@ -8001,10 +8068,33 @@ mod tests {
         let at = (2 * n + n / 2) * scaled + 3 * n + n / 2;
         data[(at * 4) as usize..(at * 4 + 4) as usize].copy_from_slice(&0xABCDEFu32.to_le_bytes());
         data[(width * height * n * n * 4 + at) as usize] = 0x5A;
-        let down = scale_down_depth(&data, width, height, n);
+        let down = scale_down_depth(&data, width, height, width * n, n);
         let to = (2 * width + 3) as usize;
         assert_eq!(&down[to * 4..to * 4 + 4], &0xABCDEFu32.to_le_bytes());
         assert_eq!(down[(width * height) as usize * 4 + to], 0x5A);
+    }
+
+    /// a squeezed depth buffer, half as many columns as the scale gives, scales up into the
+    /// left half and back down to the same, at the even scales and the odd ones.
+    #[test]
+    fn a_squeezed_depth_buffer_scales_up_and_down_the_same() {
+        let (width, height) = (8u32, 3u32);
+        let words: Vec<u32> = (0..width * height).map(|i| 0x0100_0000 * (i % 3) + i * 0x1111).collect();
+        let stencil: Vec<u8> = (0..width * height).map(|i| (i * 7) as u8).collect();
+        for n in 2..=8 {
+            let columns = width * n / 2;
+            let (up_words, up_stencil) = (scale_up(&words, width, height, columns, n), scale_up(&stencil, width, height, columns, n));
+            assert_eq!(up_words.len(), (columns * height * n) as usize);
+            for (i, &word) in up_words.iter().enumerate() {
+                let (x, y) = (i % columns as usize, (i / columns as usize) / n as usize);
+                assert_eq!(word, words[y * width as usize + x * width as usize / columns as usize], "n {n}, texel {i}");
+            }
+            let mut data: Vec<u8> = up_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            data.extend_from_slice(&up_stencil);
+            let mut expected: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            expected.extend_from_slice(&stencil);
+            assert_eq!(scale_down_depth(&data, width, height, columns, n), expected, "n {n}");
+        }
     }
 
     /// every 24-bit depth held as a float comes back the same, and the

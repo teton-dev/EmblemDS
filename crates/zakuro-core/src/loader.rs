@@ -111,6 +111,7 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     }
     system.cheats.extend(enhancements);
     system.tones = crate::enhancements::tones(title.program_id(), &build);
+    system.gpu.set_squeezed(crate::enhancements::squeezed(title.program_id(), &build));
     system.memory = memory::Memory::new(system.config.new3ds, app_bytes);
     system.kernel = crate::kernel::Kernel::new(
         title.program_id(),

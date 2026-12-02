@@ -232,6 +232,8 @@ pub struct Gpu {
     /// the texture copy a title makes of its 3D scene where it would have drawn the glow it
     /// was made to leave out, which brightens the scene first, see set_tone.
     tone: Option<ToneCopy>,
+    /// see set_squeezed, kept for a renderer made later.
+    squeezed: Vec<(u32, u32)>,
     fixed_attribute_words: usize,
     /// vertices sent through the same registers in immediate mode.
     immediate: Immediate,
@@ -292,6 +294,7 @@ impl Gpu {
             fixed_attributes: [[0.0, 0.0, 0.0, 1.0]; 16],
             fixed_attribute_staging: [0; 3],
             tone: None,
+            squeezed: Vec::new(),
             fixed_attribute_words: 0,
             immediate: Immediate::default(),
             pending_jump: None,
@@ -794,6 +797,7 @@ impl Gpu {
             Some(device) => raster::hardware::Hardware::with_device(device, true, kept)?,
             None => raster::hardware::Hardware::with_device(std::sync::Arc::new(raster::hardware::own_device()?), false, kept)?,
         };
+        hardware.set_squeezed(self.squeezed.clone());
         let scale = hardware.set_scale(scale);
         let shaded = if hardware.shades() { "" } else { ", vertices shaded on the CPU," };
         let direct = if hardware.direct() { ", shown straight from the GPU," } else { "" };
@@ -827,6 +831,17 @@ impl Gpu {
 
     /// the copy that marks where a title's 3D scene is brightened, from the next one on,
     /// none to stop.
+    /// the buffers, by address and width, a title draws twice as wide as the screen and
+    /// halves itself; above 1x the host's GPU draws them at half the scale across, so the
+    /// title's halving lands on the screen's own pixels instead of averaging two of them.
+    pub fn set_squeezed(&mut self, buffers: Vec<(u32, u32)>) {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.set_squeezed(buffers.clone());
+        }
+        self.squeezed = buffers;
+    }
+
     pub fn set_tone(&mut self, tone: Option<ToneCopy>) {
         self.tone = tone;
     }

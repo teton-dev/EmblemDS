@@ -70,6 +70,25 @@ const TONED: [(u64, &str, &str, zakuro_gpu::ToneCopy); 1] = [(
     zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1838_0000, size: 0x6_8000, lift: 1.0, gain: 1.33, contrast: 1.02, saturation: 1.375 },
 )];
 
+/// the buffers a title draws twice as wide as the screen and halves itself, its own
+/// supersampling, which the host's GPU draws at half the scale across above 1x: the title,
+/// the build, and each buffer's address and width. at 1x the title's own halving stays.
+const SQUEEZED: [(u64, &str, Buffers); 1] = [(
+    0x0004_0000_001B_4000,
+    "rev0",
+    // Fire Emblem Echoes' 3D scene, 480 of 512 columns drawn, color and depth, which a
+    // bilinear draw halves into the 240 of the top screen's (map and battle alike)
+    &[(0x1F00_0000, 512), (0x1F30_0000, 512)],
+)];
+
+/// buffers by address and width in pixels.
+type Buffers = &'static [(u32, u32)];
+
+/// the buffers of this build drawn at half the scale across above 1x, see SQUEEZED.
+pub fn squeezed(program_id: u64, build: &str) -> Vec<(u32, u32)> {
+    SQUEEZED.iter().filter(|&&(id, made_for, _)| id == program_id && made_for == build).flat_map(|&(.., buffers)| buffers.iter().copied()).collect()
+}
+
 /// the enhancements of this build that leave out a glow, and the copy marking where the scene
 /// is brightened in its place.
 pub fn tones(program_id: u64, build: &str) -> Vec<(String, zakuro_gpu::ToneCopy)> {
@@ -172,5 +191,12 @@ mod tests {
         for line in LIST.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with('=') && !line.contains('|')) {
             assert!(crate::cheats::is_code(line), "{line}");
         }
+    }
+
+    #[test]
+    fn only_echoes_rev0_draws_its_scene_squeezed() {
+        assert_eq!(squeezed(0x0004_0000_001B_4000, "rev0"), vec![(0x1F00_0000, 512), (0x1F30_0000, 512)]);
+        assert!(squeezed(0x0004_0000_001B_4000, "update 1.1").is_empty());
+        assert!(squeezed(0x0004_0000_000A_0500, "rev0").is_empty());
     }
 }

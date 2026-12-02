@@ -95,7 +95,8 @@ layout(std140, set = 0, binding = 3) uniform Draw {
     // the buffer update and buffer color registers, the alpha test and the
     // texture unit configuration
     uvec4 misc;
-    // per unit the configuration word and the border color
+    // per unit the configuration word, the border color and the u scale of a
+    // texture drawn into a squeezed buffer (0 for none)
     uvec4 units[3];
     // x, 1 a w-buffer, 2 depth from the fragment's z, y, lighting is on,
     // z and w, the depth map's scale and offset
@@ -167,12 +168,15 @@ vec4 sample_unit(uint unit, vec2 uv) {
     // texture pack's picture picks which of its sizes to draw with from all
     // of a fragment's neighbours
     vec4 sampled;
+    // a texture drawn into the left half of its buffer, squeezed across, reads at the u
+    // scale the unit's third word holds, 0 for none
+    vec2 at = units[unit].z != 0u ? vec2(st.x * uintBitsToFloat(units[unit].z), st.y) : st;
     if (unit == 0u) {
-        sampled = texture(texture0, st);
+        sampled = texture(texture0, at);
     } else if (unit == 1u) {
-        sampled = texture(texture1, st);
+        sampled = texture(texture1, at);
     } else {
-        sampled = texture(texture2, st);
+        sampled = texture(texture2, at);
     }
     bool border_s = (wrap_s & 3u) == 1u && (st.x < 0.0 || st.x >= 1.0);
     bool border_t = (wrap_t & 3u) == 1u && (st.y < 0.0 || st.y >= 1.0);
