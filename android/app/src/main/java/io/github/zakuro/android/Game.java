@@ -85,8 +85,20 @@ public final class Game extends NativeActivity {
         public void onDisplayRemoved(int id) { failedSecondDisplay=-1; updateSecondDisplay(); }
         public void onDisplayChanged(int id) { failedSecondDisplay=-1; updateSecondDisplay(); }
     };
+    /** True from onStart to onStop: the bottom screen only exists while the game is on screen, so Home frees that display. */
+    private boolean visible;
+    @Override protected void onStart() {
+        super.onStart();
+        visible = true;
+        updateSecondDisplay();
+    }
+    @Override protected void onStop() {
+        visible = false;
+        if (secondDisplay != null) { secondDisplay.dismiss(); secondDisplay = null; }
+        super.onStop();
+    }
     private void updateSecondDisplay() {
-        if (displays == null || settings == null || isFinishing()) return;
+        if (displays == null || settings == null || isFinishing() || !visible) return;
         // Settings are read at launch and every change from the pause menu restarts the game, so this only matters
         // if a setting ever turns live; the presentation must still go with the switch.
         if (!settings.flag("dual_display")) { if (secondDisplay != null) { secondDisplay.dismiss(); secondDisplay = null; } return; }
