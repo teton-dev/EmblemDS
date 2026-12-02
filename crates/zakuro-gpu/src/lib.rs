@@ -661,9 +661,10 @@ impl Gpu {
         // Hardware::strided_texture_copy
         #[cfg(feature = "vulkan")]
         // experiment 262144: strided copies take the CPU path, as before patch 0005 (D3), for A/B
+        // (a zero output width is one run whatever the skip, as the CPU copies it)
         if input_skip != 0
-            && (output_skip == 0 || output_skip == input_skip)
-            && (output_width == 0 || output_width == input_width)
+            && ((output_skip == 0 && (output_width == 0 || output_width == input_width))
+                || (output_skip == input_skip && output_width == input_width))
             && EXPERIMENT.load(std::sync::atomic::Ordering::Relaxed) & 262144 == 0
         {
             if let Some(hardware) = self.resources.hardware.as_mut() {

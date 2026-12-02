@@ -5326,6 +5326,8 @@ mod tests {
                 // one tile of each row of tiles: a line of 256 bytes, skipping the other 256
                 let input = COLOR + column * 256;
                 assert!(!hardware.strided_texture_copy(&mut memory, input, OUTPUT, 256, 128, 384, 0).unwrap(), "part of a tile");
+                // laid out as the input inside the input's own buffer, a second surface over it
+                assert!(!hardware.strided_texture_copy(&mut memory, input, COLOR + 512, 256, 256, 256, 256).unwrap(), "inside the input's buffer");
                 assert!(hardware.strided_texture_copy(&mut memory, input, OUTPUT, 512, 256, 256, 0).unwrap(), "the CPU did it");
                 // into a buffer laid out as the input's, whose skipped tiles keep their bytes
                 const LAID_OUT: u32 = 0x20_0000;

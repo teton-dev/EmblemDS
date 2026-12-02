@@ -4359,6 +4359,11 @@ impl Hardware {
                 continue;
             }
             if surface.addr < addr || surface.addr as u64 + size as u64 > end {
+                // part of one the GPU holds no drawing of (before_fill saw to the rest):
+                // its image no longer matches memory there, the next use looks again
+                if surface.overlaps(addr, bytes.len() as u32) && surface.dirty.is_none() {
+                    self.surfaces[index].checked = false;
+                }
                 continue;
             }
             let offset = (surface.addr - addr) as usize;
@@ -5914,11 +5919,17 @@ impl Hardware {
         });
         let Some((source, format, x, y, width, height)) = found else { return Ok(false) };
         let kind = Kind::Color(format);
-        self.begin()?;
         let (sa, sw, sh) = {
             let s = &self.surfaces[source];
             (s.addr, s.width, s.height)
         };
+        // laid out as the input, the output buffer is the input's width: one inside the
+        // input's own buffer would be a second surface over its memory, which the CPU has
+        // to sort out
+        if output_skip != 0 && (output as u64) < sa as u64 + self.surfaces[source].size() as u64 && sa < output + lines * (line + output_skip) {
+            return Ok(false);
+        }
+        self.begin()?;
         let target = loop {
             let source_again = self.surface_rows(memory, sa, (sw, sh), kind, true, Some((y, y + height)), false)?;
             let target = self.surface(memory, output, (if output_skip == 0 { width } else { sw }, height), kind, true)?;
@@ -5929,6 +5940,10 @@ impl Hardware {
                 break target;
             }
         };
+        // the picture in between would need copying too, which the CPU path takes care of
+        if self.surfaces[source].twinned || self.surfaces[target].twinned {
+            return Ok(false);
+        }
         self.copy_rect(source, (x, y), target, (0, 0), (width, height));
         self.surfaces[target].changed();
         self.surfaces[target].guard_writes(memory);
