@@ -171,6 +171,7 @@ final class Sidebar {
         w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         w.setLayout(-1, -1);
         w.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
+        if (d instanceof Presentation) w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
         w.getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         return d;
     }
@@ -207,11 +208,64 @@ final class Sidebar {
 
     /**
      * Shows a dialog the menu opened. Made from the menu's window on the bottom screen, it has to be a window of that
-     * kind (a presentation, type 2037 as WindowManager defines it): an ordinary dialog's window is refused there.
+     * kind (a presentation, type 2037 as WindowManager defines it): an ordinary dialog's window is refused there. Like
+     * the menu's, it takes no input focus there (see onKey).
      */
     private void show(Dialog d) {
-        if (dialog instanceof Presentation) d.getWindow().setType(TYPE_PRESENTATION);
+        if (dialog instanceof Presentation) {
+            d.getWindow().setType(TYPE_PRESENTATION);
+            d.getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+            child = d;
+        }
         d.show();
+    }
+
+    /** the dialog the menu opened on the bottom screen, which gets the keys while it shows */
+    private Dialog child;
+
+    /**
+     * Keys for the menu on the bottom screen, which Game passes on. The menu's windows there take no input focus: a
+     * focusable window that is touched makes the bottom screen the one keys go to, and it stays so after the menu closes,
+     * so the controller and Back would reach the bottom screen's own app instead of the game. Without focus, the
+     * framework moves no focus between rows either; this does. On one screen the menu's window has the keys itself.
+     */
+    boolean onKey(KeyEvent e) {
+        if (!open || !(dialog instanceof Presentation)) return false;
+        int code = e.getKeyCode();
+        boolean up = e.getAction() == KeyEvent.ACTION_UP;
+        if (child != null && child.isShowing()) {
+            View tree = child.getWindow().getDecorView();
+            if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) { if (up) child.cancel(); return true; }
+            return navigate(tree, e);
+        }
+        child = null;
+        if (code == KeyEvent.KEYCODE_BUTTON_A) return navigate(root, e);
+        if (key(code, e)) return true;
+        return navigate(root, e);
+    }
+
+    /** Hands a key to the focused view of a window that has no input focus; moves the focus on the d-pad. */
+    private boolean navigate(View tree, KeyEvent e) {
+        View focused = tree.findFocus();
+        int code = e.getKeyCode();
+        // A confirms like the d-pad's centre (a list's item, a button, a check box)
+        KeyEvent sent = code == KeyEvent.KEYCODE_BUTTON_A
+                ? new KeyEvent(e.getDownTime(), e.getEventTime(), e.getAction(), KeyEvent.KEYCODE_DPAD_CENTER, e.getRepeatCount(), e.getMetaState())
+                : e;
+        if (focused != null && tree.dispatchKeyEvent(sent)) return true;
+        int direction;
+        switch (code) {
+            case KeyEvent.KEYCODE_DPAD_UP: direction = View.FOCUS_UP; break;
+            case KeyEvent.KEYCODE_DPAD_DOWN: direction = View.FOCUS_DOWN; break;
+            case KeyEvent.KEYCODE_DPAD_LEFT: direction = View.FOCUS_LEFT; break;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: direction = View.FOCUS_RIGHT; break;
+            default: return code == KeyEvent.KEYCODE_BUTTON_A || code == KeyEvent.KEYCODE_DPAD_CENTER;
+        }
+        if (e.getAction() != KeyEvent.ACTION_DOWN) return true;
+        View next = focused == null ? null : focused.focusSearch(direction);
+        if (next != null) next.requestFocusFromTouch();
+        else if (focused == null) tree.requestFocus(View.FOCUS_DOWN);
+        return true;
     }
 
     private static final int TYPE_PRESENTATION = 2037; // WindowManager.LayoutParams.TYPE_PRESENTATION, which is not in the SDK
@@ -236,7 +290,7 @@ final class Sidebar {
     private boolean key(int code, KeyEvent e) {
         boolean up = e.getAction() == KeyEvent.ACTION_UP;
         if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) { if (up) back(); return true; }
-        if (code == KeyEvent.KEYCODE_BUTTON_MODE || code == KeyEvent.KEYCODE_BUTTON_START) { if (up) close(); return true; }
+        if (code == KeyEvent.KEYCODE_BUTTON_MODE || code == KeyEvent.KEYCODE_BUTTON_START || code == KeyEvent.KEYCODE_BUTTON_THUMBR) { if (up) close(); return true; }
         if (code == KeyEvent.KEYCODE_BUTTON_A) {
             View f = dialog == null ? null : dialog.getCurrentFocus();
             if (up && f != null) f.performClick();
@@ -269,7 +323,11 @@ final class Sidebar {
     // ---- layout ----
 
     private void build() {
-        root = new FrameLayout(game);
+        // a swipe in from an edge closes the menu, as it opened it (the bottom screen has no system back gesture); watched, not swallowed
+        EdgeSwipe swipe = new EdgeSwipe(dp, game::edgeSwipe);
+        root = new FrameLayout(game) {
+            @Override public boolean dispatchTouchEvent(MotionEvent e) { swipe.onTouch(e, getWidth()); return super.dispatchTouchEvent(e); }
+        };
         scrim = new View(game);
         scrim.setBackgroundColor(0x99000000);
         scrim.setOnClickListener(v -> close());
@@ -294,8 +352,38 @@ final class Sidebar {
         ss.setSpan(new android.text.style.ForegroundColorSpan(Exalt.MUTED), 7, ss.length(), 0);
         ss.setSpan(new android.text.style.StyleSpan(Typeface.NORMAL), 7, ss.length(), 0);
         title.setText(ss);
-        title.setPadding(px(20), px(14), px(20), px(4));
-        panel.addView(title);
+        title.setPadding(0, 0, 0, 0);
+        // the game's wordmark beside the name (read from the game's own file; absent until it is read, or where it can't be)
+        ImageView logo = new ImageView(game);
+        logo.setAdjustViewBounds(true);
+        logo.setScaleType(ImageView.ScaleType.FIT_START);
+        logo.setVisibility(View.GONE);
+        logo.setContentDescription("Fire Emblem Awakening");
+        LinearLayout head = new LinearLayout(game);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(px(20), px(14), px(64), px(4));
+        head.addView(title);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, px(40), 1f);
+        lp.setMargins(px(16), 0, 0, 0);
+        head.addView(logo, lp);
+        FrameLayout header = new FrameLayout(game);
+        header.addView(head, new FrameLayout.LayoutParams(-1, -2));
+        // closes the menu without a swipe
+        ImageView x = new ImageView(game);
+        x.setImageDrawable(new Glyph(Glyph.Kind.CLOSE, Exalt.INK, Exalt.GOLD_SOFT));
+        x.setBackground(focusBg());
+        x.setContentDescription("Close the menu");
+        x.setOnClickListener(v -> close());
+        x.setPadding(px(6), px(6), px(6), px(6));
+        FrameLayout.LayoutParams xp = new FrameLayout.LayoutParams(px(44), px(44), Gravity.TOP | Gravity.END);
+        xp.setMargins(0, px(10), px(10), 0);
+        header.addView(x, xp);
+        panel.addView(header, new LinearLayout.LayoutParams(-1, -2));
+        new Thread(() -> {
+            android.graphics.Bitmap mark = Logo.load(game, id);
+            if (mark != null) game.runOnUiThread(() -> { logo.setImageBitmap(mark); logo.setVisibility(View.VISIBLE); });
+        }, "exalt-logo").start();
         View accent = new View(game);
         GradientDrawable ab = new GradientDrawable();
         ab.setColor(Exalt.GOLD); ab.setCornerRadius(px(2));
@@ -316,17 +404,17 @@ final class Sidebar {
     }
 
     private void buildMain() {
-        apply = row("Apply and restart", v -> restart());
+        apply = row("Apply and restart", Glyph.Kind.APPLY, v -> restart());
         apply.setTextColor(Exalt.GOLD);
         apply.setTypeface(Typeface.DEFAULT_BOLD);
         main.addView(apply);
-        main.addView(row("Resume", v -> close()));
-        main.addView(row("Quick Save", v -> { game.command(Game.SAVE); close(); }));
-        main.addView(row("Quick Load", v -> { close(true); game.confirmLoad(); }));
-        main.addView(row("Save to slot", v -> { close(true); game.slotMenu(true); }));
-        main.addView(row("Load from slot", v -> { close(true); game.slotMenu(false); }));
-        main.addView(row("Export saves", v -> exportSaves()));
-        main.addView(row("Import saves", v -> importSaves()));
+        main.addView(row("Resume", Glyph.Kind.RESUME, v -> close()));
+        main.addView(row("Quick Save", Glyph.Kind.QUICK_SAVE, v -> { game.command(Game.SAVE); close(); }));
+        main.addView(row("Quick Load", Glyph.Kind.QUICK_LOAD, v -> { close(true); game.confirmLoad(); }));
+        main.addView(row("Save to slot", Glyph.Kind.SLOT_SAVE, v -> { close(true); game.slotMenu(true); }));
+        main.addView(row("Load from slot", Glyph.Kind.SLOT_LOAD, v -> { close(true); game.slotMenu(false); }));
+        main.addView(row("Export saves", Glyph.Kind.EXPORT, v -> exportSaves()));
+        main.addView(row("Import saves", Glyph.Kind.IMPORT, v -> importSaves()));
         main.addView(divider());
 
         // performance monitor: live
@@ -355,14 +443,14 @@ final class Sidebar {
         main.addView(label("Takes effect after Apply and restart"));
         Button combat = row("", null);
         combat.setText("Combat: " + COMBAT[Exalt.combat(s)] + "  ▾");
-        combat.setOnClickListener(v -> choose(combat, COMBAT, Exalt.combat(s), i -> {
+        combat.setOnClickListener(v -> choose("Combat", COMBAT, Exalt.combat(s), i -> {
             Exalt.setCombat(s, i); save(); combat.setText("Combat: " + COMBAT[i] + "  ▾");
         }));
         main.addView(combat);
         String[] scales = {"1× (native)", "2×", "3×", "4×"};
         Button res = row("", null);
         res.setText("Resolution: " + scales[s.resolution - 1] + "  ▾");
-        res.setOnClickListener(v -> choose(res, scales, s.resolution - 1, i -> {
+        res.setOnClickListener(v -> choose("Resolution", scales, s.resolution - 1, i -> {
             s.resolution = i + 1; save(); res.setText("Resolution: " + scales[i] + "  ▾");
         }));
         main.addView(res);
@@ -395,21 +483,21 @@ final class Sidebar {
 
         // (Recall Fate is chosen from the game's own map menu; "Replace native game code" is left out for now: setup
         // builds the game code on the device)
-        main.addView(row("Mods / textures", v -> show(mods)));
-        main.addView(row("GPU driver", v -> show(drivers)));
-        main.addView(row("All settings", v -> { close(true); game.openSettings(); }));
+        main.addView(row("Mods / textures", Glyph.Kind.MODS, v -> show(mods)));
+        main.addView(row("GPU driver", Glyph.Kind.GPU, v -> show(drivers)));
+        main.addView(row("All settings", Glyph.Kind.SETTINGS, v -> { close(true); game.openSettings(); }));
         main.addView(divider());
         if (ExaltTelemetry.available(game))
             main.addView(check("Share anonymous diagnostics", ExaltTelemetry.enabled(game), on -> {
                 ExaltTelemetry.setConsent(game, on);
                 game.telemetry(on);
             }));
-        main.addView(row("Save diagnostic log", v -> saveLog()));
-        if (ExaltUpdater.available(game)) main.addView(row("Check for updates", v -> checkUpdate()));
+        main.addView(row("Save diagnostic log", Glyph.Kind.LOG, v -> saveLog()));
+        if (ExaltUpdater.available(game)) main.addView(row("Check for updates", Glyph.Kind.UPDATE, v -> checkUpdate()));
         main.addView(divider());
-        main.addView(row("Restart game", v -> { close(true); game.confirmRestart(); }));
-        main.addView(row("Set up the game again", v -> { close(true); game.confirmHome(); }));
-        Button quit = row("Quit ExaltDS", v -> { close(true); game.confirmQuit(); });
+        main.addView(row("Restart game", Glyph.Kind.RESTART, v -> { close(true); game.confirmRestart(); }));
+        main.addView(row("Set up the game again", Glyph.Kind.SETUP, v -> { close(true); game.confirmHome(); }));
+        Button quit = row("Quit ExaltDS", Glyph.Kind.QUIT, v -> { close(true); game.confirmQuit(); });
         quit.setTextColor(Exalt.DANGER);
         main.addView(quit);
     }
@@ -545,7 +633,7 @@ final class Sidebar {
         names[0] = "System driver";
         int at = 0;
         for (int i = 0; i < list.size(); i++) { names[i + 1] = list.get(i)[1].trim(); if (s.flag("custom_driver") && list.get(i)[0].equals(s.driver)) at = i + 1; }
-        choose(driverRow, names, at, i -> {
+        choose("GPU driver", names, at, i -> {
             s.values.put("custom_driver", i > 0);
             if (i > 0) s.driver = list.get(i - 1)[0];
             save(); refreshDrivers();
@@ -819,11 +907,12 @@ final class Sidebar {
     private interface Toggle { void on(boolean v); }
     private interface Choice { void pick(int i); }
 
-    private void choose(View anchor, String[] names, int selected, Choice c) {
-        PopupMenu m = new PopupMenu(game, anchor);
-        for (int i = 0; i < names.length; i++) m.getMenu().add(0, i, i, (i == selected ? "● " : "    ") + names[i]);
-        m.setOnMenuItemClickListener(it -> { c.pick(it.getItemId()); return true; });
-        m.show();
+    /** A list to choose from, as a dialog of the menu (a popup's window would take input focus on the bottom screen). */
+    private void choose(String title, String[] names, int selected, Choice c) {
+        AlertDialog d = new AlertDialog.Builder(ui(), game.palette().dialogTheme()).setTitle(title)
+                .setSingleChoiceItems(names, selected, (x, i) -> { c.pick(i); x.dismiss(); })
+                .setNegativeButton("Cancel", null).create();
+        show(d); game.palette().dialog(d, false);
     }
 
     private void toast(String t) { Toast.makeText(game, t, Toast.LENGTH_LONG).show(); }
@@ -866,6 +955,16 @@ final class Sidebar {
         d.addState(new int[]{android.R.attr.state_focused}, hi);
         d.addState(new int[]{}, new ColorDrawable(Color.TRANSPARENT));
         return d;
+    }
+
+    /** A row led by one of the menu's icons. */
+    private Button row(String label, Glyph.Kind icon, View.OnClickListener l) {
+        Button b = row(label, l);
+        Glyph g = new Glyph(icon, Exalt.GOLD, Exalt.GOLD_SOFT);
+        g.setBounds(0, 0, px(30), px(30));
+        b.setCompoundDrawables(g, null, null, null);
+        b.setCompoundDrawablePadding(px(12));
+        return b;
     }
 
     private Button row(String label, View.OnClickListener l) {

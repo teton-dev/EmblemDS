@@ -67,7 +67,17 @@ public final class Game extends NativeActivity {
                 .setPositiveButton("Quit",(d,w) -> { nativeCommand(EXIT); finishAndRemoveTask(); }).setNegativeButton("Cancel",null)
                 .setOnDismissListener(d -> nativeCommand(RESUME)));
     }
-    private void menu() { if (exalt && sidebar != null) { if (sidebar.isOpen()) sidebar.close(); else if (!menuOpen && errorDialog==null) sidebar.open(); } else pauseMenu(); }
+    /**
+     * When the last edge swipe on the bottom screen was. Where the system has a back gesture there, it also sends Back for
+     * the same swipe (to the game, while the game's screen has the keys): that Back is the same request and is ignored.
+     */
+    private long edgeSwiped = -SWIPE_BACK_MS;
+    private static final long SWIPE_BACK_MS = 1000;
+    private boolean backOfSwipe() { return android.os.SystemClock.uptimeMillis() - edgeSwiped < SWIPE_BACK_MS; }
+    /** A swipe in from an edge of the bottom screen (Game's or the menu's): opens or closes the menu. */
+    void edgeSwipe() { edgeSwiped = android.os.SystemClock.uptimeMillis(); toggleMenu(); }
+    private void menu() { if (!backOfSwipe()) toggleMenu(); }
+    private void toggleMenu() { if (exalt && sidebar != null) { if (sidebar.isOpen()) sidebar.close(); else if (!menuOpen && errorDialog==null) sidebar.open(); } else pauseMenu(); }
     private native void nativeButton(int keyCode, boolean pressed);
     private native void nativeStick(int stick, float x, float y);
     private native void nativeTouch(int mask, float x, float y);
@@ -126,7 +136,11 @@ public final class Game extends NativeActivity {
             public void surfaceChanged(android.view.SurfaceHolder holder,int format,int width,int height) { nativeSecondSurface(holder.getSurface()); }
             public void surfaceDestroyed(android.view.SurfaceHolder holder) { nativeSecondSurface(null); }
         });
+        // the bottom screen has no system back gesture of its own: a swipe in from either edge opens the menu
+        EdgeSwipe back = new EdgeSwipe(getResources().getDisplayMetrics().density, () -> runOnUiThread(this::edgeSwipe));
         surface.setOnTouchListener((v,event) -> {
+            // before the focus check: touching the bottom screen can leave the top screen's window without focus
+            if (back.onTouch(event, v.getWidth())) return true;
             if (!hasWindowFocus()) return true;
             int action=event.getActionMasked();
             boolean pressed=action != android.view.MotionEvent.ACTION_UP && action != android.view.MotionEvent.ACTION_CANCEL;
@@ -317,7 +331,11 @@ public final class Game extends NativeActivity {
     }
     @Override public void onBackPressed() { menu(); }
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
-        if((event.getKeyCode()==KeyEvent.KEYCODE_BACK || event.getKeyCode()==KeyEvent.KEYCODE_BUTTON_MODE) && !menuOpen && errorDialog==null) {
+        if (event.getKeyCode()==KeyEvent.KEYCODE_BACK && backOfSwipe()) return true;
+        // the menu on the bottom screen takes no input focus: its keys come through here
+        if (exalt && sidebar != null && sidebar.onKey(event)) return true;
+        // R3 opens the menu from the game at any time (the Sidebar's own key handler closes it)
+        if((event.getKeyCode()==KeyEvent.KEYCODE_BACK || event.getKeyCode()==KeyEvent.KEYCODE_BUTTON_MODE || (exalt && event.getKeyCode()==KeyEvent.KEYCODE_BUTTON_THUMBR)) && !menuOpen && errorDialog==null) {
             if(event.getAction()==KeyEvent.ACTION_UP) menu(); return true;
         }
         return super.dispatchKeyEvent(event);

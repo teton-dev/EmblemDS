@@ -368,12 +368,17 @@ static REPEATS_SKIPPED: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomic
 static CPU_SCREENS: [std::sync::atomic::AtomicU32; 2] = [std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)];
 
 impl Input {
-    fn read(&mut self, app: &AndroidApp, surface: Option<&Surface>, settings: &Advanced) {
+    /// `paused`: the app's menu has the game paused; every event goes on to Java (ExaltDS's menu on the bottom screen
+    /// takes no input focus, so its keys come through the game's window).
+    fn read(&mut self, app: &AndroidApp, surface: Option<&Surface>, settings: &Advanced, paused: bool) {
         let Ok(mut events) = app.input_events_iter() else {
             return;
         };
         let mut menu = false;
         while events.next(|event| {
+            if paused {
+                return InputStatus::Unhandled;
+            }
             match event {
                 InputEvent::KeyEvent(key) => {
                     let code = u32::from(key.key_code()) as i32;
@@ -700,7 +705,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     parked = None;
                     audio = None;
                 }
-                MainEvent::InputAvailable => input.read(app, surface.as_ref(), &settings),
+                MainEvent::InputAvailable => input.read(app, surface.as_ref(), &settings, paused),
                 MainEvent::RedrawNeeded { .. } => {
                     if let (Some(s), Some(system)) = (&mut surface, &mut system) {
                         if let Err(e) = s.present(system, (settings.right_stick == RightStick::Cursor).then_some(input.cursor), Repeats::Show) {
@@ -1050,7 +1055,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 std::thread::yield_now();
             }
         }
-        input.read(app, Some(s), &settings);
+        input.read(app, Some(s), &settings, paused);
         let motion = if settings.motion_enabled {
             sensors.as_mut().and_then(|s| s.sample(rotation))
         } else {
