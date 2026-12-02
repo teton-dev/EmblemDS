@@ -4919,8 +4919,9 @@ impl Hardware {
         };
         let raise = (height - draw.height) as i32;
         // what the draw replaces, in a buffer of its own height alone, where
-        // its rows are the window's
-        let replaces = if raise == 0 { replaces(draw) } else { Replaces::default() };
+        // its rows are the window's. a draw only into the twins leaves the
+        // buffers themselves as they were
+        let replaces = if raise == 0 && pass != Pass::Twin { replaces(draw) } else { Replaces::default() };
         // a flush looking one of them up drops what the other had checked
         let (color, depth) = loop {
             let size = (draw.width, height);
