@@ -1060,18 +1060,28 @@ struct Replaces {
 const EXPERIMENTS_SKIPPING_WRITES: u32 = 0b1111 | 64 | 4096 | 8192;
 
 /// works out what a draw replaces: one placed on the CPU as a single
-/// rectangle over every row, as wide as its scissor, with nothing that
-/// keeps a pixel of what was there or lets a fragment fail. the scissor has
-/// to leave out no more than a sixteenth of the columns, the padding of a
-/// screen's width rounded up for the buffer (240 of 256, 480 of 512), which
-/// is never drawn: the bytes there keep what memory held rather than what a
-/// buffer of another shape drew over them.
+/// rectangle over every row, as wide as its scissor, that may_replace them.
 fn replaces(draw: &Draw) -> Replaces {
+    let Geometry::Placed { vertices, indices } = draw.geometry else { return Replaces::default() };
+    let [_, _, right, top] = draw.scissor;
+    match may_replace(draw) {
+        may if (may.color || may.depth) && covers(vertices, indices, (right as f32, top as f32)) => may,
+        _ => Replaces::default(),
+    }
+}
+
+/// what a draw replaces if its triangles cover its scissor, from its state
+/// alone: a scissor over every row with nothing that keeps a pixel of what
+/// was there or lets a fragment fail. the scissor has to leave out no more
+/// than a sixteenth of the columns, the padding of a screen's width rounded
+/// up for the buffer (240 of 256, 480 of 512), which is never drawn: the
+/// bytes there keep what memory held rather than what a buffer of another
+/// shape drew over them.
+fn may_replace(draw: &Draw) -> Replaces {
     let r = draw.registers;
     let none = Replaces::default();
     let [left, bottom, right, top] = draw.scissor;
     let (width, height) = (draw.width as i32, draw.height as i32);
-    let Geometry::Placed { vertices, indices } = draw.geometry else { return none };
     if left != 0 || bottom != 0 || top != height || right <= 0 || width - right > width / 16 {
         return none;
     }
@@ -1079,7 +1089,7 @@ fn replaces(draw: &Draw) -> Replaces {
     // alpha, and the experiments that skip draws, drop depth or narrow the scissor off (the
     // shading ones still write every pixel)
     let usual = r[REG_COLOR_OPERATION] & 3 == 0 && r[REG_ALPHA_TEST] & 1 == 0;
-    if !usual || crate::EXPERIMENT.load(Ordering::Relaxed) & EXPERIMENTS_SKIPPING_WRITES != 0 || !covers(vertices, indices, (right as f32, top as f32)) {
+    if !usual || crate::EXPERIMENT.load(Ordering::Relaxed) & EXPERIMENTS_SKIPPING_WRITES != 0 {
         return none;
     }
     let mask = r[REG_DEPTH_COLOR_MASK];
@@ -2606,6 +2616,23 @@ impl Hardware {
         self.shades
     }
 
+    /// whether a draw would replace rows that another buffer over the same
+    /// memory drew and memory lacks, were its triangles placed on the CPU,
+    /// where replaces can see them cover its scissor. a draw the GPU shades
+    /// has that buffer brought down first, a wait for the GPU.
+    pub(super) fn replaces_if_placed(&self, draw: &Draw) -> bool {
+        let may = may_replace(draw);
+        let drawn_over = |addr: u32, kind: Kind| {
+            let len = draw.width * draw.height * kind.bytes();
+            self.surfaces.iter().any(|s| {
+                let same = s.addr == addr && s.width == draw.width && s.height == draw.height && s.kind == kind;
+                !s.retired && !same && s.dirty_overlaps(addr, len)
+            })
+        };
+        (may.color && drawn_over(draw.target, Kind::Color(draw.format)))
+            || (may.depth && draw.depth.is_some_and(|(addr, bytes)| drawn_over(addr, Kind::Depth(bytes))))
+    }
+
     /// how many times the console's resolution it draws at.
     pub fn scale(&self) -> u32 {
         self.scale
@@ -3390,6 +3417,7 @@ impl Hardware {
             }
         }
         if !others.is_empty() {
+            self.log_write_back(format_args!("{}x{} {kind:?} at 0x{addr:08X} rows {rows:?}", width, height), &others);
             let t = std::time::Instant::now();
             let done = self.write_back(memory, others);
             note_caller(Caller::Rows, t);
@@ -3418,6 +3446,7 @@ impl Hardware {
                 // memory changed beside rows the GPU drew and it lacks, which
                 // an upload alone would lose. they come down first, along
                 // with what changed
+                self.log_write_back(format_args!("memory changed under 0x{addr:08X}, which"), &[index]);
                 let t = std::time::Instant::now();
                 let done = self.write_back(memory, vec![index]);
                 note_caller(Caller::Rows, t);
@@ -5577,16 +5606,7 @@ impl Hardware {
         let overlapping: Vec<usize> =
             (0..self.surfaces.len()).filter(|&i| kept(&self.surfaces[i]) && self.surfaces[i].overlaps(addr, len)).collect();
         let dirty: Vec<usize> = overlapping.iter().copied().filter(|&i| self.surfaces[i].dirty_overlaps(addr, len)).collect();
-        if !dirty.is_empty() && log::log_enabled!(target: "zakuro_gpu::writeback", log::Level::Debug) {
-            let what: Vec<String> = dirty
-                .iter()
-                .map(|&i| {
-                    let s = &self.surfaces[i];
-                    format!("0x{:08X} {}x{} {:?}{}", s.addr, s.width, s.height, s.kind, if s.tiled { "" } else { " linear" })
-                })
-                .collect();
-            log::debug!(target: "zakuro_gpu::writeback", "sync 0x{addr:08X}+0x{len:X} writes back {}", what.join(", "));
-        }
+        self.log_write_back(format_args!("sync 0x{addr:08X}+0x{len:X}"), &dirty);
         let t = std::time::Instant::now();
         let done = self.write_back(memory, dirty);
         note_caller(Caller::Sync, t);
@@ -7095,6 +7115,22 @@ impl Hardware {
     /// writes the given surfaces back to guest memory, from their captures
     /// when those still hold them, else running the batch and reading them
     /// back.
+    /// at debug level for zakuro_gpu::writeback, the surfaces a write-back is about to bring down
+    /// and what asked for it
+    fn log_write_back(&self, why: std::fmt::Arguments, dirty: &[usize]) {
+        if dirty.is_empty() || !log::log_enabled!(target: "zakuro_gpu::writeback", log::Level::Debug) {
+            return;
+        }
+        let what: Vec<String> = dirty
+            .iter()
+            .map(|&i| {
+                let s = &self.surfaces[i];
+                format!("0x{:08X} {}x{} {:?}{}", s.addr, s.width, s.height, s.kind, if s.tiled { "" } else { " linear" })
+            })
+            .collect();
+        log::debug!(target: "zakuro_gpu::writeback", "{why} writes back {}", what.join(", "));
+    }
+
     fn write_back<M: GpuMemory>(&mut self, memory: &mut M, dirty: Vec<usize>) -> Result<(), String> {
         let start = std::time::Instant::now();
         let result = self.write_back_inner(memory, dirty);
@@ -7784,6 +7820,54 @@ mod tests {
         // a point inside the rectangle
         let inner = [at(0.0, 400.0), at(0.0, 0.0), at(240.0, 400.0), at(120.0, 200.0)];
         assert!(!covers(&inner, &[0, 1, 2, 2, 1, 3], (240.0, 400.0)));
+    }
+
+    #[test]
+    fn the_state_of_echoes_copy_downs_lets_them_replace_their_buffers() {
+        let (lighting, procedural, fog) = (Tables::default(), proctex::Tables::default(), fog::Table::default());
+        let textures = [None, None, None];
+        // the registers of Echoes' battle draws into its 256x400 buffers
+        let state = |blend: u32, mask: u32, scissor: [i32; 4], depth: Option<(u32, u32)>| {
+            let mut registers = vec![0u32; 0x300];
+            registers[REG_COLOR_OPERATION] = 0x00E4_0100;
+            registers[REG_ALPHA_TEST] = 0x10;
+            registers[REG_STENCIL_TEST] = 0xFF00_FF10;
+            registers[REG_BLEND_FUNC] = blend;
+            registers[REG_DEPTH_COLOR_MASK] = mask;
+            registers[REG_COLOR_BUFFER_WRITE] = 15;
+            registers[REG_DEPTH_STENCIL_WRITE] = if depth.is_some() { 2 } else { 0 };
+            let draw = Draw {
+                registers: &registers,
+                target: 0x1F00_0000,
+                format: ColorFormat::Rgba8,
+                width: 256,
+                height: 400,
+                scissor,
+                depth,
+                depth_map: DepthMap::read(&registers),
+                geometry: Geometry::Placed { vertices: &[], indices: &[] },
+                textures: &textures,
+                lighting: None,
+                tables: &lighting,
+                proctex: false,
+                proctex_tables: &procedural,
+                fog: false,
+                fog_table: &fog,
+            };
+            let may = may_replace(&draw);
+            (may.color, may.depth)
+        };
+        let whole = [0, 0, 240, 400];
+        let depth = Some((0x1F30_0000, 3));
+        // the scene copied down, blending ONE and ZERO
+        assert_eq!(state(0x0101_0000, 0xF10, whole, None), (true, false));
+        // its depth copied down, the test passing always and written, the color kept (ZERO and ONE)
+        assert_eq!(state(0x1010_0000, 0x1F11, whole, depth), (false, true));
+        // the depth tested, less or equal
+        assert_eq!(state(0x0101_0000, 0x1F51, whole, depth), (false, false));
+        // the UI blended over it, and a scissor short of the rows
+        assert_eq!(state(0x7676_0000, 0xF10, whole, None), (false, false));
+        assert_eq!(state(0x0101_0000, 0xF10, [0, 0, 240, 320], None), (false, false));
     }
 
     #[test]

@@ -3397,12 +3397,22 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
                 viewport,
                 cull: cull_mode,
             };
-            let drawn = hardware.draw(memory, &state.hardware(registers, hardware::Geometry::Shaded(&shading)));
+            let draw = state.hardware(registers, hardware::Geometry::Shaded(&shading));
             let triangles = primitives.triangles() as u32;
+            // a quad that would replace what another buffer drew over the
+            // same memory is shaded on the CPU instead, which places its
+            // corners where the surface cache sees that it does, and then
+            // has no need to bring that buffer down first. Echoes copies its
+            // scene down over the same memory with such quads every frame
+            let drawn = match triangles <= 2 && hardware.replaces_if_placed(&draw) {
+                true => None,
+                false => Some(hardware.draw(memory, &draw)),
+            };
             resources.triangles = assembled;
             match drawn {
-                Ok(()) => return Some(triangles),
-                Err(error) => log::error!("the GPU could not shade, {error}, shading on the CPU"),
+                None => {}
+                Some(Ok(())) => return Some(triangles),
+                Some(Err(error)) => log::error!("the GPU could not shade, {error}, shading on the CPU"),
             }
         }
     }
