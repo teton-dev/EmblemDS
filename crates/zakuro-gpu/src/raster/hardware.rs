@@ -5870,14 +5870,27 @@ impl Hardware {
     /// tiles each, skipping the rest of the row (input line + skip = the row of tiles of a
     /// tiled color surface the GPU holds), into a dense output, is the rectangle of those
     /// tiles copied into a tiled buffer as wide as a line, on the GPU at the render scale.
-    /// false for anything else, for the CPU.
-    pub(crate) fn strided_texture_copy<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, line: u32, skip: u32) -> Result<bool, String> {
-        if line == 0 || skip == 0 || !size.is_multiple_of(line) {
+    /// an output skipping as much as the input (output_skip = skip) is a buffer as wide as
+    /// the input's, the rectangle copied into its first columns and the rest left as they
+    /// are: Echoes copies its battle scene's 240 shown columns of 256 into a buffer of its
+    /// own each frame of a swirl, for the next frame to draw over. false for anything
+    /// else, for the CPU.
+    pub(crate) fn strided_texture_copy<M: GpuMemory>(
+        &mut self,
+        memory: &mut M,
+        input: u32,
+        output: u32,
+        size: u32,
+        line: u32,
+        skip: u32,
+        output_skip: u32,
+    ) -> Result<bool, String> {
+        if line == 0 || skip == 0 || !size.is_multiple_of(line) || (output_skip != 0 && output_skip != skip) {
             return Ok(false);
         }
         let lines = size / line;
-        // the output's bytes, written densely
-        if input < output + size && output < input + lines * (line + skip) {
+        // the bytes either side spans
+        if input < output + lines * (line + output_skip) && output < input + lines * (line + skip) {
             return Ok(false);
         }
         let found = (0..self.surfaces.len()).find_map(|i| {
@@ -5908,7 +5921,7 @@ impl Hardware {
         };
         let target = loop {
             let source_again = self.surface_rows(memory, sa, (sw, sh), kind, true, Some((y, y + height)), false)?;
-            let target = self.surface(memory, output, (width, height), kind, true)?;
+            let target = self.surface(memory, output, (if output_skip == 0 { width } else { sw }, height), kind, true)?;
             if source_again != source || target == source {
                 return Ok(false);
             }

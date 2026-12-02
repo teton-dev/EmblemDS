@@ -657,14 +657,17 @@ impl Gpu {
         // one contiguous run out of a buffer the host GPU drew stays on the
         // GPU, at the render scale, see Hardware::texture_copy
         // lines of whole tiles out of a buffer the host GPU drew, into a dense
-        // output, are a rectangle of it, see Hardware::strided_texture_copy
+        // output or one laid out as the input, are a rectangle of it, see
+        // Hardware::strided_texture_copy
         #[cfg(feature = "vulkan")]
         // experiment 262144: strided copies take the CPU path, as before patch 0005 (D3), for A/B
-        if input_skip != 0 && output_skip == 0 && (output_width == 0 || output_width == input_width)
+        if input_skip != 0
+            && (output_skip == 0 || output_skip == input_skip)
+            && (output_width == 0 || output_width == input_width)
             && EXPERIMENT.load(std::sync::atomic::Ordering::Relaxed) & 262144 == 0
         {
             if let Some(hardware) = self.resources.hardware.as_mut() {
-                match hardware.strided_texture_copy(memory, input, output, size, input_width, input_skip) {
+                match hardware.strided_texture_copy(memory, input, output, size, input_width, input_skip, output_skip) {
                     Ok(true) => {
                         log::debug!("texture copy: 0x{input_paddr:08X} -> 0x{output_paddr:08X} size 0x{size:X} line 0x{input_width:X} skip 0x{input_skip:X} strided on the GPU");
                         self.transfers += 1;

@@ -5325,8 +5325,12 @@ mod tests {
                 let hardware = resources.hardware.as_mut().unwrap();
                 // one tile of each row of tiles: a line of 256 bytes, skipping the other 256
                 let input = COLOR + column * 256;
-                assert!(!hardware.strided_texture_copy(&mut memory, input, OUTPUT, 256, 128, 384).unwrap(), "part of a tile");
-                assert!(hardware.strided_texture_copy(&mut memory, input, OUTPUT, 512, 256, 256).unwrap(), "the CPU did it");
+                assert!(!hardware.strided_texture_copy(&mut memory, input, OUTPUT, 256, 128, 384, 0).unwrap(), "part of a tile");
+                assert!(hardware.strided_texture_copy(&mut memory, input, OUTPUT, 512, 256, 256, 0).unwrap(), "the CPU did it");
+                // into a buffer laid out as the input's, whose skipped tiles keep their bytes
+                const LAID_OUT: u32 = 0x20_0000;
+                memory.write(LAID_OUT, &[0xAB; 1024]);
+                assert!(hardware.strided_texture_copy(&mut memory, input, LAID_OUT, 512, 256, 256, 256).unwrap(), "laid out as the input");
                 hardware.flush(&mut memory).unwrap();
                 let mut source = vec![0u8; 1024];
                 memory.read(COLOR, &mut source);
@@ -5336,6 +5340,11 @@ mod tests {
                 let mut copied = vec![0u8; 512];
                 memory.read(OUTPUT, &mut copied);
                 assert_eq!(copied, expected, "scale {scale}, column {column}: the bytes a copy on the CPU leaves");
+                let mut laid_out = vec![0u8; 1024];
+                memory.read(LAID_OUT, &mut laid_out);
+                let (lines, skipped): (Vec<_>, Vec<_>) = laid_out.chunks(256).enumerate().partition(|(i, _)| i % 2 == 0);
+                assert_eq!(lines.into_iter().flat_map(|(_, l)| l.to_vec()).collect::<Vec<_>>(), expected, "scale {scale}, column {column}: laid out");
+                assert!(skipped.iter().all(|(_, l)| l.iter().all(|&b| b == 0xAB)), "scale {scale}, column {column}: the skipped tiles kept");
             }
         }
     }
