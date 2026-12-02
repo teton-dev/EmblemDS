@@ -56,6 +56,7 @@ final class GameSettings {
         flag("Display", "show_fps", "Show FPS", false, "Updates the in-game status overlay once a second."),
         flag("Display", "show_clock", "Show clock", true, "Show the device's local time during play."),
         flag("Display", "show_battery", "Show battery level", false, "Show battery percentage and charging status in the game HUD."),
+        flag("Display", "device_hud", "Device HUD", false, "ExaltDS: the time, battery and network in a thin bar on the bottom screen of a second display (top right on one screen). On a bottom screen taller than 4:3, the game's picture moves down to make room for the bar."),
         choice("Display", "stereo", "Stereoscopic 3D", "off", "off|anaglyph|side_by_side|half_side_by_side|interlaced", "Requires a game that draws both eyes. Anaglyph uses red/cyan glasses."),
         number("Display", "slider_3d", "3D depth", 0f, 0, 1, "The emulated console's 3D slider; leave at zero for a flat picture."),
         flag("Display", "stereo_swap", "Swap 3D eyes", false, "Exchange left and right eye images."),
@@ -163,7 +164,7 @@ final class GameSettings {
     }
     static GameSettings load(Context context, String id) {
         GameSettings settings = from(preferences(context).getAll(), id);
-        if (Exalt.is(context)) settings.secondDisplayOnce(context);
+        if (Exalt.is(context)) { settings.secondDisplayOnce(context); settings.deviceHudOnce(context); }
         return settings;
     }
     /**
@@ -171,6 +172,15 @@ final class GameSettings {
      * of an AYN Thor or Retroid Pocket Duo), the bottom screen goes there. Only once per game: if the player turns it
      * off afterwards, it stays off.
      */
+    /** ExaltDS: the device HUD took the place of its clock switch; once per game, it starts as the clock was. */
+    private void deviceHudOnce(Context context) {
+        String marker = id + ".device_hud_from_clock";
+        SharedPreferences preferences = preferences(context);
+        if (preferences.getBoolean(marker, false)) return;
+        boolean on = flag("show_clock");
+        values.put("device_hud", on);
+        preferences.edit().putBoolean(id + ".advanced.device_hud", on).putBoolean(marker, true).commit();
+    }
     private void secondDisplayOnce(Context context) {
         String marker = id + ".dual_display_auto";
         SharedPreferences preferences = preferences(context);

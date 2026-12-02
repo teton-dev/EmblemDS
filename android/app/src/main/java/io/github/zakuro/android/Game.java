@@ -27,8 +27,12 @@ public final class Game extends NativeActivity {
     private Sidebar sidebar;
     private PerfOverlay perf;
     void setPerfLevel(int level) { if (perf != null) perf.setLevel(level); }
-    /** ExaltDS's sidebar switch for the clock: shown or hidden from the next tick. */
-    void setShowClock(boolean on) { if (settings != null) settings.values.put("show_clock", on); }
+    /** ExaltDS's sidebar switch for the device HUD: shown or hidden from the next tick. */
+    void setDeviceHud(boolean on) { if (settings != null) settings.values.put("device_hud", on); }
+    /** ExaltDS's device HUD on the bottom screen of the second display (the latest one made; see the clock tick). */
+    private HudBar hudBar;
+    private int batteryLevel = -1;
+    private boolean batteryCharging;
     private ExaltTelemetry telemetry;
     /** ExaltDS's opt-in diagnostics, started or stopped when the player changes the switch. */
     void telemetry(boolean on) {
@@ -147,7 +151,27 @@ public final class Game extends NativeActivity {
             nativeSecondTouch(pressed,event.getX(),event.getY(),v.getWidth(),v.getHeight());
             return true;
         });
-        presentation.setContentView(surface);
+        if (exalt) {
+            // the device HUD over the space the bottom screen leaves free at the top (the picture is docked to the
+            // bottom: geometry.rs), or along the bottom edge where the screen is 4:3 or the picture fills it
+            android.widget.FrameLayout screen = new android.widget.FrameLayout(presentation.getContext());
+            screen.addView(surface, new android.widget.FrameLayout.LayoutParams(-1, -1));
+            HudBar bar = new HudBar(presentation.getContext());
+            bar.setVisibility(android.view.View.GONE);
+            screen.addView(bar, new android.widget.FrameLayout.LayoutParams(-1, -2, android.view.Gravity.BOTTOM));
+            screen.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                int width = r - l, height = b - t, free = settings.flag("external_stretch") ? 0 : height - width * 3 / 4;
+                float barPx = HudBar.HEIGHT_DP * getResources().getDisplayMetrics().density;
+                boolean room = free >= barPx;
+                // where the screen leaves room above the picture (the AYN Thor), the bar is a little larger, up to 1.4×
+                bar.setScale(room ? Math.min(1.4f, free / barPx) : 1f);
+                android.widget.FrameLayout.LayoutParams params = (android.widget.FrameLayout.LayoutParams) bar.getLayoutParams();
+                int gravity = room ? android.view.Gravity.TOP : android.view.Gravity.BOTTOM;
+                if (params.gravity != gravity) { params.gravity = gravity; bar.post(() -> bar.setLayoutParams(params)); }
+            });
+            hudBar = bar;
+            presentation.setContentView(screen);
+        } else presentation.setContentView(surface);
         presentation.getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         try { presentation.show(); secondDisplay=presentation; }
         catch (WindowManager.InvalidDisplayException e) {
@@ -202,6 +226,8 @@ public final class Game extends NativeActivity {
             int level=battery.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL,-1), scale=battery.getIntExtra(android.os.BatteryManager.EXTRA_SCALE,-1);
             int status=battery.getIntExtra(android.os.BatteryManager.EXTRA_STATUS,-1), tenths=battery.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE,Integer.MIN_VALUE);
             batteryVolts=battery.getIntExtra(android.os.BatteryManager.EXTRA_VOLTAGE,0)/1000f;
+            batteryLevel=level>=0 && scale>0 ? Math.round(level*100f/scale) : -1;
+            batteryCharging=status==android.os.BatteryManager.BATTERY_STATUS_CHARGING || status==android.os.BatteryManager.BATTERY_STATUS_FULL;
             batteryText=level>=0 && scale>0 ? Math.round(level*100f/scale)+"%" + ((status==android.os.BatteryManager.BATTERY_STATUS_CHARGING || status==android.os.BatteryManager.BATTERY_STATUS_FULL) ? " charging" : "")
                 + (tenths!=Integer.MIN_VALUE ? String.format(java.util.Locale.ROOT," %.1f°C",tenths/10f) : "") : "";
         }
@@ -243,8 +269,21 @@ public final class Game extends NativeActivity {
     private final Runnable clock = new Runnable() {
         public void run() {
             if (stats != null && settings != null) {
-                String text = settings.flag("show_clock") ? android.text.format.DateFormat.getTimeFormat(Game.this).format(new java.util.Date()) : "";
-                if (settings.flag("show_battery")) text += "  " + batteryText + batteryPower();
+                String now = android.text.format.DateFormat.getTimeFormat(Game.this).format(new java.util.Date());
+                String text;
+                if (exalt) {
+                    // ExaltDS: the device HUD, in its bar on the bottom screen, or here (top right) on one screen
+                    boolean on = settings.flag("device_hud");
+                    HudBar bar = secondDisplay != null ? hudBar : null; // the bar of the bottom screen that is shown
+                    if (bar != null) {
+                        bar.setVisibility(on ? android.view.View.VISIBLE : android.view.View.GONE);
+                        if (on) bar.update(now, batteryLevel, batteryCharging);
+                    }
+                    text = on && bar == null ? now + (batteryLevel >= 0 ? "  " + batteryLevel + "%" + (batteryCharging ? "+" : "") : "") : "";
+                } else {
+                    text = settings.flag("show_clock") ? now : "";
+                    if (settings.flag("show_battery")) text += "  " + batteryText + batteryPower();
+                }
                 if ((settings.flag("show_fps") || settings.flag("warm_before_start")) && !nativeStats.isEmpty()) text += "\n" + nativeStats;
                 stats.setText(text.trim());
                 stats.setVisibility(text.trim().isEmpty() ? android.view.View.GONE : android.view.View.VISIBLE);
@@ -280,7 +319,7 @@ public final class Game extends NativeActivity {
         String orientation=(String)settings.values.get("orientation");
         setRequestedOrientation(orientation.equals("portrait") ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                 : orientation.equals("auto") ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
-        if(settings.flag("show_battery")) {
+        if(settings.flag("show_battery") || exalt) {
             registerReceiver(batteryReceiver,new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)); batteryRegistered=true;
         }
         android.widget.Button menu = new android.widget.Button(this); menu.setText("Pause");

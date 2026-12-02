@@ -4,6 +4,8 @@
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35" />
     <!-- update checks against GitHub and opt-in diagnostics; installing an update the player accepted -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- the device HUD shows whether the device is online (HudBar) -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />

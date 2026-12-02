@@ -435,6 +435,16 @@ pub fn place(window_width: u32, window_height: u32, arrangement: ScreenLayout, o
     }
 }
 
+/// Moves the bottom screen down to the bottom edge of the window where it leaves space below it, so that the space is
+/// in one piece at the top (ExaltDS's device HUD bar goes there). Shared by drawing and touch like `place_configured`.
+pub fn dock_bottom(places: &mut [(Viewport, Shown)], window_height: u32) {
+    for (v, shown) in places {
+        if *shown == Shown::Bottom && v.y + v.height < window_height as f32 {
+            v.y = window_height as f32 - v.height;
+        }
+    }
+}
+
 /// Presentation geometry shared by Vulkan drawing and frontend touch hit tests.
 /// Stretch fills the display with the arrangement's bounding rectangle.
 pub fn place_configured(window_width: u32, window_height: u32, arrangement: ScreenLayout, orientation: ScreenOrientation, top_width: f32, integer: bool, stereo: Stereo, right: bool, stretch: bool, swap: bool) -> Vec<(Viewport, Shown)> {

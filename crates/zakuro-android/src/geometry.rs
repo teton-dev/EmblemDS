@@ -11,6 +11,7 @@ pub fn display(settings: &Advanced, external: bool, connected: bool) -> Advanced
         };
         if external {
             result.stretch = settings.external_stretch;
+            result.dock_bottom = settings.device_hud;
         }
         if external != settings.swap_screens {
             result.stereo = StereoMode::Off;
@@ -49,7 +50,7 @@ pub fn stereo(settings: &Advanced) -> Stereo {
     }
 }
 pub fn places(settings: &Advanced, width: u32, height: u32, right: bool) -> Vec<(Viewport, Shown)> {
-    zakuro_gpu::backend::place_configured(
+    let mut places = zakuro_gpu::backend::place_configured(
         width,
         height,
         layout(settings),
@@ -61,7 +62,11 @@ pub fn places(settings: &Advanced, width: u32, height: u32, right: bool) -> Vec<
         right,
         settings.stretch,
         settings.swap_screens,
-    )
+    );
+    if settings.dock_bottom {
+        zakuro_gpu::backend::dock_bottom(&mut places, height);
+    }
+    places
 }
 pub fn touch(settings: &Advanced, width: u32, height: u32, x: f32, y: f32) -> Option<(u16, u16)> {
     places(settings, width, height, true)
@@ -109,6 +114,21 @@ mod tests {
         }
         let settings = Advanced::default();
         assert_eq!(display(&settings, false, true), settings);
+    }
+    #[test]
+    fn the_device_hud_docks_the_second_displays_bottom_screen() {
+        let settings = Advanced { dual_display: true, device_hud: true, ..Advanced::default() };
+        // a taller than 4:3 bottom display (the AYN Thor's): the picture goes to the bottom, the space above is free
+        let external = display(&settings, true, true);
+        let (v, _) = places(&external, 1240, 1080, true).into_iter().find(|(_, s)| *s == Shown::Bottom).unwrap();
+        assert_eq!(v.y + v.height, 1080.0);
+        assert!(v.y > 100.0);
+        assert_eq!(touch(&external, 1240, 1080, v.x + v.width * (160.5 / 320.0), v.y + v.height * (120.5 / 240.0)), Some((160, 120)));
+        // the main display is not moved
+        assert!(!display(&settings, false, true).dock_bottom);
+        let plain = display(&Advanced { device_hud: false, ..settings }, true, true);
+        let (centred, _) = places(&plain, 1240, 1080, true).into_iter().find(|(_, s)| *s == Shown::Bottom).unwrap();
+        assert!(centred.y > 0.0 && centred.y + centred.height < 1080.0);
     }
     #[test]
     fn physical_displays_have_independent_stretch() {

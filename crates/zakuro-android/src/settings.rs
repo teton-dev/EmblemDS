@@ -126,6 +126,13 @@ pub struct Advanced {
     /// ExaltDS, Fire Emblem Awakening: every SpotPass bonus in the Bonus Box (exalt-mods'
     /// bonus_box.c asks for it through `zakuro_bonus_box`).
     pub bonus_box: bool,
+    /// ExaltDS's device HUD (time, battery, network) in a bar on the second display's bottom screen. The bar is Java's;
+    /// here it makes room: the bottom screen sits at the bottom of that display (see `dock_bottom`).
+    pub device_hud: bool,
+    /// Not a setting: geometry::display sets it for the second display while `device_hud` is on, so that the bottom
+    /// screen is drawn at the bottom of the space it is given and what is left over is at the top, for the bar.
+    #[serde(skip)]
+    pub dock_bottom: bool,
     pub skip_idle_loops: bool,
     #[serde(alias = "recompiled")]
     pub aot: bool,
@@ -222,6 +229,8 @@ impl Default for Advanced {
             language: 1,
             new_3ds: false,
             bonus_box: true,
+            device_hud: false,
+            dock_bottom: false,
             skip_idle_loops: true,
             aot: true,
             speed_limit: 100,

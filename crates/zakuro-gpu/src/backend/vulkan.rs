@@ -199,6 +199,8 @@ pub struct VulkanPresenter {
     stereo: Stereo,
     stretch: bool,
     swap_screens: bool,
+    /// the bottom screen at the window's bottom edge (`dock_bottom`)
+    dock_bottom: bool,
     /// set when the swapchain no longer matches the window.
     stale: bool,
     /// frame generation wanted for now, and the graph once the first picture gave its size.
@@ -208,9 +210,10 @@ pub struct VulkanPresenter {
 }
 
 impl VulkanPresenter {
-    pub fn set_geometry(&mut self, stretch: bool, swap_screens: bool) {
+    pub fn set_geometry(&mut self, stretch: bool, swap_screens: bool, dock_bottom: bool) {
         self.stretch = stretch;
         self.swap_screens = swap_screens;
+        self.dock_bottom = dock_bottom;
     }
     pub fn new(
         window: &(impl HasDisplayHandle + HasWindowHandle),
@@ -546,6 +549,7 @@ impl VulkanPresenter {
             stereo: Stereo::default(),
             stretch: false,
             swap_screens: false,
+            dock_bottom: false,
             stale: false,
             frame_generation: None,
             framegen: None,
@@ -1058,7 +1062,10 @@ impl VulkanPresenter {
                     Some((self.gpu_sets[self.frame][index], [x, y, width, height, left, top, right, bottom]))
                 }
             };
-            let places = place_configured(self.extent.width, self.extent.height, self.arrangement, self.orientation, self.top_width, self.integer, self.stereo, right, self.stretch, self.swap_screens);
+            let mut places = place_configured(self.extent.width, self.extent.height, self.arrangement, self.orientation, self.top_width, self.integer, self.stereo, right, self.stretch, self.swap_screens);
+            if self.dock_bottom {
+                super::dock_bottom(&mut places, self.extent.height);
+            }
             for (viewport, shown) in places {
                 let index = match shown {
                     Shown::Top | Shown::Both => 0,

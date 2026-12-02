@@ -54,12 +54,12 @@ final class Sidebar {
         started = snapshot(s);
     }
 
-    /** The settings that need a restart; the clock is live, so it is left out. */
+    /** The settings that need a restart; the device HUD is live, so it is left out. */
     private static String snapshot(GameSettings s) {
-        Object clock = s.values.get("show_clock");
-        s.values.put("show_clock", true);
+        Object clock = s.values.get("device_hud");
+        s.values.put("device_hud", true);
         String out = s.json() + "|" + s.resolution + "|" + s.textures + "|" + s.driver;
-        if (clock == null) s.values.remove("show_clock"); else s.values.put("show_clock", clock);
+        if (clock == null) s.values.remove("device_hud"); else s.values.put("device_hud", clock);
         return out;
     }
 
@@ -353,19 +353,18 @@ final class Sidebar {
         ss.setSpan(new android.text.style.StyleSpan(Typeface.NORMAL), 7, ss.length(), 0);
         title.setText(ss);
         title.setPadding(0, 0, 0, 0);
-        // the game's wordmark beside the name (read from the game's own file; absent until it is read, or where it can't be)
+        // the game's wordmark on the right, beside the X (read from the game's own file; absent until it is read, or where it can't be)
         ImageView logo = new ImageView(game);
-        logo.setAdjustViewBounds(true);
-        logo.setScaleType(ImageView.ScaleType.FIT_START);
+        logo.setScaleType(ImageView.ScaleType.FIT_END);
         logo.setVisibility(View.GONE);
         logo.setContentDescription("Fire Emblem Awakening");
         LinearLayout head = new LinearLayout(game);
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setPadding(px(20), px(14), px(64), px(4));
+        head.setPadding(px(20), px(14), px(60), px(4));
         head.addView(title);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, px(40), 1f);
-        lp.setMargins(px(16), 0, 0, 0);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, px(28), 1f);
+        lp.setMargins(px(16), px(2), 0, 0); // a little below the name's centre, within the row
         head.addView(logo, lp);
         FrameLayout header = new FrameLayout(game);
         header.addView(head, new FrameLayout.LayoutParams(-1, -2));
@@ -431,11 +430,11 @@ final class Sidebar {
             @Override public void onStopTrackingTouch(SeekBar b) { }
         });
         main.addView(perf, new LinearLayout.LayoutParams(-1, px(40)));
-        // the clock in the top-right corner: live
-        main.addView(check("Clock", s.flag("show_clock"), on -> {
-            s.values.put("show_clock", on);
+        // the device HUD (time, battery, network) on the bottom screen: live; the picture moves down for it at the next start
+        main.addView(check("Device HUD", s.flag("device_hud"), on -> {
+            s.values.put("device_hud", on);
             try { s.save(game); } catch (Exception e) { toast("Could not save: " + e.getMessage()); }
-            game.setShowClock(on);
+            game.setDeviceHud(on);
             refreshApply();
         }));
         main.addView(divider());
