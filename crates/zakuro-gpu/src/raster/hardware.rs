@@ -1054,6 +1054,11 @@ struct Replaces {
     depth: bool,
 }
 
+/// the experiment bits (see crate::EXPERIMENT) that leave pixels of a draw unwritten: skipping
+/// alpha-tested (1), depth-dropping (2), blended (4) or depth-tested (8) draws, no depth write
+/// for alpha-tested ones (64), and the one-pixel and left-half scissors (4096, 8192).
+const EXPERIMENTS_SKIPPING_WRITES: u32 = 0b1111 | 64 | 4096 | 8192;
+
 /// works out what a draw replaces: one placed on the CPU as a single
 /// rectangle over every row, as wide as its scissor, with nothing that
 /// keeps a pixel of what was there or lets a fragment fail. the scissor has
@@ -1071,10 +1076,10 @@ fn replaces(draw: &Draw) -> Replaces {
         return none;
     }
     // the output merger in its usual mode, no fragment dropped for its
-    // alpha, and the experiments that skip draws or drop depth off (the
+    // alpha, and the experiments that skip draws, drop depth or narrow the scissor off (the
     // shading ones still write every pixel)
     let usual = r[REG_COLOR_OPERATION] & 3 == 0 && r[REG_ALPHA_TEST] & 1 == 0;
-    if !usual || crate::EXPERIMENT.load(Ordering::Relaxed) != 0 || !covers(vertices, indices, (right as f32, top as f32)) {
+    if !usual || crate::EXPERIMENT.load(Ordering::Relaxed) & EXPERIMENTS_SKIPPING_WRITES != 0 || !covers(vertices, indices, (right as f32, top as f32)) {
         return none;
     }
     let mask = r[REG_DEPTH_COLOR_MASK];
