@@ -11,6 +11,8 @@ crate-type = ["cdylib"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# ExaltDS mod import: 7z archives (pure Rust; LZMA, LZMA2 and the BCJ filters)
+sevenz-rust2 = { version = "0.27", default-features = false }
 # Recall Fate's checkpoints (the same LZ4 as zakuro-core's save states)
 lz4_flex = "0.14.0"
 

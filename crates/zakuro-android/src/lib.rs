@@ -1,4 +1,6 @@
 //! NativeActivity frontend. Java owns import and launch; this crate owns the runtime.
+#[cfg(any(target_os = "android", test))]
+mod archive;
 #[cfg(target_os = "android")]
 mod audio;
 // The desktop frontend's managed queue and time stretcher, shared by path (no cpal in it).

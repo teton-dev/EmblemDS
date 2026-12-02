@@ -110,8 +110,8 @@ public final class ExaltHome extends Activity {
         } else if (id == null || setupOpen) {
             if (status.getText().length() == 0 || !setupOpen) status.setText(SETUP_TEXT);
             setupOpen = true;
-            actions.addView(button(game == null ? "Choose your game file…" : "Game: " + ExaltSetup.displayName(this, game), game == null, v -> pick(PICK_GAME)));
-            actions.addView(button(dlc == null ? "Add the DLC (optional)…" : "DLC: " + ExaltSetup.displayName(this, dlc), false, v -> pick(PICK_DLC)));
+            actions.addView(button(game == null ? "Choose your game file" : "Game: " + ExaltSetup.displayName(this, game), game == null, v -> pick(PICK_GAME)));
+            actions.addView(button(dlc == null ? "Add the DLC (optional)" : "DLC: " + ExaltSetup.displayName(this, dlc), false, v -> pick(PICK_DLC)));
             actions.addView(check("Naga's Tear (experimental)", naga, on -> {
                 naga = on;
                 if (on) new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Naga's Tear")
@@ -129,9 +129,10 @@ public final class ExaltHome extends Activity {
             if (status.getText().length() == 0) status.setText(Exalt.prefs(this).getBoolean("launch_failed", false)
                     ? "The game stopped last time. Set it up again if its files are damaged, or try again." : "Ready.");
             actions.addView(button("Play", true, v -> { Exalt.prefs(this).edit().putBoolean("launch_failed", false).commit(); play(); }));
-            actions.addView(button("Set up the game again…", false, v -> { setupOpen = true; status.setText(SETUP_TEXT); refresh(); }));
-            actions.addView(button("Export in-game saves…", false, v -> pickSaves(true)));
-            actions.addView(button("Restore in-game saves…", false, v -> pickSaves(false)));
+            if (Exalt.codePending(this, id)) actions.addView(button("Rebuild for these mods (5-15 minutes)", false, v -> rebuild()));
+            actions.addView(button("Set up the game again", false, v -> { setupOpen = true; status.setText(SETUP_TEXT); refresh(); }));
+            actions.addView(button("Export in-game saves", false, v -> pickSaves(true)));
+            actions.addView(button("Restore in-game saves", false, v -> pickSaves(false)));
         }
         View first = actions.getChildAt(0);
         if (first != null) first.post(first::requestFocusFromTouch);
@@ -237,6 +238,14 @@ public final class ExaltHome extends Activity {
                 status.setText(text); refresh();
             });
         }, "exalt-home").start();
+    }
+
+    private void rebuild() {
+        if (busy) return;
+        run("Starting the rebuild…", () -> {
+            ExaltSetup.rebuild(getApplicationContext(), text -> runOnUiThread(() -> status.setText(text)));
+            return "The game's code is rebuilt for your mods. Press Play.";
+        });
     }
 
     private void setup() {

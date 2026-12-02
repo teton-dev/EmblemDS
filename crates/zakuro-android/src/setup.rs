@@ -107,13 +107,16 @@ pub extern "system" fn Java_io_github_zakuro_android_ExaltSetup_nativeBuild<'a>(
     kit: JString<'a>,
     programs: JString<'a>,
     layers: JString<'a>,
+    data: JString<'a>,
     feet: jboolean,
     naga: jboolean,
 ) -> jstring {
-    let [rom, work, kit, programs, layers] = [&rom, &work, &kit, &programs, &layers].map(|s| PathBuf::from(string(&mut env, s)));
+    let [rom, work, kit, programs, layers, data] = [&rom, &work, &kit, &programs, &layers, &data].map(|s| PathBuf::from(string(&mut env, s)));
+    // "" is no mods folder: the game's code as it is on the disc
+    let data = (!data.as_os_str().is_empty()).then_some(data);
     crate::platform::init_log();
     CANCEL.store(false, Ordering::Release);
-    let result = build(&rom, &work, &kit, &programs, &layers, feet != 0, naga != 0);
+    let result = build(&rom, &work, &kit, &programs, &layers, data.as_deref(), feet != 0, naga != 0);
     if let Err(error) = &result {
         log::error!("ExaltDS setup: {error}");
     }
@@ -121,7 +124,9 @@ pub extern "system" fn Java_io_github_zakuro_android_ExaltSetup_nativeBuild<'a>(
     answer(&mut env, result.err())
 }
 
-fn build(rom: &Path, work: &Path, kit: &Path, programs: &Path, layers: &Path, feet: bool, naga: bool) -> Result<(), String> {
+/// data is the game's data folder whose mods (code patches, modules) are built into the code.
+#[allow(clippy::too_many_arguments)]
+fn build(rom: &Path, work: &Path, kit: &Path, programs: &Path, layers: &Path, data: Option<&Path>, feet: bool, naga: bool) -> Result<(), String> {
     let started = std::time::Instant::now();
     let title = zakuro_fs::Title::load(rom).map_err(|e| format!("The game file can't be read: {e}"))?;
     if feet {
@@ -134,6 +139,7 @@ fn build(rom: &Path, work: &Path, kit: &Path, programs: &Path, layers: &Path, fe
         exalt_mods::naga::layer(&title, &layers.join("Naga's Tear"))?;
         log::info!("ExaltDS setup: Naga's Tear layer built");
     }
+    let program_id = title.program_id();
     drop(title);
     if CANCEL.load(Ordering::Acquire) {
         return Err("Setup was stopped.".into());
@@ -168,13 +174,21 @@ fn build(rom: &Path, work: &Path, kit: &Path, programs: &Path, layers: &Path, fe
         return Err("The compiler that comes with ExaltDS does not run on this device.".into());
     }
     stage(3, 0, 0);
-    let options = recomp3ds::build::Options {
+    let changes = zakuro_core::recompile_changes::Changes::read(rom, None, program_id, data);
+    if let Some(changes) = &changes {
+        log::info!("ExaltDS setup: the mods change {}", changes.describe());
+    }
+    let modules = |path: &str| changes.as_ref()?.module(path);
+    let mut options = recomp3ds::build::Options {
         dir: Some(&generated),
         overrides: Some(&overrides),
         cancel: Some(&CANCEL),
         compiler: Some(compiler),
         ..Default::default()
     };
+    if let Some(changes) = &changes {
+        options.mods = recomp3ds::Mods { code: changes.code.as_deref(), exheader: changes.exheader.as_deref(), romfs: Some(&modules) };
+    }
     let library = recomp3ds::build::build(rom, &options, &|event| match event {
         recomp3ds::build::Event::Generated { files, bytes, overrides } => {
             log::info!("ExaltDS setup: game code written as C, {files} files, {} MB, {overrides} overrides", bytes >> 20);

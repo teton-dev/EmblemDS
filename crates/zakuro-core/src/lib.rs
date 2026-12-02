@@ -16,6 +16,7 @@ pub mod microphone;
 pub mod mods;
 pub mod replay;
 pub mod room;
+pub mod recompile_changes;
 pub mod recompiled;
 pub mod services;
 pub mod state;

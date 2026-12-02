@@ -50,7 +50,7 @@ public final class DebugSettings extends BroadcastReceiver {
                 Context app = context.getApplicationContext(); String game = id;
                 new Thread(() -> {
                     try {
-                        GameImport.TextureImport found = GameImport.inspectTextures(app, game, new FileSource(), folder.getPath());
+                        GameImport.TextureImport found = GameImport.inspectTextures(app, game, new FolderSource(), folder.getPath());
                         android.util.Log.e("Zakuro", "Texture import: " + found.pictures + " pictures, " + found.clashing.size() + " already installed");
                         android.util.Log.e("Zakuro", "Texture import: done. " + GameImport.addTextures(app, found, true, (bytes, files, name) -> {}));
                     } catch (Exception e) { android.util.Log.e("Zakuro", "Texture import: failed: " + e); }
@@ -102,19 +102,6 @@ public final class DebugSettings extends BroadcastReceiver {
             return "{\"transfer\":\"" + direction + "\",\"path\":\"" + outside + "\"}";
         } catch (IllegalArgumentException e) { throw e; }
         catch (Exception e) { throw new IllegalArgumentException("transfer failed: " + e); }
-    }
-    /** A plain folder as an import source; entry ids are absolute paths. */
-    private static final class FileSource implements ImportPlan.Source {
-        @Override public List<ImportPlan.Entry> children(String id) throws java.io.IOException {
-            File[] kids = new File(id).listFiles();
-            if (kids == null) throw new java.io.IOException("cannot list " + id);
-            List<ImportPlan.Entry> out = new ArrayList<>();
-            for (File k : kids) out.add(new ImportPlan.Entry(k.getPath(), k.getName(), k.isDirectory(), k.isDirectory() ? -1 : k.length()));
-            return out;
-        }
-        @Override public java.nio.channels.SeekableByteChannel open(String id) throws java.io.IOException {
-            return java.nio.file.Files.newByteChannel(new File(id).toPath());
-        }
     }
     private static void readable(File f) {
         f.setReadable(true, false);

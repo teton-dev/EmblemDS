@@ -4,6 +4,7 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.app.AlertDialog;
 import android.app.Dialog;
+import android.app.Presentation;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -43,6 +44,7 @@ final class Sidebar {
     private boolean modsChanged;
     private Button apply;
     private TextView modsStatus, driverStatus;
+    private Button rebuildRow;
     private LinearLayout modsList;
 
     Sidebar(Game game, String id) {
@@ -66,9 +68,9 @@ final class Sidebar {
             + "Naga's Tear is experimental. It needs a restart: choose Apply and restart.";
 
     private void notice(String title, String message) {
-        AlertDialog d = new AlertDialog.Builder(game, game.palette().dialogTheme()).setTitle(title).setMessage(message)
+        AlertDialog d = new AlertDialog.Builder(ui(), game.palette().dialogTheme()).setTitle(title).setMessage(message)
                 .setPositiveButton("OK", null).create();
-        d.show(); game.palette().dialog(d, false);
+        show(d); game.palette().dialog(d, false);
     }
 
     /** Download/exaltds_logs, for bug reports (LogExporter). Java only: works while the game is hung. */
@@ -96,10 +98,10 @@ final class Sidebar {
                 if (!ExaltUpdater.newer(release.tag, current)) { toast("ExaltDS " + current + " is the latest version."); return; }
                 String notes = release.notes == null ? "" : release.notes.trim();
                 if (notes.length() > 600) notes = notes.substring(0, 600) + "…";
-                AlertDialog d = new AlertDialog.Builder(game, game.palette().dialogTheme()).setTitle("ExaltDS " + release.tag + " is available")
+                AlertDialog d = new AlertDialog.Builder(ui(), game.palette().dialogTheme()).setTitle("ExaltDS " + release.tag + " is available")
                         .setMessage((notes.isEmpty() ? "" : notes + "\n\n") + String.format(Locale.ROOT, "Download %.0f MB and install it? Your game, saves and settings stay.", release.size / 1048576.0))
                         .setPositiveButton("Update", (x, w) -> update(release)).setNegativeButton("Not now", null).create();
-                d.show(); game.palette().dialog(d, false);
+                show(d); game.palette().dialog(d, false);
             });
         }, "exalt-update-check").start();
     }
@@ -122,6 +124,8 @@ final class Sidebar {
     }
     private int px(float v) { return Math.round(v * dp); }
     boolean isOpen() { return open; }
+    /** a picker is up: the menu's window may go while the game's activity is stopped */
+    private boolean picking;
 
     // ---- open and close ----
 
@@ -131,27 +135,89 @@ final class Sidebar {
         s = GameSettings.load(game, id);
         game.command(Game.PAUSE);
         build();
-        dialog = new Dialog(game, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen);
-        dialog.setContentView(root);
-        dialog.setOnKeyListener((d, code, e) -> key(code, e));
-        dialog.setOnDismissListener(d -> { dialog = null; if (open) { open = false; if (!handedOff) game.command(Game.RESUME); } });
-        Window w = dialog.getWindow();
-        w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-        w.setLayout(-1, -1);
-        w.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
-        w.getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
-        dialog.show();
-        w.setDecorFitsSystemWindows(false);
-        if (w.getInsetsController() != null) {
-            w.getInsetsController().hide(WindowInsets.Type.systemBars());
-            w.getInsetsController().setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-        }
-        panel.setTranslationX(-px(360));
+        showDialog();
+        panel.setTranslationX(-panelWidth());
         panel.animate().translationX(0).setDuration(180).setListener(null).start();
         scrim.setAlpha(0f);
         scrim.animate().alpha(1f).setDuration(180).start();
         show(main);
     }
+
+    /** Puts the built menu in a window of its own: on the bottom screen when there is one, else over the game. */
+    private void showDialog() {
+        if (root.getParent() instanceof ViewGroup) ((ViewGroup) root.getParent()).removeView(root);
+        dialog = newDialog();
+        try { prepare(dialog).show(); }
+        catch (WindowManager.InvalidDisplayException refused) {
+            android.util.Log.w("Zakuro", "The bottom screen refused the menu", refused);
+            if (root.getParent() instanceof ViewGroup) ((ViewGroup) root.getParent()).removeView(root);
+            dialog = new Dialog(game, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen);
+            prepare(dialog).show();
+        }
+        Window w = dialog.getWindow();
+        w.setDecorFitsSystemWindows(false);
+        if (w.getInsetsController() != null) {
+            w.getInsetsController().hide(WindowInsets.Type.systemBars());
+            w.getInsetsController().setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        }
+    }
+
+    private Dialog prepare(Dialog d) {
+        d.setContentView(root);
+        d.setOnKeyListener((x, code, e) -> key(code, e));
+        // a picker on the main screen stops the game's activity, which takes the menu's window with it: the game stays paused, result() puts the menu back
+        d.setOnDismissListener(x -> { dialog = null; if (open && !picking) { open = false; if (!handedOff) game.command(Game.RESUME); } });
+        Window w = d.getWindow();
+        w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        w.setLayout(-1, -1);
+        w.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
+        w.getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        return d;
+    }
+
+    /** Starts a picker (on the main screen); the menu comes back when its result arrives. */
+    private void launch(Intent intent, int request) {
+        picking = true;
+        try { game.startActivityForResult(intent, request); }
+        catch (RuntimeException e) { picking = false; throw e; }
+    }
+
+    /** The display of the bottom screen on a dual-screen device, where the menu goes so that it is within reach; null on one screen. */
+    private Display bottom() { return game.bottomDisplay(); }
+
+    private Dialog newDialog() {
+        int theme = android.R.style.Theme_Translucent_NoTitleBar_Fullscreen;
+        Display display = bottom();
+        if (display != null) {
+            Presentation presentation = new Presentation(game, display, theme);
+            // a window of the second display; show() falls back to the main screen when the display refuses it
+            return presentation;
+        }
+        return new Dialog(game, theme);
+    }
+
+    /** The panel is a strip of the main screen, and the whole bottom screen when the menu is there. */
+    private int panelWidth() {
+        Display display = bottom();
+        if (display == null) return px(360);
+        android.util.DisplayMetrics metrics = new android.util.DisplayMetrics();
+        display.getRealMetrics(metrics);
+        return metrics.widthPixels;
+    }
+
+    /**
+     * Shows a dialog the menu opened. Made from the menu's window on the bottom screen, it has to be a window of that
+     * kind (a presentation, type 2037 as WindowManager defines it): an ordinary dialog's window is refused there.
+     */
+    private void show(Dialog d) {
+        if (dialog instanceof Presentation) d.getWindow().setType(TYPE_PRESENTATION);
+        d.show();
+    }
+
+    private static final int TYPE_PRESENTATION = 2037; // WindowManager.LayoutParams.TYPE_PRESENTATION, which is not in the SDK
+
+    /** What dialogs the menu opens are made from: its own window's context, so that they appear on the screen it is on. */
+    private android.content.Context ui() { return dialog != null ? dialog.getContext() : game; }
 
     void dismissNow() { if (dialog != null) { handedOff = true; dialog.dismiss(); } }
 
@@ -162,7 +228,7 @@ final class Sidebar {
         handedOff = handOff;
         Dialog d = dialog;
         scrim.animate().alpha(0f).setDuration(140).start();
-        panel.animate().translationX(-px(360)).setDuration(140).setListener(new AnimatorListenerAdapter() {
+        panel.animate().translationX(-panelWidth()).setDuration(140).setListener(new AnimatorListenerAdapter() {
             @Override public void onAnimationEnd(Animator a) { d.dismiss(); }
         }).start();
     }
@@ -217,7 +283,7 @@ final class Sidebar {
         panel.setBackground(bg);
         panel.setClipToOutline(true);
         panel.setClickable(true);
-        root.addView(panel, new FrameLayout.LayoutParams(px(360), -1, Gravity.START));
+        root.addView(panel, new FrameLayout.LayoutParams(panelWidth(), -1, Gravity.START));
 
         TextView title = text("ExaltDS", 22, Exalt.INK);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -257,10 +323,10 @@ final class Sidebar {
         main.addView(row("Resume", v -> close()));
         main.addView(row("Quick Save", v -> { game.command(Game.SAVE); close(); }));
         main.addView(row("Quick Load", v -> { close(true); game.confirmLoad(); }));
-        main.addView(row("Save to slot…", v -> { close(true); game.slotMenu(true); }));
-        main.addView(row("Load from slot…", v -> { close(true); game.slotMenu(false); }));
-        main.addView(row("Export saves…", v -> exportSaves()));
-        main.addView(row("Import saves…", v -> importSaves()));
+        main.addView(row("Save to slot", v -> { close(true); game.slotMenu(true); }));
+        main.addView(row("Load from slot", v -> { close(true); game.slotMenu(false); }));
+        main.addView(row("Export saves", v -> exportSaves()));
+        main.addView(row("Import saves", v -> importSaves()));
         main.addView(divider());
 
         // performance monitor: live
@@ -329,9 +395,9 @@ final class Sidebar {
 
         // (Recall Fate is chosen from the game's own map menu; "Replace native game code" is left out for now: setup
         // builds the game code on the device)
-        main.addView(row("Mods / textures…", v -> show(mods)));
-        main.addView(row("GPU driver…", v -> show(drivers)));
-        main.addView(row("All settings…", v -> { close(true); game.openSettings(); }));
+        main.addView(row("Mods / textures", v -> show(mods)));
+        main.addView(row("GPU driver", v -> show(drivers)));
+        main.addView(row("All settings", v -> { close(true); game.openSettings(); }));
         main.addView(divider());
         if (ExaltTelemetry.available(game))
             main.addView(check("Share anonymous diagnostics", ExaltTelemetry.enabled(game), on -> {
@@ -342,7 +408,7 @@ final class Sidebar {
         if (ExaltUpdater.available(game)) main.addView(row("Check for updates", v -> checkUpdate()));
         main.addView(divider());
         main.addView(row("Restart game", v -> { close(true); game.confirmRestart(); }));
-        main.addView(row("Set up the game again…", v -> { close(true); game.confirmHome(); }));
+        main.addView(row("Set up the game again", v -> { close(true); game.confirmHome(); }));
         Button quit = row("Quit ExaltDS", v -> { close(true); game.confirmQuit(); });
         quit.setTextColor(Exalt.DANGER);
         main.addView(quit);
@@ -391,13 +457,16 @@ final class Sidebar {
         mods.addView(modsStatus);
         modsList = column();
         mods.addView(modsList);
-        mods.addView(row("Import from ZIP…", v -> pick(PICK_ZIP)));
-        mods.addView(row("Import from folder…", v -> pick(PICK_MOD)));
-        mods.addView(row("Remove a mod…", v -> removeMod()));
-        mods.addView(row("Remove texture pack…", v -> removePack()));
-        mods.addView(row("HD movies from your video…", v -> pickVideo()));
-        mods.addView(row("Remove HD movies…", v -> removeMovies()));
-        TextView note = text("Choose ZIPs as downloaded (several at once is fine) or an extracted folder. A mod holds a romfs folder (like the feet mod); a texture pack holds PNG pictures and is added to the installed pack. HD movies: choose your own video of the game's anime movies (a disc rip or a recording); ExaltDS finds each movie in it and plays it in place of the game's. That takes a while. Changes apply after Apply and restart.", 12, Exalt.MUTED);
+        mods.addView(row("Import from ZIP", v -> pick(PICK_ZIP)));
+        mods.addView(row("Import from folder", v -> pick(PICK_MOD)));
+        rebuildRow = row("Rebuild for these mods (5-15 minutes)", v -> { close(true); game.confirmHome("Rebuild for these mods?",
+                "Mods that patch the game's code already work, but the patched parts run in a slower mode. Rebuilding builds them into the game's library. The game closes and the start screen opens: press Rebuild for these mods there. It takes 5 to 15 minutes; keep ExaltDS open and the device charging. Unsaved progress is lost; saves, save states, mods and textures are kept."); });
+        mods.addView(rebuildRow);
+        mods.addView(row("Remove a mod", v -> removeMod()));
+        mods.addView(row("Remove texture pack", v -> removePack()));
+        mods.addView(row("HD movies from your video", v -> pickVideo()));
+        mods.addView(row("Remove HD movies", v -> removeMovies()));
+        TextView note = text("Choose ZIPs or 7z archives as downloaded (several at once is fine) or an extracted folder. A mod holds a romfs folder (like the feet mod), code patches (ips) or modpacks; a texture pack holds PNG pictures and is added to the installed pack. HD movies: choose your own video of the game's anime movies (a disc rip or a recording); ExaltDS finds each movie in it and plays it in place of the game's. That takes a while. Changes apply after Apply and restart.", 12, Exalt.MUTED);
         note.setPadding(px(20), px(8), px(20), px(12));
         mods.addView(note);
     }
@@ -408,7 +477,10 @@ final class Sidebar {
         for (Exalt.Layer l : layers)
             modsList.addView(check(l.name, l.on, on -> { Exalt.setOn(game, id, l.name, on); modsChanged = true; refreshApply(); }));
         if (movieImport) return; // the import shows its progress there
+        boolean rebuild = Exalt.codePending(game, id);
+        rebuildRow.setVisibility(rebuild ? View.VISIBLE : View.GONE);
         modsStatus.setText((layers.isEmpty() ? "No mods imported." : layers.size() + (layers.size() == 1 ? " mod." : " mods."))
+                + (rebuild ? "\nCode patches are active. Rebuilding for these mods (below) is optional." : "")
                 + "\nHD texture pack: " + (hasPack() ? (s.textures ? "installed, on" : "installed, off") : "none")
                 + "\nHD movies: " + (ExaltMovies.installed(game, id) ? "installed" : "none"));
     }
@@ -418,11 +490,11 @@ final class Sidebar {
         if (turns.length == 0) { toast("Nothing to recall yet: the start of each player phase of this battle is kept from the next one on."); return; }
         String[] names = new String[turns.length];
         for (int i = 0; i < names.length; i++) names[i] = "Turn " + turns[i] + " · Player Phase";
-        AlertDialog d = new AlertDialog.Builder(game, game.palette().dialogTheme()).setTitle("Recall Fate")
+        AlertDialog d = new AlertDialog.Builder(ui(), game.palette().dialogTheme()).setTitle("Recall Fate")
                 // the recall first, then a plain close, which resumes the game (a hand-off would leave it paused)
                 .setItems(names, (x, i) -> { game.command(Game.RECALL | turns[i] << 4); close(); })
                 .setNegativeButton("Cancel", null).create();
-        d.show(); game.palette().dialog(d, false);
+        show(d); game.palette().dialog(d, false);
     }
 
     private void removeMod() {
@@ -430,10 +502,10 @@ final class Sidebar {
         if (layers.isEmpty()) { toast("No mods to remove."); return; }
         String[] names = new String[layers.size()];
         for (int i = 0; i < names.length; i++) names[i] = layers.get(i).name;
-        AlertDialog d = new AlertDialog.Builder(game, game.palette().dialogTheme()).setTitle("Remove a mod")
+        AlertDialog d = new AlertDialog.Builder(ui(), game.palette().dialogTheme()).setTitle("Remove a mod")
                 .setItems(names, (x, i) -> { Exalt.delete(game, id, names[i]); modsChanged = true; refreshMods(); refreshApply(); toast("Removed " + names[i] + "."); })
                 .setNegativeButton("Cancel", null).create();
-        d.show(); game.palette().dialog(d, false);
+        show(d); game.palette().dialog(d, false);
     }
 
     // ---- GPU driver ----
@@ -444,7 +516,7 @@ final class Sidebar {
         drivers.addView(backRow("GPU driver"));
         driverRow = row("", v -> chooseDriver());
         drivers.addView(driverRow);
-        drivers.addView(row("Import driver ZIP…", v -> pick(PICK_DRIVER)));
+        drivers.addView(row("Import driver ZIP", v -> pick(PICK_DRIVER)));
         driverStatus = text("A driver ZIP holds meta.json and the driver's .so (Turnip, for example). Only import drivers you trust: they run inside the app. The change applies after Apply and restart.", 12, Exalt.MUTED);
         driverStatus.setPadding(px(20), px(8), px(20), px(12));
         drivers.addView(driverStatus);
@@ -485,25 +557,24 @@ final class Sidebar {
     private void pick(int request) {
         Intent intent = request == PICK_MOD
                 ? new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
-                : new Intent(Intent.ACTION_OPEN_DOCUMENT).setType(request == PICK_CODE ? "*/*" : "application/zip").addCategory(Intent.CATEGORY_OPENABLE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        if (request == PICK_ZIP) // some file managers label ZIPs differently; packs come split over several ZIPs
-            intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/zip", "application/x-zip-compressed", "application/x-zip"})
-                    .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-        try { game.startActivityForResult(intent, request); }
+                : new Intent(Intent.ACTION_OPEN_DOCUMENT).setType(request == PICK_CODE || request == PICK_ZIP ? "*/*" : "application/zip").addCategory(Intent.CATEGORY_OPENABLE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        // archives are told apart by their first bytes (ZIP or 7z), so no type filter: file managers label them in many ways
+        if (request == PICK_ZIP) intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try { launch(intent, request); }
         catch (android.content.ActivityNotFoundException e) { toast("No file picker is available."); }
     }
 
     private void exportSaves() {
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip").addCategory(Intent.CATEGORY_OPENABLE)
                 .putExtra(Intent.EXTRA_TITLE, "ExaltDS-saves.zip");
-        try { game.startActivityForResult(intent, EXPORT_SAVES); }
+        try { launch(intent, EXPORT_SAVES); }
         catch (android.content.ActivityNotFoundException e) { toast("No file picker is available."); }
     }
 
     private void importSaves() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE)
                 .putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"application/zip", "application/x-zip-compressed", "application/x-zip", "application/octet-stream"});
-        try { game.startActivityForResult(intent, IMPORT_SAVES); }
+        try { launch(intent, IMPORT_SAVES); }
         catch (android.content.ActivityNotFoundException e) { toast("No file picker is available."); }
     }
 
@@ -544,11 +615,11 @@ final class Sidebar {
             game.runOnUiThread(() -> {
                 busy = false;
                 if (failed != null) { toast("Import failed: " + failed); return; }
-                new android.app.AlertDialog.Builder(game).setTitle("Import saves?")
+                show(new android.app.AlertDialog.Builder(ui()).setTitle("Import saves?")
                         .setMessage("Your current in-game saves are replaced (a recovery copy is kept) and the game restarts. Save states are not touched.")
                         .setPositiveButton("Import and restart", (d, w) -> { close(true); game.relaunch(); })
                         .setNegativeButton("Cancel", (d, w) -> Game.pendingSaves(game).delete())
-                        .setOnCancelListener(d -> Game.pendingSaves(game).delete()).show();
+                        .setOnCancelListener(d -> Game.pendingSaves(game).delete()).create());
             });
         }, "exalt-saves").start();
     }
@@ -562,7 +633,7 @@ final class Sidebar {
         if (why != null) { toast(why); return; }
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("video/*").addCategory(Intent.CATEGORY_OPENABLE)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        try { game.startActivityForResult(intent, PICK_VIDEO); }
+        try { launch(intent, PICK_VIDEO); }
         catch (android.content.ActivityNotFoundException e) { toast("No file picker is available."); }
     }
 
@@ -595,17 +666,26 @@ final class Sidebar {
     private void removeMovies() {
         if (busy) { toast("An import is running."); return; }
         if (!ExaltMovies.installed(game, id)) { toast("No HD movies are installed."); return; }
-        AlertDialog d = new AlertDialog.Builder(game, game.palette().dialogTheme()).setTitle("Remove HD movies")
+        AlertDialog d = new AlertDialog.Builder(ui(), game.palette().dialogTheme()).setTitle("Remove HD movies")
                 .setMessage("Remove the HD movies? The game plays its own movies again. Import them from your video to get them back.")
                 .setPositiveButton("Remove", (x, w) -> {
                     if (ExaltMovies.remove(game, id)) { modsChanged = true; toast("HD movies removed."); }
                     refreshMods(); refreshApply();
                 })
                 .setNegativeButton("Cancel", null).create();
-        d.show(); game.palette().dialog(d, false);
+        show(d); game.palette().dialog(d, false);
     }
 
     boolean result(int request, int code, Intent data) {
+        if (picking) {
+            picking = false;
+            // the game puts its bottom screen back when it resumes, over the menu's window: once that is done, the menu's goes on top again
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                if (!open || game.isFinishing()) return;
+                if (dialog != null) { dialog.setOnDismissListener(null); dialog.dismiss(); } // dismissing is not closing: no resume, the new window follows
+                showDialog();
+            });
+        }
         if (request == PICK_VIDEO) {
             if (code == android.app.Activity.RESULT_OK && data != null && data.getData() != null && !busy) importVideo(data.getData());
             return true;
@@ -707,7 +787,7 @@ final class Sidebar {
                 + "Overwrite: use this pack's pictures and remove the installed ones.\n"
                 + "Skip: keep the installed pictures and add only the " + (total - clashes) + " new files.";
         boolean[] chosen = {false};
-        AlertDialog d = new AlertDialog.Builder(game, game.palette().dialogTheme()).setTitle("Some pictures are already installed")
+        AlertDialog d = new AlertDialog.Builder(ui(), game.palette().dialogTheme()).setTitle("Some pictures are already installed")
                 .setMessage(message)
                 .setPositiveButton("Overwrite", (x, w) -> { chosen[0] = true; addPack(picked, true, uris, at, zip, messages); })
                 .setNeutralButton("Skip", (x, w) -> { chosen[0] = true; addPack(picked, false, uris, at, zip, messages); })
@@ -718,12 +798,12 @@ final class Sidebar {
             messages.add("Skipped " + (name.isEmpty() ? "the texture pack" : name) + ": cancelled.");
             importNext(uris, at + 1, zip, messages);
         });
-        d.show(); game.palette().dialog(d, false);
+        show(d); game.palette().dialog(d, false);
     }
 
     private void removePack() {
         if (!hasPack()) { toast("No texture pack is installed."); return; }
-        AlertDialog d = new AlertDialog.Builder(game, game.palette().dialogTheme()).setTitle("Remove texture pack")
+        AlertDialog d = new AlertDialog.Builder(ui(), game.palette().dialogTheme()).setTitle("Remove texture pack")
                 .setMessage("Remove every imported HD picture? Import the pack again to get them back.")
                 .setPositiveButton("Remove", (x, w) -> {
                     try { GameImport.removeTextures(game, id); s.textures = false; save(); modsChanged = true; toast("Texture pack removed."); }
@@ -731,7 +811,7 @@ final class Sidebar {
                     refreshMods(); refreshApply();
                 })
                 .setNegativeButton("Cancel", null).create();
-        d.show(); game.palette().dialog(d, false);
+        show(d); game.palette().dialog(d, false);
     }
 
     // ---- widgets (after Somniel's skin, in ExaltDS colours) ----

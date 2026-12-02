@@ -54,7 +54,11 @@ public final class Game extends NativeActivity {
     /** ExaltDS: leaves the game for the start screen (Set up the game again…, saves), which otherwise only shows after a failed start. */
     private boolean pendingHome;
     void confirmHome() {
-        confirm(new AlertDialog.Builder(this,palette.dialogTheme()).setTitle("Set up the game again?").setMessage("The game closes and the setup screen opens. Unsaved progress is lost; in-game saves, save states, mods and textures are kept.")
+        confirmHome("Set up the game again?", "The game closes and the setup screen opens. Unsaved progress is lost; in-game saves, save states, mods and textures are kept.");
+    }
+    /** Closes the game for the start screen, after asking: title and message say why. */
+    void confirmHome(String title, String message) {
+        confirm(new AlertDialog.Builder(this,palette.dialogTheme()).setTitle(title).setMessage(message)
                 .setPositiveButton("Continue",(d,w) -> { pendingHome=true; finish(); }).setNegativeButton("Cancel",null)
                 .setOnDismissListener(d -> { if (!pendingHome) nativeCommand(RESUME); }));
     }
@@ -97,6 +101,8 @@ public final class Game extends NativeActivity {
         if (secondDisplay != null) { secondDisplay.dismiss(); secondDisplay = null; }
         super.onStop();
     }
+    /** The display the bottom screen is shown on, or null when there is only one screen. */
+    android.view.Display bottomDisplay() { return secondDisplay == null ? null : secondDisplay.getDisplay(); }
     private void updateSecondDisplay() {
         if (displays == null || settings == null || isFinishing() || !visible) return;
         // Settings are read at launch and every change from the pause menu restarts the game, so this only matters

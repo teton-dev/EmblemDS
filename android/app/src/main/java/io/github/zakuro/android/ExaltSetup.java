@@ -26,7 +26,7 @@ final class ExaltSetup {
     static { System.loadLibrary("zakuro_android"); }
 
     private static native String nativeInspect(String rom, String dlc);
-    private static native String nativeBuild(String rom, String work, String kit, String programs, String layers, boolean feet, boolean naga);
+    private static native String nativeBuild(String rom, String work, String kit, String programs, String layers, String data, boolean feet, boolean naga);
     private static native int[] nativeProgress();
     static native void nativeCancel();
 
@@ -110,6 +110,74 @@ final class ExaltSetup {
         }
     }
 
+    /**
+     * Builds the game's code from game into setup/work/title.so for the mods switched on (their code patches and
+     * modules are staged in a folder of the build's own, so the game's live one is left alone), and the feet and Naga's
+     * Tear layers into setup/layers when asked. Gives the folder of the layers.
+     */
+    private static File build(Context c, File game, File setup, boolean feet, boolean naga, Ui ui) throws Exception {
+        File kit = kit(c, ui);
+        File work = new File(setup, "work"), layers = new File(setup, "layers"), data = new File(setup, "data");
+        GameImport.mkdir(work); GameImport.mkdir(layers);
+        File mods = GameImport.modsDir(setup, TITLE);
+        GameImport.mkdir(mods);
+        Exalt.stage(c, TITLE, mods, true);
+
+        // progress from the native side while it builds
+        String[] error = {null};
+        Thread builder = new Thread(() -> error[0] = nativeBuild(game.getAbsolutePath(), work.getAbsolutePath(), kit.getAbsolutePath(),
+                c.getApplicationInfo().nativeLibraryDir, layers.getAbsolutePath(), data.getAbsolutePath(), feet, naga), "exalt-setup-build");
+        long started = System.currentTimeMillis();
+        builder.start();
+        while (builder.isAlive()) {
+            builder.join(500);
+            String text = stage(nativeProgress());
+            long minutes = (System.currentTimeMillis() - started) / 60000;
+            if (text != null) ui.say(text + (minutes > 0 ? "\n" + minutes + " min so far" : ""));
+        }
+        if (error[0] != null) throw new IOException(error[0]);
+        return layers;
+    }
+
+    /** After a build was installed: the mods' romfs and code go into the new game folder, and the library matches them. */
+    private static void finish(Context c) throws Exception {
+        Exalt.apply(c, TITLE, true);
+        Exalt.markCodeBuilt(c, TITLE);
+    }
+
+    /**
+     * Builds the game's code again from the mods switched on now (Exalt.codePending says when that is due), keeping the
+     * game, its DLC, saves and settings. Blocking: a worker thread.
+     */
+    static void rebuild(Context c, Ui ui) throws Exception {
+        File setup = new File(c.getFilesDir(), "setup");
+        GameImport.remove(setup);
+        GameImport.mkdir(setup);
+        try {
+            File version = GameImport.active(c, TITLE);
+            File rom = new File(version, "game/game.3ds"), dlc = new File(version, "dlc/dlc.cia");
+            if (!rom.isFile()) throw new IOException("The game's file is missing. Set the game up again.");
+            long free = new StatFs(c.getFilesDir().getAbsolutePath()).getAvailableBytes();
+            if (free < WORK_BYTES) throw new IOException(String.format(Locale.ROOT, "Rebuilding needs about %.1f GB free; this device has %.1f GB.", WORK_BYTES / 1e9, free / 1e9));
+            // the installed game's own files, moved into the new version (a link, so nothing is copied)
+            File romFile = new File(setup, "game.3ds"), dlcFile = dlc.isFile() ? new File(setup, "dlc.cia") : null;
+            link(rom, romFile);
+            if (dlcFile != null) link(dlc, dlcFile);
+            ui.say("Checking the mods…");
+            build(c, romFile, setup, false, false, ui);
+            ui.say("Installing…");
+            GameImport.installBuilt(c, TITLE, "Fire Emblem Awakening", romFile, new File(setup, "work/title.so"), dlcFile);
+            finish(c);
+        } finally {
+            GameImport.remove(setup);
+        }
+    }
+
+    private static void link(File from, File to) throws IOException {
+        try { Files.createLink(to.toPath(), from.toPath()); }
+        catch (IOException | UnsupportedOperationException e) { Files.copy(from.toPath(), to.toPath()); }
+    }
+
     /** Sets the game up; gives the title ID. Blocking: a worker thread. naga: switch Naga's Tear on. */
     static String run(Context c, Uri rom, Uri dlc, boolean naga, Ui ui) throws Exception {
         File setup = new File(c.getFilesDir(), "setup");
@@ -125,37 +193,20 @@ final class ExaltSetup {
             ui.say("Checking the game…");
             String problem = nativeInspect(romFile.getAbsolutePath(), dlcFile == null ? "" : dlcFile.getAbsolutePath());
             if (problem != null) throw new IOException(problem);
-            File kit = kit(c, ui);
-            File work = new File(setup, "work"), layers = new File(setup, "layers");
-            GameImport.mkdir(work); GameImport.mkdir(layers);
-
-            // progress from the native side while it builds
-            String[] error = {null};
-            Thread builder = new Thread(() -> error[0] = nativeBuild(romFile.getAbsolutePath(), work.getAbsolutePath(), kit.getAbsolutePath(),
-                    c.getApplicationInfo().nativeLibraryDir, layers.getAbsolutePath(), true, true), "exalt-setup-build");
-            long started = System.currentTimeMillis();
-            builder.start();
-            while (builder.isAlive()) {
-                builder.join(500);
-                String text = stage(nativeProgress());
-                long minutes = (System.currentTimeMillis() - started) / 60000;
-                if (text != null) ui.say(text + (minutes > 0 ? "\n" + minutes + " min so far" : ""));
-            }
-            if (error[0] != null) throw new IOException(error[0]);
-
+            File built = build(c, romFile, setup, true, naga, ui);
             ui.say("Installing…");
-            GameImport.installBuilt(c, TITLE, "Fire Emblem Awakening", romFile, new File(work, "title.so"), dlcFile);
+            GameImport.installBuilt(c, TITLE, "Fire Emblem Awakening", romFile, new File(setup, "work/title.so"), dlcFile);
             // the layers: the feet on, Naga's Tear as chosen
             File home = Exalt.layers(c, TITLE);
             GameImport.mkdir(home);
             for (Exalt.Layer l : Exalt.list(c, TITLE)) if (l.feet() || l.naga()) Exalt.delete(c, TITLE, l.name);
             for (String name : new String[]{FEET, NAGA}) {
-                File built = new File(layers, name);
-                if (built.isDirectory()) Files.move(built.toPath(), new File(home, name).toPath());
+                File layer = new File(built, name);
+                if (layer.isDirectory()) Files.move(layer.toPath(), new File(home, name).toPath());
             }
             Exalt.setOn(c, TITLE, FEET, true);
             Exalt.setOn(c, TITLE, NAGA, naga);
-            Exalt.apply(c, TITLE);
+            finish(c);
             Exalt.firstSetup(c, TITLE);
             Exalt.prefs(c).edit().putBoolean("launch_failed", false).commit();
             return TITLE;

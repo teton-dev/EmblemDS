@@ -100,33 +100,133 @@ final class Exalt {
         if (!marker.createNewFile() && !marker.isFile()) throw new IOException("Cannot mark the mods folder");
     }
 
-    /** Puts the switched-on layers into the game's romfs (later names win where two hold the same file). */
-    static void apply(Context c, String id) throws Exception {
+    /** Puts the switched-on layers into the game's romfs (later names win where two hold the same file). Code is left as it is. */
+    static void apply(Context c, String id) throws Exception { apply(c, id, true); }
+
+    /**
+     * Puts the switched-on layers into the game's mods folder. Their code patches go there only with withCode: the
+     * game's code library (title.so) is built from them, so they change together (ExaltSetup.rebuild).
+     */
+    static void apply(Context c, String id, boolean withCode) throws Exception {
         File version = GameImport.active(c, id), parent = GameImport.modsDir(version, id);
         GameImport.mkdir(parent);
-        File romfs = new File(parent, "romfs"), stage = new File(parent, "romfs.exalt-new"), old = new File(parent, "romfs.exalt-old");
         synchronized (GameImport.POINTER_LOCK) {
-            adopt(c, id, romfs);
-            GameImport.remove(stage); GameImport.remove(old);
+            adopt(c, id, new File(parent, "romfs"));
+            stage(c, id, parent, withCode);
+        }
+    }
+
+    /** Links the switched-on layers into the mods folder parent (the game's, or a build's own). */
+    static void stage(Context c, String id, File parent, boolean withCode) throws IOException {
+        for (String tree : new String[]{"romfs", "romfs_ext"}) {
+            File live = new File(parent, tree), fresh = new File(parent, tree + ".exalt-new"), old = new File(parent, tree + ".exalt-old");
+            GameImport.remove(fresh); GameImport.remove(old);
             boolean any = false;
             for (Layer l : list(c, id)) {
                 if (!l.on) continue;
-                File from = new File(new File(layers(c, id), l.name), "romfs");
-                if (from.isDirectory()) { link(from, stage); any = true; }
+                File from = new File(new File(layers(c, id), l.name), tree);
+                if (from.isDirectory()) { link(from, fresh); any = true; }
             }
-            if (romfs.exists()) Files.move(romfs.toPath(), old.toPath());
-            if (any) Files.move(stage.toPath(), romfs.toPath());
+            if (live.exists()) Files.move(live.toPath(), old.toPath());
+            if (any) Files.move(fresh.toPath(), live.toPath());
             GameImport.remove(old);
-            // the layers' pictures, beside the texture pack's own
-            File pictures = new File(new File(parent, "textures"), LAYER_TEXTURES);
-            GameImport.remove(pictures);
-            for (Layer l : list(c, id)) {
-                if (!l.on) continue;
-                File from = new File(new File(layers(c, id), l.name), "textures");
-                if (from.isDirectory()) link(from, new File(pictures, l.name));
+        }
+        // the layers' pictures, beside the texture pack's own
+        File pictures = new File(new File(parent, "textures"), LAYER_TEXTURES);
+        GameImport.remove(pictures);
+        for (Layer l : list(c, id)) {
+            if (!l.on) continue;
+            File from = new File(new File(layers(c, id), l.name), "textures");
+            if (from.isDirectory()) link(from, new File(pictures, l.name));
+        }
+        if (withCode) stageCode(c, id, parent);
+    }
+
+    /** The code files of the mods folder that layers provide, which stageCode replaces. */
+    private static final String[] CODE_FILES = {"code.bin", "code.ips", "code.bps", "exheader.bin"};
+
+    /**
+     * The switched-on layers' code patches as the runtime reads them: each IPS in ips/ as "NN-layer-name.ips" (they
+     * apply in name order, so in layer order); code.bin, code.bps and exheader.bin replace the game's whole, so only
+     * one layer may provide each.
+     */
+    private static void stageCode(Context c, String id, File parent) throws IOException {
+        File ips = new File(parent, "ips");
+        GameImport.remove(ips);
+        for (String name : CODE_FILES) GameImport.remove(new File(parent, name));
+        GameImport.remove(new File(parent, "exefs"));
+        Map<String, String> whole = new HashMap<>();
+        int number = 0;
+        for (Layer l : list(c, id)) {
+            if (!l.on) continue;
+            number++;
+            File layer = new File(layers(c, id), l.name);
+            File[] patches = new File(layer, "ips").listFiles(f -> f.isFile());
+            if (patches != null) {
+                Arrays.sort(patches, (x, y) -> x.getName().compareToIgnoreCase(y.getName()));
+                for (File patch : patches) stagePatch(patch, new File(ips, String.format(Locale.ROOT, "%02d-%s-%s", number, l.name, patch.getName())));
+            }
+            File[] code = new File(layer, "code").listFiles(f -> f.isFile());
+            if (code == null) continue;
+            for (File file : code) {
+                String name = file.getName();
+                if (name.equals("code.ips")) { stagePatch(file, new File(ips, String.format(Locale.ROOT, "%02d-%s-code.ips", number, l.name))); continue; }
+                String other = whole.put(name, l.name);
+                if (other != null) throw new IOException("“" + other + "” and “" + l.name + "” both replace the game's " + name + ". Switch one of them off.");
+                stagePatch(file, new File(parent, name));
             }
         }
     }
+
+    private static void stagePatch(File from, File to) throws IOException {
+        GameImport.mkdir(to.getParentFile());
+        Files.deleteIfExists(to.toPath());
+        try { Files.createLink(to.toPath(), from.toPath()); }
+        catch (IOException | UnsupportedOperationException e) { Files.copy(from.toPath(), to.toPath()); }
+    }
+
+    // ---- the game's code library follows the mods that change code ----
+
+    /**
+     * What the switched-on layers change that the game's code library (title.so) is built from: their code patches and
+     * the modules (.cro, static.crs) their romfs replaces. Empty when they change none; a different value from the
+     * one the library was built with means it needs ExaltSetup.rebuild.
+     */
+    static String codeSignature(Context c, String id) {
+        StringBuilder out = new StringBuilder();
+        for (Layer l : list(c, id)) {
+            if (!l.on) continue;
+            File layer = new File(layers(c, id), l.name);
+            int before = out.length();
+            signature(new File(layer, "code"), "code/", out);
+            signature(new File(layer, "ips"), "ips/", out);
+            signature(new File(layer, "romfs"), "romfs/", out);
+            if (out.length() != before) out.insert(before, l.name + "\n");
+        }
+        return out.toString();
+    }
+
+    private static void signature(File folder, String path, StringBuilder out) {
+        File[] kids = folder.listFiles();
+        if (kids == null) return;
+        Arrays.sort(kids, (x, y) -> x.getName().compareTo(y.getName()));
+        for (File k : kids) {
+            if (k.isDirectory()) { signature(k, path + k.getName() + "/", out); continue; }
+            if (path.startsWith("romfs/") && !ModLayout.isModule(path + k.getName())) continue;
+            out.append(path).append(k.getName()).append(' ').append(k.length()).append(' ').append(k.lastModified()).append('\n');
+        }
+    }
+
+    /** Whether the game's code library was built without the code the switched-on layers change (or with code they no longer have). */
+    static boolean codePending(Context c, String id) {
+        return !codeSignature(c, id).equals(prefs(c).getString(id + ".code_built", ""));
+    }
+
+    /** The code library was just built from the switched-on layers. */
+    static void markCodeBuilt(Context c, String id) {
+        prefs(c).edit().putString(id + ".code_built", codeSignature(c, id)).commit();
+    }
+
     /** The folder, inside the texture pack's, that holds the switched-on layers' pictures. */
     static final String LAYER_TEXTURES = ".exalt-layers";
 
@@ -207,14 +307,23 @@ final class Exalt {
     static Picked pick(Context c, String id, Uri uri, boolean zip, GameImport.Progress progress) throws Exception {
         Picked picked = new Picked();
         try {
-            ImportPlan.Source source; ImportPlan.Entry root;
+            ImportPlan.Source source; ImportPlan.Entry root; String archiveName = null;
             if (zip) {
-                ZipSource z = GameImport.openZip(c, uri); picked.source = z; source = z;
                 String name = GameImport.documentName(c.getContentResolver(), uri);
-                if (name.toLowerCase(Locale.ROOT).endsWith(".zip")) name = name.substring(0, name.length() - 4);
-                // a ZIP holding one folder (the usual way packs are made): that folder is the root
-                List<ImportPlan.Entry> top = z.children(ZipSource.ROOT);
-                root = top.size() == 1 && top.get(0).directory ? top.get(0) : new ImportPlan.Entry(ZipSource.ROOT, name, true, -1);
+                String lowerName = name.toLowerCase(Locale.ROOT);
+                for (String extension : new String[]{".zip", ".7z"}) if (lowerName.endsWith(extension)) name = name.substring(0, name.length() - extension.length());
+                archiveName = name;
+                String archiveRoot;
+                if (isSevenZip(c, uri)) {
+                    File folder = SevenZip.extract(c, uri, progress);
+                    picked.source = () -> GameImport.remove(folder.getParentFile());
+                    source = new FolderSource(); archiveRoot = folder.getPath();
+                } else {
+                    ZipSource z = GameImport.openZip(c, uri); picked.source = z; source = z; archiveRoot = ZipSource.ROOT;
+                }
+                // an archive holding one folder (the usual way packs are made): that folder is the root
+                List<ImportPlan.Entry> top = source.children(archiveRoot);
+                root = top.size() == 1 && top.get(0).directory ? top.get(0) : new ImportPlan.Entry(archiveRoot, name, true, -1);
             } else {
                 ContentResolver r = c.getContentResolver();
                 String rootId = DocumentsContract.getTreeDocumentId(uri), rootName = rootId;
@@ -231,52 +340,88 @@ final class Exalt {
                 picked.close();
                 return picked;
             }
-            ImportPlan.Entry romfs = root.name.equalsIgnoreCase("romfs") ? root : findNamed(source, root, 2, "romfs");
-            ImportPlan.Entry textures = romfs == root ? null : findNamed(source, root, 2, "textures");
-            if (romfs == null) {
-                if (!hasPng(source, root, 6)) throw new IOException("This " + (zip ? "ZIP" : "folder") + " holds neither a romfs folder (a mod) nor PNG pictures (a texture pack).");
+            // the name of the layer a mod's own files make: its folder's, or the archive's when that is only a layout folder
+            String own = root.name.toLowerCase(Locale.ROOT);
+            boolean layout = own.equals("mods") || own.equals("luma") || own.equals("titles") || own.equals("load") || own.equals("romfs") || own.equals("romfs_ext");
+            String packName = safeName(layout && archiveName != null && !archiveName.isEmpty() ? archiveName : root.name);
+            ModLayout.Result mod = ModLayout.detect(source, root, packName, id);
+            if (mod == null) {
+                if (!hasPng(source, root, 6)) throw new IOException("This " + (zip ? "archive" : "folder") + " holds neither a mod (romfs, ips or modpacks folders, or a code patch) nor PNG pictures (a texture pack).");
                 picked.pack = GameImport.inspectTextures(c, id, source, root.id);
                 return picked;
             }
-            String name = safeName(romfs == root ? "Mod" : root.name);
-            File home = layers(c, id); GameImport.mkdir(home);
-            File stage = new File(home, ".import"), target = new File(home, name);
-            GameImport.remove(stage); GameImport.mkdir(stage);
-            long[] done = {0, 0};
-            try {
-                copy(source, romfs, new File(stage, "romfs"), done, progress, 0);
-                if (done[1] == 0) throw new IOException("The romfs folder is empty.");
-                if (textures != null) copy(source, textures, new File(stage, "textures"), done, progress, 0);
-                GameImport.remove(target);
-                Files.move(stage.toPath(), target.toPath());
-            } finally { GameImport.remove(stage); }
-            setOn(c, id, name, true);
-            picked.done = "Mod “" + name + "” imported (" + done[1] + " files).";
+            picked.done = importLayers(c, id, source, mod, progress);
             picked.close();
             return picked;
         } catch (Exception e) { picked.close(); throw e; }
     }
 
+    private static boolean isSevenZip(Context c, Uri uri) throws IOException {
+        try (java.io.InputStream in = c.getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("Cannot read the chosen file.");
+            byte[] head = new byte[6];
+            int got = 0;
+            while (got < head.length) { int n = in.read(head, got, head.length - got); if (n < 0) break; got += n; }
+            return got == 6 && Arrays.equals(head, new byte[]{'7', 'z', (byte) 0xBC, (byte) 0xAF, 0x27, 0x1C});
+        }
+    }
+
+    /** Copies the mod's layers into the layer folders, each replacing one of the same name; says what came in. */
+    private static String importLayers(Context c, String id, ImportPlan.Source source, ModLayout.Result mod, GameImport.Progress progress) throws Exception {
+        File home = layers(c, id); GameImport.mkdir(home);
+        File stage = new File(home, ".import");
+        GameImport.remove(stage); GameImport.mkdir(stage);
+        List<String> names = new ArrayList<>();
+        Set<String> used = new HashSet<>();
+        long[] done = {0, 0};
+        boolean code = false;
+        try {
+            for (ModLayout.Layer layer : mod.layers) {
+                String name = safeName(layer.name);
+                if (!used.add(name.toLowerCase(Locale.ROOT))) throw new IOException("Two parts of this mod are both called “" + name + "”.");
+                for (ModLayout.Item item : layer.files) copyFile(source, item.source, new File(new File(stage, name), item.destination), done, progress);
+                code |= layer.changesCode();
+                names.add(name);
+            }
+            if (done[1] == 0) throw new IOException("The mod's folders are empty.");
+            for (String name : names) {
+                File target = new File(home, name);
+                GameImport.remove(target);
+                Files.move(new File(stage, name).toPath(), target.toPath());
+                setOn(c, id, name, true);
+            }
+        } finally { GameImport.remove(stage); }
+        StringBuilder text = new StringBuilder(names.size() == 1 ? "Mod “" + names.get(0) + "”" : names.size() + " mods (" + String.join(", ", names) + ")");
+        text.append(" imported (").append(done[1]).append(" files).");
+        for (String note : mod.notes) text.append('\n').append(note);
+        if (code) text.append("\nIt patches the game's code; that works after Apply and restart. Optionally, Rebuild for these mods in the Mods page makes it run at full speed.");
+        return text.toString();
+    }
+
+    /** Copies a folder's files and folders into to (HD movies). */
     private static void copy(ImportPlan.Source s, ImportPlan.Entry from, File to, long[] done, GameImport.Progress progress, int depth) throws IOException {
-        if (depth > 16) throw new IOException("The mod's folders nest too deeply.");
+        if (depth > 16) throw new IOException("The folders nest too deeply.");
         GameImport.mkdir(to);
-        java.nio.ByteBuffer buffer = java.nio.ByteBuffer.allocate(1 << 16);
         for (ImportPlan.Entry d : s.children(from.id)) {
             ImportPlan.safeName(d.name);
             File out = new File(to, d.name);
-            if (d.directory) { copy(s, d, out, done, progress, depth + 1); continue; }
-            try (java.nio.channels.SeekableByteChannel in = s.open(d.id);
-                 java.io.FileOutputStream o = new java.io.FileOutputStream(out)) {
-                for (;;) {
-                    buffer.clear(); int n = in.read(buffer);
-                    if (n < 0) break;
-                    if (n == 0) throw new IOException("Cannot read " + d.name);
-                    o.write(buffer.array(), 0, n); done[0] += n;
-                }
-            }
-            done[1]++;
-            if (progress != null && done[1] % 16 == 0) progress.update(done[0], (int) done[1], d.name);
+            if (d.directory) copy(s, d, out, done, progress, depth + 1); else copyFile(s, d, out, done, progress);
         }
+    }
+
+    private static void copyFile(ImportPlan.Source s, ImportPlan.Entry from, File out, long[] done, GameImport.Progress progress) throws IOException {
+        GameImport.mkdir(out.getParentFile());
+        java.nio.ByteBuffer buffer = java.nio.ByteBuffer.allocate(1 << 16);
+        try (java.nio.channels.SeekableByteChannel in = s.open(from.id); java.io.FileOutputStream o = new java.io.FileOutputStream(out)) {
+            for (;;) {
+                buffer.clear(); int n = in.read(buffer);
+                if (n < 0) break;
+                if (n == 0) throw new IOException("Cannot read " + from.name);
+                o.write(buffer.array(), 0, n); done[0] += n;
+            }
+        }
+        done[1]++;
+        if (progress != null && done[1] % 16 == 0) progress.update(done[0], (int) done[1], from.name);
     }
 
     // ---- settings the sidebar changes (saved; they apply when the game restarts) ----
