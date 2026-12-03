@@ -34,6 +34,8 @@ public final class ExaltHome extends Activity {
     private Uri game, dlc;
     /** Naga's Tear is on unless the player unticks it (Awakening). */
     private boolean naga = true;
+    /** Keep the game's files on the microSD card (GameStorage) instead of internal storage. */
+    private boolean toCard;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -110,8 +112,20 @@ public final class ExaltHome extends Activity {
             actions.addView(button(game == null ? "Choose the game file" : "Choose another file", game == null, v -> pick(PICK_GAME)));
             actions.addView(step("2", "DLC (optional)", dlc == null ? "The game's decrypted DLC .cia, if you have it" : ExaltSetup.displayName(this, dlc)));
             actions.addView(button(dlc == null ? "Add the DLC" : "Choose another DLC file", false, v -> pick(PICK_DLC)));
+            int next = 3;
+            if (id == null && GameStorage.card(this) != null) {
+                // where a new game goes; one set up again stays where it is (it can be moved from the game list)
+                actions.addView(step(String.valueOf(next++), "Where to keep it", String.format(Locale.ROOT,
+                        "Free: %.1f GB internal, %.1f GB on the microSD card", GameStorage.internalFree(this) / 1e9, GameStorage.cardFree(this) / 1e9)));
+                // two ticks that work as one choice
+                CheckBox[] where = new CheckBox[2];
+                where[0] = check("Internal storage", !toCard, on -> { toCard = !on; where[1].setChecked(toCard); });
+                where[1] = check("microSD card (the game's code and saves stay internal)", toCard, on -> { toCard = on; where[0].setChecked(!toCard); });
+                actions.addView(where[0]);
+                actions.addView(where[1]);
+            }
             if (awakening()) {
-                actions.addView(step("3", "Options", "Fire Emblem Awakening only"));
+                actions.addView(step(String.valueOf(next), "Options", "Fire Emblem Awakening only"));
                 actions.addView(check("Naga's Tear (experimental)", naga, on -> {
                     naga = on;
                     if (on) new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Naga's Tear")
@@ -248,7 +262,8 @@ public final class ExaltHome extends Activity {
                     GameLaunch.start(this, GameLaunch.intent(this, game));
                     finish();
                 } catch (Exception e) {
-                    EmblemGames.setLaunchFailed(this, game, true);
+                    // a card that is out isn't the game failing
+                    if (GameStorage.place(this, game) != GameStorage.Place.CARD_MISSING) EmblemGames.setLaunchFailed(this, game, true);
                     status.setText("The game could not start: " + e.getMessage());
                 }
             });
@@ -302,8 +317,10 @@ public final class ExaltHome extends Activity {
         if (busy || game == null) return;
         Uri g = game, d = dlc;
         boolean n = naga && awakening();
+        // set up again: where the game is now; new: as chosen (with a card in)
+        boolean card = id != null ? GameStorage.place(this, id) != GameStorage.Place.INTERNAL : toCard && GameStorage.card(this) != null;
         run("Starting setup…", () -> {
-            String made = ExaltSetup.run(getApplicationContext(), g, d, n, text -> runOnUiThread(() -> status.setText(text)));
+            String made = ExaltSetup.run(getApplicationContext(), g, d, n, card, text -> runOnUiThread(() -> status.setText(text)));
             EmblemGames.Entry madeEntry = EmblemGames.entry(made);
             runOnUiThread(() -> { id = made; entry = madeEntry; });
             boolean nagaOn = n && madeEntry.awakeningMods;

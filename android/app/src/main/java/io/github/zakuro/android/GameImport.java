@@ -220,6 +220,15 @@ final class GameImport {
      * moved in (they must be on the app's own storage); saves stay where they are, per title.
      */
     static void installBuilt(android.content.Context context, String titleId, String name, File rom, File code, File dlc) throws Exception {
+        installBuilt(context, titleId, name, rom, code, dlc, null);
+    }
+
+    /**
+     * The same, with the game file and DLC kept in card (the game's folder on a microSD card, GameStorage) instead:
+     * rom and dlc must already be on that card, or be the files there. The rest of the game's files are moved to the
+     * card afterwards with GameStorage.move.
+     */
+    static void installBuilt(android.content.Context context, String titleId, String name, File rom, File code, File dlc, File card) throws Exception {
         validId(titleId);
         try (SeekableByteChannel channel = Files.newByteChannel(code.toPath())) { NativeLibrary.inspect(channel).requireCompatible(); }
         File imports = new File(context.getFilesDir(), "imports");
@@ -229,12 +238,20 @@ final class GameImport {
         File previous = null;
         List<String> moved = new ArrayList<>();
         try {
-            mkdir(new File(stage, "game")); mkdir(new File(stage, "code"));
-            Files.move(rom.toPath(), new File(stage, "game/game.3ds").toPath());
+            mkdir(new File(stage, "code"));
+            if (card == null) {
+                mkdir(new File(stage, "game"));
+                Files.move(rom.toPath(), new File(stage, "game/game.3ds").toPath());
+            } else {
+                // the game's folders on the card, linked from the new version; the version this replaces links the
+                // same folders, and the game file in them is the same game's
+                Os.symlink(onCard(rom, new File(card, "game"), "game.3ds").getPath(), new File(stage, "game").getAbsolutePath());
+                if (dlc != null) Os.symlink(onCard(dlc, new File(card, "dlc"), "dlc.cia").getPath(), new File(stage, "dlc").getAbsolutePath());
+            }
             File target = new File(stage, "code/title.so");
             Files.move(code.toPath(), target.toPath());
             if (!target.setReadOnly()) throw new IOException("Cannot secure title.so");
-            if (dlc != null) { mkdir(new File(stage, "dlc")); Files.move(dlc.toPath(), new File(stage, "dlc/dlc.cia").toPath()); }
+            if (dlc != null && card == null) { mkdir(new File(stage, "dlc")); Files.move(dlc.toPath(), new File(stage, "dlc/dlc.cia").toPath()); }
             GameMetadata.store(stage, name);
             // a set-up game being set up again: what its data folder holds (save states, texture pack, mods) comes
             // along, its old copy goes; the saves themselves are elsewhere (data/user links to them)
@@ -250,6 +267,8 @@ final class GameImport {
             }
             activate(context, imports, stage, titleId, kept);
             if (previous != null && !previous.equals(stage)) remove(previous);
+            // set up again without its DLC: the card's copy of the old one goes (on internal storage it went with the old version)
+            if (card != null && dlc == null) remove(new File(card, "dlc"));
         } finally {
             if (!kept[0]) {
                 // not activated: the old version keeps what it had
@@ -258,13 +277,23 @@ final class GameImport {
             }
         }
     }
-    private static File componentStage(android.content.Context context, ImportPlan plan) throws IOException {
-        return componentStage(context, plan, 0);
+    /** Puts file into folder as name (both on the same card), unless it is that file already; gives the folder. */
+    private static File onCard(File file, File folder, String name) throws Exception {
+        mkdir(folder);
+        File target = new File(folder, name);
+        if (!file.getCanonicalFile().equals(target.getCanonicalFile())) Os.rename(file.getPath(), target.getPath());
+        return folder;
     }
-    private static File componentStage(android.content.Context context, ImportPlan plan, long backupBytes) throws IOException {
-        File parent = new File(context.getFilesDir(), "component-imports");
+    /**
+     * A folder to stage an import in, on the storage it ends up on (the swap that puts it in place is a rename): the
+     * game's folder on its microSD card for a game kept there (GameStorage), else internal storage. game: the game's
+     * version when the import goes into its mods, null for its code (which is always internal).
+     */
+    private static File componentStage(android.content.Context context, ImportPlan plan, long backupBytes, File game) throws IOException {
+        File card = game == null ? null : GameStorage.cardFolder(game);
+        File parent = card != null ? new File(card, "imports") : new File(context.getFilesDir(), "component-imports");
         File stage = new File(parent, UUID.randomUUID().toString()); plan.checkDestination(stage);
-        long available = new StatFs(context.getFilesDir().getAbsolutePath()).getAvailableBytes();
+        long available = new StatFs((card != null ? card : context.getFilesDir()).getAbsolutePath()).getAvailableBytes();
         long budget = Math.max(0, available - margin(plan.bytes));
         if (backupBytes < 0 || backupBytes > budget || plan.bytes > budget - backupBytes) throw new IOException("Not enough free space for the replacement and backup. No files were copied.");
         mkdir(parent); Files.createDirectory(stage.toPath()); return stage;
@@ -280,7 +309,7 @@ final class GameImport {
             public SeekableByteChannel open(String ignored) throws IOException { return openDocument(resolver, uri); }
         };
         ImportPlan plan = ImportPlan.nativeCode(source, new ImportPlan.Entry("code", "title.so", false, -1), id);
-        File stage = componentStage(context, plan, new File(version, "code/title.so").length());
+        File stage = componentStage(context, plan, new File(version, "code/title.so").length(), null);
         try {
             copy(source, plan, stage, progress);
             File code = new File(stage, "code/title.so");
@@ -355,7 +384,7 @@ final class GameImport {
         if (plan.files.isEmpty()) return "Nothing added: the installed pack already has all " + pack.plan.files.size() + " of these files.";
         File parent = new File(version, "data/mods/" + id), old = new File(parent, "textures");
         // the old pack is hard-linked into the merged one where the filesystem allows; reserve its size in case it is copied
-        File stage = componentStage(context, plan, old.isDirectory() ? size(old) : 0); boolean[] uncertain = {false};
+        File stage = componentStage(context, plan, old.isDirectory() ? size(old) : 0, version); boolean[] uncertain = {false};
         try {
             copy(pack.source, plan, stage, progress);
             File staged = new File(stage, "data/mods/" + id), fresh = new File(staged, "textures");
@@ -493,7 +522,7 @@ final class GameImport {
     /** Stage the plan, then swap each part folder of the game's mods for its staged copy (or none). */
     private static String swapIn(android.content.Context context, String id, File version, DocumentsSource source,
             ImportPlan plan, Progress progress, boolean dropOld, long reserve, boolean add, String... parts) throws Exception {
-        File stage = componentStage(context, plan, reserve); boolean[] uncertain = {false};
+        File stage = componentStage(context, plan, reserve, version); boolean[] uncertain = {false};
         try {
             copy(source, plan, stage, progress);
             File staged = new File(stage, "data/mods/" + id), parent = new File(version, "data/mods/" + id); mkdir(parent);
@@ -590,6 +619,15 @@ final class GameImport {
         file.delete();
     }
     static File active(android.content.Context context, String id) throws IOException {
+        File version = pointed(context, id);
+        if (!new File(version, "game/game.3ds").isFile() || !arm64(new File(version, "code/title.so"))) {
+            if (GameStorage.cardOut(version)) throw new IOException(GameStorage.CARD_OUT);
+            throw new IOException("Imported files are missing; import this game again");
+        }
+        return version;
+    }
+    /** The title's active version folder as its pointer names it, its files not checked (they may be on a card that is out). */
+    static File pointed(android.content.Context context, String id) throws IOException {
         File imports = new File(context.getFilesDir(), "imports");
         android.util.AtomicFile pointer = new android.util.AtomicFile(new File(imports, id + ".active"));
         String name;
@@ -601,9 +639,6 @@ final class GameImport {
             }
         }
         if (!name.matches("[0-9a-f-]{36}")) throw new IOException("Invalid import pointer");
-        File version = child(imports, name);
-        if (!new File(version, "game/game.3ds").isFile() || !arm64(new File(version, "code/title.so")))
-            throw new IOException("Imported files are missing; import this game again");
-        return version;
+        return child(imports, name);
     }
 }

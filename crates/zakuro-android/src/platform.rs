@@ -110,6 +110,37 @@ fn with_activity<T>(
     result.map_err(|e| e.to_string())
 }
 
+/// The app's own files folders on every storage volume (Context.getExternalFilesDirs: the shared storage's and a
+/// microSD card's). Only this app can write there, so a game's files may be read from them.
+fn card_roots(app: &AndroidApp) -> Result<Vec<PathBuf>, String> {
+    with_activity(app, |env, activity| {
+        let dirs = env
+            .call_method(
+                activity,
+                "getExternalFilesDirs",
+                "(Ljava/lang/String;)[Ljava/io/File;",
+                &[JValue::Object(&JObject::null())],
+            )?
+            .l()?;
+        if dirs.is_null() {
+            return Ok(Vec::new());
+        }
+        let dirs = jni::objects::JObjectArray::from(dirs);
+        let mut roots = Vec::new();
+        for i in 0..env.get_array_length(&dirs)? {
+            // an entry is null while its volume is unmounted
+            let dir = env.get_object_array_element(&dirs, i)?;
+            if dir.is_null() {
+                continue;
+            }
+            let path = env.call_method(&dir, "getAbsolutePath", "()Ljava/lang/String;", &[])?.l()?;
+            let path: String = env.get_string(&JString::from(path))?.into();
+            roots.push(PathBuf::from(path));
+        }
+        Ok(roots)
+    })
+}
+
 pub struct Launch {
     pub game: PathBuf,
     pub code: PathBuf,
@@ -235,6 +266,11 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
     let mut roots = vec![internal.clone()];
     if let Some(external) = app.external_data_path() {
         roots.push(external);
+    }
+    // a game moved to a microSD card (GameStorage.java): its files are in the app's own folder there
+    match card_roots(app) {
+        Ok(cards) => roots.extend(cards),
+        Err(error) => log::warn!("the app's folders on other storage: {error}"),
     }
     let game = crate::transform::owned_path(&game, &roots)?;
     let data = crate::transform::owned_path(&data, &roots)?;
