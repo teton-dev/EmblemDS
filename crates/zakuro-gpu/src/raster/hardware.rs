@@ -7080,7 +7080,12 @@ impl Hardware {
             for value in [tone.lift, tone.gain, tone.contrast, tone.saturation, tone.bloom, tone.threshold] {
                 bytes.extend(value.to_le_bytes());
             }
-            let groups = if stage == 3 { size } else { small };
+            // stage 0 runs a group of 8 by 8 for each pixel of the glow image
+            let groups = match stage {
+                0 => (small.0 * 8, small.1 * 8),
+                3 => size,
+                _ => small,
+            };
             self.barrier();
             // SAFETY: recording, outside rendering, on images in the general layout made for
             // storage, each stage after a barrier on what the last wrote

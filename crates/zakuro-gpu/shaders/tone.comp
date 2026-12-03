@@ -36,6 +36,9 @@ layout(push_constant) uniform Tone {
     float threshold;
 } tone;
 
+// stage 0's partial sums, one for each invocation of a group
+shared vec3 partial[64];
+
 // a blur of 9 taps either way, its weights a Gaussian of sigma 2.5 pixels of the glow image
 const float WEIGHTS[5] = float[](0.1716, 0.1584, 0.1246, 0.0836, 0.0477);
 
@@ -53,26 +56,41 @@ vec3 blurred(ivec2 at, ivec2 step) {
 }
 
 void main() {
-    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
     if (tone.stage == 0) {
-        if (at.x >= tone.small.x || at.y >= tone.small.y) {
-            return;
-        }
-        // every pixel of the scene under this one
+        // a group for each pixel of the glow image, its invocations reading every pixel of
+        // the scene under it 8 apart, side by side, then adding up what each found. each
+        // invocation walking a block of its own made neighbours read 4 * scale pixels apart,
+        // which took Mesa's Turnip on the Adreno 722 several times as long on the scene's
+        // compressed (UBWC) image as on an uncompressed one
+        ivec2 at = ivec2(gl_WorkGroupID.xy);
+        ivec2 lane = ivec2(gl_LocalInvocationID.xy);
         ivec2 low = at * tone.size / tone.small;
         ivec2 high = max(min((at + 1) * tone.size / tone.small, tone.size), low + 1);
         vec3 sum = vec3(0.0);
-        for (int y = low.y; y < high.y; y++) {
-            for (int x = low.x; x < high.x; x++) {
+        for (int y = low.y + lane.y; y < high.y; y += 8) {
+            for (int x = low.x + lane.x; x < high.x; x += 8) {
                 vec4 c = imageLoad(picture, ivec2(x, y));
                 float luma = dot(c.rgb, vec3(0.299, 0.587, 0.114));
                 float bright = clamp((luma - tone.threshold) / max(1.0 - tone.threshold, 0.001), 0.0, 1.0);
                 sum += c.rgb * bright;
             }
         }
-        imageStore(glow, at, vec4(sum / float((high.x - low.x) * (high.y - low.y)), 1.0));
+        uint index = gl_LocalInvocationIndex;
+        partial[index] = sum;
+        // stage is the same for the whole dispatch, so every invocation meets each barrier
+        barrier();
+        for (uint half_count = 32u; half_count > 0u; half_count >>= 1) {
+            if (index < half_count) {
+                partial[index] += partial[index + half_count];
+            }
+            barrier();
+        }
+        if (index == 0u) {
+            imageStore(glow, at, vec4(partial[0] / float((high.x - low.x) * (high.y - low.y)), 1.0));
+        }
         return;
     }
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
     if (tone.stage == 1 || tone.stage == 2) {
         if (at.x >= tone.small.x || at.y >= tone.small.y) {
             return;
