@@ -108,14 +108,23 @@ pub fn squeezed(program_id: u64, build: &str) -> Vec<(u32, u32)> {
 /// fill inside one goes in whole tiles, so what reads it at another width sees its tiles
 /// in another order, which the GPU copies as they are at any scale, rather than the CPU
 /// waiting for the buffer to come down.
-const HELD: [(u64, &str, Regions); 1] = [(
-    0x0004_0000_001B_4000,
-    "rev0",
-    // Fire Emblem Echoes' battle glow (the swirls into and out of a battle, a special
-    // attack's flash): the scene halved into it, padded, halved twice more inside it and
-    // read back at 64 and 32 wide by the blur draws drawn into it at 128
-    &[(0x1F10_8D00, 0x2_0000, 128)],
-)];
+const HELD: [(u64, &str, Regions); 2] = [
+    (
+        0x0004_0000_001B_4000,
+        "rev0",
+        // Fire Emblem Echoes' battle glow (the swirls into and out of a battle, a special
+        // attack's flash): the scene halved into it, padded, halved twice more inside it and
+        // read back at 64 and 32 wide by the blur draws drawn into it at 128
+        &[(0x1F10_8D00, 0x2_0000, 128)],
+    ),
+    (
+        0x0004_0000_0017_9800,
+        "rev0",
+        // Fire Emblem Fates' battle glow, the same engine's: drawn at 128x256, read back at
+        // 128x200 and worked on through the transfer engine on every battle frame
+        &[(0x1F0A_6280, 0x2_0000, 128)],
+    ),
+];
 
 /// buffers by address, length in bytes and width in pixels.
 type Regions = &'static [(u32, u32, u32)];
@@ -314,9 +323,10 @@ mod tests {
     }
 
     #[test]
-    fn only_echoes_rev0_keeps_its_glow_buffer_on_the_gpu() {
+    fn echoes_and_fates_rev0_keep_their_glow_buffers_on_the_gpu() {
         assert_eq!(held(0x0004_0000_001B_4000, "rev0"), vec![(0x1F10_8D00, 0x2_0000, 128)]);
         assert!(held(0x0004_0000_001B_4000, "update 1.1").is_empty());
+        assert_eq!(held(0x0004_0000_0017_9800, "rev0"), vec![(0x1F0A_6280, 0x2_0000, 128)]);
         assert!(held(0x0004_0000_000A_0500, "rev0").is_empty());
     }
 
