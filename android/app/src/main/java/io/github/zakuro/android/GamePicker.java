@@ -74,13 +74,13 @@ public final class GamePicker extends Activity implements DisplayManager.Display
 
     private DisplayManager displayManager;
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private ShowcasePresentation lowerScreen;
+    private SecondScreen lowerScreen;
     private boolean resumed, starting;
     private CartStage cartStage;
     /** The second screen's view while it is shown, else null. */
     private Showcase showcase;
-    /** The main screen's ground: the chosen game's blurred backdrop. */
-    private final Glass.Ground ground = new Glass.Ground();
+    /** The screens' ground: the chosen game's blurred backdrop (here, and under the strip on a second screen). */
+    private final Glass.Ground ground = new Glass.Ground(), secondGround = new Glass.Ground();
     /** Each set-up game's pictures and details, by title ID, loaded while the picker is open (releaseArt). */
     private final Map<String, Bitmap> backdrops = new HashMap<>(), logos = new HashMap<>();
     private final Map<String, Map<String, String>> details = new HashMap<>();
@@ -255,6 +255,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     private void releaseArt() {
         if (showcase != null) showcase.clear();
         ground.set(null);
+        secondGround.set(null);
         if (cartStage != null) cartStage.release();
         if (listColumn != null) listColumn.removeAllViews(); // the strip shows the logos
         for (Bitmap b : backdrops.values()) b.recycle();
@@ -296,7 +297,24 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         }
     }
 
-    /** The built-in lower panel: the lowest-numbered public display other than the main one (a TV added later is higher). */
+    /**
+     * Whether the main display (where the picker's window is) is the device's bottom screen. Android doesn't say where
+     * a screen sits, so the touchscreens decide: a device with exactly one (the Retroid Pocket Duo: its 1920x1080 main
+     * display is the bottom screen, the 1280x960 one above it has no touch) has it under the player's hands; a device
+     * whose screens both take touch (the AYN Thor) keeps the main display on top, as Android places it there.
+     */
+    private boolean mainIsBottom() {
+        android.hardware.input.InputManager input = getSystemService(android.hardware.input.InputManager.class);
+        if (input == null) return false;
+        int touchscreens = 0;
+        for (int id : input.getInputDeviceIds()) {
+            android.view.InputDevice device = input.getInputDevice(id);
+            if (device != null && !device.isVirtual() && device.supportsSource(android.view.InputDevice.SOURCE_TOUCHSCREEN)) touchscreens++;
+        }
+        return touchscreens == 1;
+    }
+
+    /** The second built-in panel: the lowest-numbered public display other than the main one (a TV added later is higher). */
     private Display lowerDisplay() {
         int own = getDisplay() != null ? getDisplay().getDisplayId() : Display.DEFAULT_DISPLAY;
         Display lowest = null;
@@ -308,27 +326,33 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         return lowest != null && lowest.getState() != Display.STATE_OFF ? lowest : null;
     }
 
-    /** The carts and the strip on this screen; the showcase on the other one, when there is one. */
+    /**
+     * The strip and its lines go on the bottom screen and the chosen game on the top one. With the main display at the
+     * bottom (mainIsBottom): the carts beside the strip here, the showcase on the other screen. With it on top: the
+     * carts here, the strip on the other screen. With one screen: the carts beside the strip.
+     */
     private void placeList() {
         if (!resumed || isFinishing() || starting) { dismissLowerScreen(); return; }
         Display lower = lowerDisplay();
         if (lowerScreen != null && lower != null && lowerScreen.getDisplay().getDisplayId() == lower.getDisplayId()) return;
         dismissLowerScreen();
         if (lower != null) {
+            boolean bottomHere = mainIsBottom();
             try {
-                lowerScreen = new ShowcasePresentation(this, lower);
+                lowerScreen = new SecondScreen(this, lower, !bottomHere);
                 lowerScreen.show();
-                setContentView(mainScreen(false));
+                setContentView(mainScreen(!bottomHere, bottomHere));
                 fullscreen(getWindow());
                 showGame();
                 return;
             } catch (WindowManager.InvalidDisplayException | WindowManager.BadTokenException e) {
-                Log.w(TAG, "Could not show the showcase on display " + lower.getDisplayId() + ": " + e);
+                Log.w(TAG, "Could not show the picker on display " + lower.getDisplayId() + ": " + e);
                 lowerScreen = null;
                 showcase = null;
+                listColumn = null;
             }
         }
-        setContentView(mainScreen(true));
+        setContentView(mainScreen(true, true));
         fullscreen(getWindow());
         showGame();
     }
@@ -350,11 +374,10 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     }
 
     /**
-     * The carts beside the strip and its lines, on the chosen game's ground; withStatus: the status strip above them
-     * (with one screen: with two, the showcase has it). The cart stage is drawn over the window, so nothing may
-     * overlap it.
+     * The carts on the chosen game's ground; withList: the strip and its lines beside them; withStatus: the status
+     * strip above them (else the showcase has it). The cart stage is drawn over the window, so nothing may overlap it.
      */
-    private View mainScreen(boolean withStatus) {
+    private View mainScreen(boolean withStatus, boolean withList) {
         LinearLayout screen = new LinearLayout(this);
         screen.setOrientation(LinearLayout.VERTICAL);
         screen.setBackground(ground);
@@ -377,9 +400,11 @@ public final class GamePicker extends Activity implements DisplayManager.Display
             name.setGravity(Gravity.CENTER);
             across.addView(name, new LinearLayout.LayoutParams(0, -1, 1.15f));
         }
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1f);
-        lp.leftMargin = dp(this, 16);
-        across.addView(listScreen(this), lp);
+        if (withList) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1f);
+            lp.leftMargin = dp(this, 16);
+            across.addView(listScreen(this), lp);
+        }
         screen.addView(across, new LinearLayout.LayoutParams(-1, 0, 1));
         return screen;
     }
@@ -418,6 +443,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         String id = game < ids.size() ? ids.get(game) : null;
         Bitmap backdrop = id == null ? null : backdrops.get(id);
         ground.set(backdrop);
+        secondGround.set(backdrop);
         if (showcase != null) {
             Map<String, String> info = id == null ? null : details.get(id);
             GameStorage.Place place = id == null ? null : GameStorage.place(this, id);
@@ -858,17 +884,32 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         return Math.round(value * context.getResources().getDisplayMetrics().density);
     }
 
-    /** The showcase on the second screen. Never focused: the D-pad and A go to the picker's window. */
-    private final class ShowcasePresentation extends Presentation {
-        ShowcasePresentation(Context context, Display display) { super(context, display); }
+    /**
+     * The second screen: the showcase (the main display is the bottom one), or the strip and its lines on the chosen
+     * game's ground (the main display is the top one). Touchable, never focused: the D-pad and A go to the picker's
+     * window.
+     */
+    private final class SecondScreen extends Presentation {
+        private final boolean strip;
+
+        SecondScreen(Context context, Display display, boolean strip) { super(context, display); this.strip = strip; }
 
         @Override
         protected void onCreate(Bundle savedInstanceState) {
             super.onCreate(savedInstanceState);
             Window window = getWindow();
             if (window != null) window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
-            showcase = new Showcase(getContext());
-            setContentView(showcase);
+            if (strip) {
+                FrameLayout screen = new FrameLayout(getContext());
+                screen.setBackground(secondGround);
+                int pad = dp(getContext(), 18);
+                screen.setPadding(pad, pad, pad, pad);
+                screen.addView(listScreen(getContext()), new FrameLayout.LayoutParams(-1, -1));
+                setContentView(screen);
+            } else {
+                showcase = new Showcase(getContext());
+                setContentView(showcase);
+            }
             fullscreen(window);
         }
     }
