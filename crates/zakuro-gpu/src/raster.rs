@@ -5751,7 +5751,7 @@ mod tests {
             hardware.flush(&mut memory).unwrap();
             let before = lit(&mut memory);
             assert!((4..32).contains(&before), "the spot drawn, {before} pixels");
-            let tone = crate::ToneCopy { input: COLOR, output: COLOR, size: SIZE, lift: 0.0, gain: 1.0, contrast: 1.0, saturation: 1.0, bloom, threshold: 0.4 };
+            let tone = crate::ToneCopy { input: COLOR, output: COLOR, size: SIZE, lift: 0.0, gain: 1.0, contrast: 1.0, saturation: 1.0, bloom, threshold: 0.4, faded: false };
             assert!(hardware.tone(&mut memory, COLOR, SIZE, &tone).unwrap());
             hardware.flush(&mut memory).unwrap();
             let after = lit(&mut memory);

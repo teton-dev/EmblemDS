@@ -219,6 +219,28 @@ pub struct ToneCopy {
     /// see tone.comp.
     pub bloom: f32,
     pub threshold: f32,
+    /// the copy's line width says how strong the title's own glow would be: its share of the
+    /// copy's size, 0 to 1, takes the bloom and the tone that far from the scene as it is. for
+    /// a title whose glow fades in and out, which marks a copy that lies in one line anyway
+    /// (a width as large as the size, or larger, the whole of it).
+    pub faded: bool,
+}
+
+impl ToneCopy {
+    /// the bloom and the tone taken a strength of the way, 0 to 1, from the scene as it is.
+    /// the threshold stays: it says what glows, not how much.
+    pub fn at(&self, strength: f32) -> ToneCopy {
+        let strength = strength.clamp(0.0, 1.0);
+        let from_one = |value: f32| 1.0 + (value - 1.0) * strength;
+        ToneCopy {
+            lift: self.lift * strength,
+            gain: from_one(self.gain),
+            contrast: from_one(self.contrast),
+            saturation: from_one(self.saturation),
+            bloom: self.bloom * strength,
+            ..*self
+        }
+    }
 }
 
 pub struct Gpu {
@@ -720,7 +742,15 @@ impl Gpu {
 
         #[cfg(feature = "vulkan")]
         if let Some(tone) = self.tone.filter(|tone| (input_paddr, output_paddr, size) == (tone.input, tone.output, tone.size) && input_skip == 0) {
-            let applied = match self.resources.hardware.as_mut().map(|hardware| hardware.tone(memory, input, size, &tone)) {
+            // a line is at least 16 bytes, so the least a title can say is a little over 0:
+            // below 1/256 of the way no colour channel moves a level
+            let strength = if tone.faded && input_width != 0 { (input_width as f32 / size as f32).min(1.0) } else { 1.0 };
+            let strength = if strength < 1.0 / 256.0 { 0.0 } else { strength };
+            log::debug!("tone at 0x{input_paddr:08X}, strength {strength:.3}");
+            let tone = tone.at(strength);
+            // nothing to lay over the scene: it stays as it is, and the GPU is spared the work
+            let unchanged = tone.lift == 0.0 && tone.bloom == 0.0 && [tone.gain, tone.contrast, tone.saturation] == [1.0; 3];
+            let applied = match self.resources.hardware.as_mut().map(|hardware| if unchanged { Ok(true) } else { hardware.tone(memory, input, size, &tone) }) {
                 Some(Ok(applied)) => applied,
                 Some(Err(error)) => {
                     log::error!("the GPU could not brighten the scene, {error}");
@@ -1824,6 +1854,26 @@ mod tests {
         assert_eq!(gpu.transfers, 1);
         gpu.texture_copy(&mut memory, 0x100, 0x300, 0x40, 0, 0);
         assert_eq!(memory.0[0x300..0x340], before[0x100..0x140]);
+        // a line narrower than the copy, the width a faded tone's strength rides on, still
+        // copies onto itself as one run and changes nothing
+        let mut memory = FlatMemory((0..0x400u32).map(|i| i as u8).collect());
+        let mut gpu = Gpu::new();
+        gpu.texture_copy(&mut memory, 0x100, 0x100, 0x100, 1, 1);
+        assert_eq!(memory.0, before);
+        assert_eq!(gpu.transfers, 1);
+    }
+
+    /// a tone taken none of the way leaves the scene as it is, all the way is the tone itself,
+    /// and the threshold, what glows, stays throughout.
+    #[test]
+    fn a_tone_at_a_strength_goes_from_the_scene_to_the_whole_tone() {
+        let tone = ToneCopy { input: 0, output: 0, size: 0x100, lift: 0.3, gain: 1.2, contrast: 0.9, saturation: 1.1, bloom: 1.0, threshold: 0.4, faded: true };
+        let none = tone.at(0.0);
+        assert_eq!((none.lift, none.gain, none.contrast, none.saturation, none.bloom, none.threshold), (0.0, 1.0, 1.0, 1.0, 0.0, 0.4));
+        assert_eq!(tone.at(1.0), tone);
+        assert_eq!(tone.at(2.0), tone);
+        let half = tone.at(0.5);
+        assert!((half.lift - 0.15).abs() < 1e-6 && (half.gain - 1.1).abs() < 1e-6 && (half.contrast - 0.95).abs() < 1e-6 && (half.bloom - 0.5).abs() < 1e-6);
     }
 
     /// a texture copy shorter than a line copies all of itself, the rest of a line after

@@ -179,35 +179,65 @@ Combat 60 fps (original speed) | rev0 | Awakening-Port | As Combat 60 fps (faste
 002FB018 3F000000
 
 = 00040000001B4000 Fire Emblem Echoes: Shadows of Valentia (USA)
-No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its battles' 3D, a haze meant for the console's small screen, on every frame, the swirls into and out of a battle and a special attack's flash too. Its pass shrinks the scene three times and blurs it, which on this hardware means reading the picture back from the GPU several times a frame. In its place the GPU lays a light bloom of its own over the scene, after the 3D and before the battle's 2D, softer than the game's. The swirls and the trail a special attack leaves still draw with the game's own pass, its glow taken out of the picture
+No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its battles' 3D, a haze meant for the console's small screen, on every frame, the swirls into and out of a battle and a special attack's flash too. Its pass shrinks the scene three times and blurs it, which on this hardware means reading the picture back from the GPU several times a frame. In its place the GPU lays a light bloom of its own over the scene, after the 3D and before the battle's 2D, softer than the game's, and through the swirls into and out of a battle only as much of it as the game's own glow would lay, which keeps the map turning into the battle from flaring. The swirls and the trail a special attack leaves still draw with the game's own pass, its glow taken out of the picture
 # the code at 0x527100 (the zeros after the text), its source; assembled with the NDK's clang
-# (--target=armv6k-none-eabi) and ld.lld -Ttext=0x527100, the game's functions by --defsym:
+# (--target=armv6k-none-eabi -mfloat-abi=hard -mfpu=vfpv2) and ld.lld -Ttext=0x527100, the
+# game's functions by --defsym:
 #   cave:   push {r4, lr}
 #           sub sp, sp, #16
 #           mov r4, r0                 @ the pass's own argument
 #           bl 0x113684                @ ends the draw buffer, the scene's draws first
 #           bl 0x10B370                @ the scene's color buffer
 #           mov r3, r0
-#           ldr r1, =0x64000           @ 256x400 RGBA8, one run
-#           mov r2, #0
+#           ldr r12, =0x5F0D9C        @ the glow's state
+#           vldr s0, [r12, #12]        @ the glow's strength, 0 to 1, which the pass's blurs
+#                                      @ draw with (0x19B0CC); the swirls' curve (0x1E2624)
+#                                      @ eases it from 0 in and down to 0 out
+#           ldrb r1, [r12, #10]        @ a timer set around a special attack
+#           ldrb r2, [r12, #9]         @ the swirls' and the trail's blend, 0 to 255
+#           cmp r1, #0
+#           movne r2, #0               @ a special attack: the whole strength
+#           rsb r2, r2, #255           @ a swirl: what the trail of the map leaves showing,
+#           vmov s1, r2                @ squared, since the swirl draws each frame over the
+#           vcvt.f32.u32 s1, s1        @ last and what is laid over it builds up
+#           vmul.f32 s0, s0, s1
+#           vmul.f32 s0, s0, s1
+#           vldr s1, units             @ 0x6400 / 255^2
+#           vmul.f32 s0, s0, s1
+#           vcvt.u32.f32 s0, s0
+#           vmov r1, s0                @ the line width in 16-byte units, 1 to 0x6400
+#           cmp r1, #0x6400
+#           movhi r1, #0x6400
+#           cmp r1, #0
+#           moveq r1, #1
+#           lsl r1, r1, #4             @ its share of the copy's size is the bloom's strength
+#           ldr r2, =0x64000           @ 256x400 RGBA8, in one line whatever its width
 #           str r1, [sp]
+#           str r2, [sp, #8]
+#           mov r2, #0
 #           str r2, [sp, #4]
-#           str r1, [sp, #8]
 #           bl 0x4EAFDC                @ texture copy (input, width, gap, output; width, gap, size)
 #           mov r0, r4
 #           add sp, sp, #16
 #           pop {r4, lr}
-#           ldr r12, =0x5F0D9C        @ the glow's state
-#           ldrb r1, [r12, #9]         @ the swirls' and the trail's blend
-#           ldrb r2, [r12, #10]        @ a timer set around them
+#           ldr r12, =0x5F0D9C
+#           ldrb r1, [r12, #9]
+#           ldrb r2, [r12, #10]
 #           orr r1, r1, r2
 #           ldrb r2, [r12, #0x14]      @ the radial path
 #           orrs r1, r1, r2
 #           bxeq lr                    @ no effect: the pass is left out
 #           push {r4-r11, lr}          @ the pass's own first instruction, then the pass
 #           b 0x19AF34
-# the copy of the scene onto itself marks where the GPU lays its bloom. the pass's composite
-# (0x19A918) adds the glow, its texture 1, as tex1.a * k + tex1.a (combiner stage 0, k its
+#   units:  .float 0.393695
+# the copy of the scene onto itself marks where the GPU lays its bloom, and how much of it:
+# the swirl into a battle first turns the map, drawn bright already, which the game's glow
+# all but leaves alone (its strength eases up from 0, then the trail of the map covers two
+# thirds of the picture), and the swirl out fades the glow off over the battle. fitted on the
+# battle save (desktop, 1x): the swirl's mean brightness within 5 levels of the game's glow
+# where the full bloom took it 35-43 above; the battle's coming in and going out a little
+# darker than the game's (70-83 against 90-94, about 0.2 s each).
+# the pass's composite (0x19A918) adds the glow, its texture 1, as tex1.a * k + tex1.a (combiner stage 0, k its
 # state's +0x12) times tex1 onto the scene (stage 1): stage 0 multiplies by k = 0 instead,
 # which leaves the scene, then the colour matrix and the trail as the game draws them. the radial
 # path's composite (0x19AC0C) combines the glow the same way in its stages 3 and 4 (0x19ADF8, 0x19AE58)
@@ -217,25 +247,46 @@ No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its ba
 0052710C EBEFB15C
 00527110 EBEF9096
 00527114 E1A03000
-00527118 E3A01919
-0052711C E3A02000
-00527120 E58D1000
-00527124 E58D2004
-00527128 E58D1008
-0052712C EBFF0FAA
-00527130 E1A00004
-00527134 E28DD010
-00527138 E8BD4010
-0052713C E59FC01C
-00527140 E5DC1009
-00527144 E5DC200A
-00527148 E1811002
-0052714C E5DC2014
-00527150 E1911002
-00527154 012FFF1E
-00527158 E92D4FF0
-0052715C EAF1CF74
-00527160 005F0D9C
+00527118 E59FC094
+0052711C ED9C0A03
+00527120 E5DC100A
+00527124 E5DC2009
+00527128 E3510000
+0052712C 13A02000
+00527130 E26220FF
+00527134 EE002A90
+00527138 EEF80A60
+0052713C EE200A20
+00527140 EE200A20
+00527144 EDDF0A19
+00527148 EE200A20
+0052714C EEBC0AC0
+00527150 EE101A10
+00527154 E3510B19
+00527158 83A01B19
+0052715C E3510000
+00527160 03A01001
+00527164 E1A01201
+00527168 E3A02919
+0052716C E58D1000
+00527170 E58D2008
+00527174 E3A02000
+00527178 E58D2004
+0052717C EBFF0F96
+00527180 E1A00004
+00527184 E28DD010
+00527188 E8BD4010
+0052718C E59FC020
+00527190 E5DC1009
+00527194 E5DC200A
+00527198 E1811002
+0052719C E5DC2014
+005271A0 E1911002
+005271A4 012FFF1E
+005271A8 E92D4FF0
+005271AC EAF1CF60
+005271B0 3EC99264
+005271B4 005F0D9C
 0019A998 E3A01000
 0019A9F4 E3A01001
 0019ADF8 E3A01000
