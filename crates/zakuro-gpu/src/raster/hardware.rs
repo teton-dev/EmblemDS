@@ -2304,9 +2304,10 @@ pub struct Hardware {
     held: Vec<Held>,
     /// the images a held buffer is read or written through at another width, by size.
     held_images: Vec<((u32, u32), Image)>,
-    /// the tone's glow and spread images, a quarter of the scene's size at 1x either way,
-    /// with that size, see tone.comp.
-    tone_images: Option<((u32, u32), [Image; 2])>,
+    /// the tone's glow and spread images, a quarter of a scene's size at 1x either way, by
+    /// that size and which, kept as long as the rasterizer: work recorded earlier may still
+    /// read them, and a title has a size or two. see tone.comp.
+    tone_images: Vec<((u32, u32), usize, Image)>,
     /// draws waiting to go into twins, after the rendering they follow ends,
     /// so that each run of draws into the same buffers renders into their
     /// twins once rather than once a draw.
@@ -2571,7 +2572,7 @@ impl Hardware {
                 squeezed: Vec::new(),
                 held: Vec::new(),
                 held_images: Vec::new(),
-                tone_images: None,
+                tone_images: Vec::new(),
                 twin_draws: Vec::new(),
                 twin_copies: QuickMap::default(),
                 twinned_inputs: None,
@@ -7059,16 +7060,9 @@ impl Hardware {
         self.mark(Work::Transfer, false);
         self.end_rendering();
         // the bloom's images, a quarter of the scene at 1x whatever the scale, so the bloom
-        // costs the same at any scale. made once for the size and kept
+        // costs the same at any scale
         let small = (width.div_ceil(4), height.div_ceil(4));
-        if self.tone_images.as_ref().is_none_or(|(made, _)| *made != small) {
-            for image in self.tone_images.take().iter().flat_map(|(_, images)| images) {
-                self.destroy_image(image);
-            }
-            let make = || self.image(small.0, small.1, vk::Format::R16G16B16A16_SFLOAT, vk::ImageUsageFlags::STORAGE, vk::ImageAspectFlags::COLOR);
-            self.tone_images = Some((small, [make()?, make()?]));
-        }
-        let views = self.tone_images.as_ref().map(|(_, [glow, spread])| (glow.view, spread.view)).expect("made above");
+        let views = (self.tone_image(small, 0)?, self.tone_image(small, 1)?);
         let size = (width * self.scale, height * self.scale);
         let infos = [self.surfaces[index].image.view, views.0, views.1].map(|view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)]);
         let writes: Vec<_> = infos
@@ -7103,6 +7097,18 @@ impl Hardware {
         self.surfaces[index].guard_writes(memory);
         self.overdrawn(index, (0, height), None);
         Ok(true)
+    }
+
+    /// the view of the tone's image which (0 the glow, 1 the spread) of the size given, made
+    /// the first time and kept, see tone_images.
+    fn tone_image(&mut self, size: (u32, u32), which: usize) -> Result<vk::ImageView, String> {
+        if let Some((_, _, image)) = self.tone_images.iter().find(|(made, kind, _)| (*made, *kind) == (size, which)) {
+            return Ok(image.view);
+        }
+        let image = self.image(size.0, size.1, vk::Format::R16G16B16A16_SFLOAT, vk::ImageUsageFlags::STORAGE, vk::ImageAspectFlags::COLOR)?;
+        let view = image.view;
+        self.tone_images.push((size, which, image));
+        Ok(view)
     }
 
     /// whether screens are shown straight from images on the GPU.
@@ -7982,7 +7988,7 @@ impl Drop for Hardware {
             for (_, image) in &self.held_images {
                 self.destroy_image(image);
             }
-            for image in self.tone_images.iter().flat_map(|(_, images)| images) {
+            for (_, _, image) in &self.tone_images {
                 self.destroy_image(image);
             }
             for (buffer, _) in &self.movie_staging {

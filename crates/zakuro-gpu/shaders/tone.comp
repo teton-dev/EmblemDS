@@ -3,8 +3,9 @@
 // a title's 3D scene, where it would have laid its glow over it, with a light bloom of the
 // GPU's own and a tone curve, before its 2D goes over it. the bloom is drawn small, a quarter
 // of the scene's own size across and down whatever the scale, so it costs the same at 4x as
-// at 1x: stage 0 shrinks the scene into the glow image, each pixel the mean of a grid of
-// the scene's, only its light above a threshold; stages
+// at 1x: stage 0 shrinks the scene into the glow image, each pixel the mean of the scene's
+// under it, only their light above a threshold, every one read so that no highlight a
+// pixel wide is missed at any scale; stages
 // 1 and 2 blur it across and then down through the spread image; stage 3 adds it back over
 // the scene, read between its pixels, then the tone. the tone: the scene screened over
 // itself, 1 - (1 - c)^2, lifts the dark and middle tones, twice near black, leaves white
@@ -57,19 +58,19 @@ void main() {
         if (at.x >= tone.small.x || at.y >= tone.small.y) {
             return;
         }
-        // a 4x4 grid over the scene's pixels under this one
-        vec2 cell = vec2(tone.size) / vec2(tone.small);
+        // every pixel of the scene under this one
+        ivec2 low = at * tone.size / tone.small;
+        ivec2 high = max(min((at + 1) * tone.size / tone.small, tone.size), low + 1);
         vec3 sum = vec3(0.0);
-        for (int y = 0; y < 4; y++) {
-            for (int x = 0; x < 4; x++) {
-                ivec2 from = min(ivec2((vec2(at) + (vec2(x, y) + 0.5) / 4.0) * cell), tone.size - 1);
-                vec4 c = imageLoad(picture, from);
+        for (int y = low.y; y < high.y; y++) {
+            for (int x = low.x; x < high.x; x++) {
+                vec4 c = imageLoad(picture, ivec2(x, y));
                 float luma = dot(c.rgb, vec3(0.299, 0.587, 0.114));
                 float bright = clamp((luma - tone.threshold) / max(1.0 - tone.threshold, 0.001), 0.0, 1.0);
                 sum += c.rgb * bright;
             }
         }
-        imageStore(glow, at, vec4(sum / 16.0, 1.0));
+        imageStore(glow, at, vec4(sum / float((high.x - low.x) * (high.y - low.y)), 1.0));
         return;
     }
     if (tone.stage == 1 || tone.stage == 2) {

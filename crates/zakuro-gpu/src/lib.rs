@@ -718,11 +718,19 @@ impl Gpu {
         }
 
         #[cfg(feature = "vulkan")]
-        if let (Some(tone), Some(hardware)) = (self.tone, self.resources.hardware.as_mut()) {
-            if (input_paddr, output_paddr, size) == (tone.input, tone.output, tone.size) && input_skip == 0 {
-                if let Err(error) = hardware.tone(memory, input, size, &tone) {
+        if let Some(tone) = self.tone.filter(|tone| (input_paddr, output_paddr, size) == (tone.input, tone.output, tone.size) && input_skip == 0) {
+            let applied = match self.resources.hardware.as_mut().map(|hardware| hardware.tone(memory, input, size, &tone)) {
+                Some(Ok(applied)) => applied,
+                Some(Err(error)) => {
                     log::error!("the GPU could not brighten the scene, {error}");
+                    false
                 }
+                None => false,
+            };
+            // the title's glow is left out all the same, so say once that nothing stands in
+            static UNTONED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !applied && !UNTONED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::warn!("no scene on the GPU at 0x{input_paddr:08X} to lay the bloom and tone over, where the title's glow is left out");
             }
         }
 

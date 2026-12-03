@@ -231,9 +231,11 @@ mod tests {
         let branch = plain.lines.last().unwrap();
         assert_eq!(branch, "0019AF30 EA0E3072");
         assert_eq!(0x0019_AF30 + 8 + 4 * (0xEA0E_3072u32 & 0x00FF_FFFF), 0x0052_7100);
-        // the cave, then the composite's glow term taken out (0x19A998, 0x19A9F4)
-        assert!(plain.lines[..plain.lines.len() - 3].iter().all(|line| line.starts_with("00527")));
-        assert_eq!(&plain.lines[plain.lines.len() - 3..plain.lines.len() - 1], ["0019A998 E3A01000", "0019A9F4 E3A01001"]);
+        // the cave, then the glow term taken out of the composite (0x19A998, 0x19A9F4) and of
+        // the radial path's (0x19ADF8, 0x19AE58)
+        let composites = plain.lines.len() - 5..plain.lines.len() - 1;
+        assert!(plain.lines[..composites.start].iter().all(|line| line.starts_with("00527")));
+        assert_eq!(&plain.lines[composites], ["0019A998 E3A01000", "0019A9F4 E3A01001", "0019ADF8 E3A01000", "0019AE58 E3A01001"]);
         let found = tones(id, "rev0");
         assert_eq!((found.len(), found[0].0.as_str(), found[0].1.input, found[0].1.output, found[0].1.size), (1, "No glow", 0x1800_0000, 0x1800_0000, 0x6_4000));
     }
