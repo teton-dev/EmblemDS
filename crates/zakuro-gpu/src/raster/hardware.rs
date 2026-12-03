@@ -91,6 +91,8 @@ const FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/raster.frag.spv");
 /// rasterizer can't work out.
 const FRAGMENT_DEPTH_SPIRV: &[u8] = include_bytes!("../../shaders/raster_depth.frag.spv");
 const TRANSFER_SPIRV: &[u8] = include_bytes!("../../shaders/transfer.comp.spv");
+/// the pixels across and down of transfer.comp's groups, its local size.
+const TRANSFER_GROUP: (u32, u32) = (32, 4);
 const DEPTH_SPIRV: &[u8] = include_bytes!("../../shaders/depth.comp.spv");
 const UPRIGHT_SPIRV: &[u8] = include_bytes!("../../shaders/upright.comp.spv");
 /// upright.comp built with TO_IMAGE, for a presenter sharing the device.
@@ -6549,7 +6551,7 @@ impl Hardware {
             compute_pushed(&mut self.pushed);
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
             self.unfenced = true;
-            self.device.cmd_dispatch(self.commands, size.0.div_ceil(8), size.1.div_ceil(8), 1);
+            self.device.cmd_dispatch(self.commands, size.0.div_ceil(TRANSFER_GROUP.0), size.1.div_ceil(TRANSFER_GROUP.1), 1);
         }
         Ok(())
     }
