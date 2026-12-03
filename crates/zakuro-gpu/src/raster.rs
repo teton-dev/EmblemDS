@@ -944,7 +944,17 @@ fn runners() -> usize {
 fn run_queued() {
     use std::sync::atomic::Ordering;
     loop {
-        while let Some(next) = QUEUED.lock().ok().and_then(|mut queued| queued.0.pop()) {
+        loop {
+            let popped = QUEUED.lock().ok().and_then(|mut queued| {
+                let next = queued.0.pop()?;
+                Some((next, !queued.0.is_empty()))
+            });
+            let Some((next, more)) = popped else { break };
+            // Further runners are woken from here, so the emulation thread pays
+            // for at most one wake per idle period (see `Handed::start`).
+            if more && claim_runner() {
+                rayon::spawn(run_queued);
+            }
             next.job.run(&next.seen);
         }
         RUNNING.fetch_sub(1, Ordering::SeqCst);
@@ -1112,7 +1122,10 @@ impl Handed {
             queued.1 += 1;
             queued.0.push(Queued { weight: self.weight(), order, seen: self.seen.clone(), job: self.job.clone() });
         }
-        if claim_runner() {
+        // Wake a runner only when none is running. A running one wakes the
+        // others as it pops jobs, and one that is leaving decrements RUNNING
+        // before it checks the queue, so a job pushed here is never stranded.
+        if RUNNING.load(std::sync::atomic::Ordering::SeqCst) == 0 && claim_runner() {
             rayon::spawn(run_queued);
         }
     }
