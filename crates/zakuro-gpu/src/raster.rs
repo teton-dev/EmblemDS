@@ -771,10 +771,15 @@ struct Spares {
     words: Vec<Vec<u32>>,
 }
 
-/// the most vectors of a kind kept, and the largest kept, so that at most a
-/// few MiB wait here.
-const SPARES: usize = 8;
+/// the most vectors of a kind kept, the largest kept, and the most bytes of a
+/// kind kept, so that at most a few MiB wait here. Echoes' battle has dozens
+/// of draws' vectors out at once, the workers taking them for the draws ahead
+/// while the emulation thread gives back the ones it drew: with 8 kept, a
+/// third of the takes found none and the big vectors given back when 8 were
+/// kept went back to the system, unmapped.
+const SPARES: usize = 64;
 const SPARE_BYTES: usize = 1 << 20;
+const SPARE_TOTAL_BYTES: usize = 8 << 20;
 
 static SPARE: Mutex<Spares> = Mutex::new(Spares { vertices: Vec::new(), screens: Vec::new(), words: Vec::new() });
 
@@ -805,7 +810,8 @@ trait Spare: Sized {
         vector.clear();
         if let Ok(mut spares) = SPARE.lock() {
             let kept = Self::kept(&mut spares);
-            if kept.len() < SPARES {
+            let bytes: usize = kept.iter().map(|kept| kept.capacity()).sum::<usize>() * size_of::<Self>();
+            if kept.len() < SPARES && bytes + vector.capacity() * size_of::<Self>() <= SPARE_TOTAL_BYTES {
                 kept.push(vector);
             }
         }
