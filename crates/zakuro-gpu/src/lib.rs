@@ -1248,12 +1248,14 @@ impl Gpu {
                         // vertex shader's program and descriptors too
                         let mirror = vertex && self.internal[REG_VS_COM_MODE] & 1 == 0;
                         let (unit, other) = self.units(vertex);
-                        for &word in words() {
-                            unit.upload_program(word);
-                            if mirror {
-                                other.upload_program(word);
-                            }
-                            if vertex {
+                        unit.upload_program(first);
+                        unit.upload_program_words(burst);
+                        if mirror {
+                            other.upload_program(first);
+                            other.upload_program_words(burst);
+                        }
+                        if vertex {
+                            for &word in words() {
                                 renderer.upload_shader_code(word);
                             }
                         }

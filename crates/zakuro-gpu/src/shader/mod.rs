@@ -191,6 +191,23 @@ impl ShaderUnit {
         }
     }
 
+    /// program words in a row, as upload_program takes them one at a time:
+    /// compared first, and written through a single copy of the program
+    /// where a draw's copy shares it, rather than a check on it a word.
+    pub fn upload_program_words(&mut self, words: &[u32]) {
+        let start = self.program_write_offset;
+        if start >= PROGRAM_SIZE {
+            return;
+        }
+        let words = &words[..words.len().min(PROGRAM_SIZE - start)];
+        let range = start..start + words.len();
+        if self.program[range.clone()] != *words {
+            self.program[range].copy_from_slice(words);
+            self.decoded = None;
+        }
+        self.program_write_offset += words.len();
+    }
+
     pub fn upload_descriptor(&mut self, word: u32) {
         if self.descriptor_write_offset < DESCRIPTOR_SIZE {
             if self.descriptors[self.descriptor_write_offset] != word {
