@@ -100,6 +100,29 @@ pub fn squeezed(program_id: u64, build: &str) -> Vec<(u32, u32)> {
     SQUEEZED.iter().filter(|&&(id, made_for, _)| id == program_id && made_for == build).flat_map(|&(.., buffers)| buffers.iter().copied()).collect()
 }
 
+/// buffers a build works on a tile at a time through the transfer engine and draws alike,
+/// which the host's GPU keeps on itself whole: the title, the build, and each buffer's
+/// address, length in bytes and width in pixels (RGBA8, tiled). every transfer, copy and
+/// fill inside one goes in whole tiles, so what reads it at another width sees its tiles
+/// in another order, which the GPU copies as they are at any scale, rather than the CPU
+/// waiting for the buffer to come down.
+const HELD: [(u64, &str, Regions); 1] = [(
+    0x0004_0000_001B_4000,
+    "rev0",
+    // Fire Emblem Echoes' battle glow (the swirls into and out of a battle, a special
+    // attack's flash): the scene halved into it, padded, halved twice more inside it and
+    // read back at 64 and 32 wide by the blur draws drawn into it at 128
+    &[(0x1F10_8D00, 0x2_0000, 128)],
+)];
+
+/// buffers by address, length in bytes and width in pixels.
+type Regions = &'static [(u32, u32, u32)];
+
+/// the buffers of this build the GPU keeps on itself whole, see HELD.
+pub fn held(program_id: u64, build: &str) -> Vec<(u32, u32, u32)> {
+    HELD.iter().filter(|&&(id, made_for, _)| id == program_id && made_for == build).flat_map(|&(.., regions)| regions.iter().copied()).collect()
+}
+
 /// the enhancements of this build that leave out a glow, and the copy marking where the scene
 /// is brightened in its place.
 pub fn tones(program_id: u64, build: &str) -> Vec<(String, zakuro_gpu::ToneCopy)> {
@@ -217,6 +240,13 @@ mod tests {
         for line in LIST.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with('=') && !line.contains('|')) {
             assert!(crate::cheats::is_code(line), "{line}");
         }
+    }
+
+    #[test]
+    fn only_echoes_rev0_keeps_its_glow_buffer_on_the_gpu() {
+        assert_eq!(held(0x0004_0000_001B_4000, "rev0"), vec![(0x1F10_8D00, 0x2_0000, 128)]);
+        assert!(held(0x0004_0000_001B_4000, "update 1.1").is_empty());
+        assert!(held(0x0004_0000_000A_0500, "rev0").is_empty());
     }
 
     #[test]

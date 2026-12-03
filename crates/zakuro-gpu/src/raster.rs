@@ -5325,14 +5325,14 @@ mod tests {
                 let hardware = resources.hardware.as_mut().unwrap();
                 // one tile of each row of tiles: a line of 256 bytes, skipping the other 256
                 let input = COLOR + column * 256;
-                assert!(!hardware.strided_texture_copy(&mut memory, input, OUTPUT, 256, 128, 384, 0).unwrap(), "part of a tile");
+                assert!(!hardware.strided_texture_copy(&mut memory, input, OUTPUT, 256, (128, 384, 0)).unwrap(), "part of a tile");
                 // laid out as the input inside the input's own buffer, a second surface over it
-                assert!(!hardware.strided_texture_copy(&mut memory, input, COLOR + 512, 256, 256, 256, 256).unwrap(), "inside the input's buffer");
-                assert!(hardware.strided_texture_copy(&mut memory, input, OUTPUT, 512, 256, 256, 0).unwrap(), "the CPU did it");
+                assert!(!hardware.strided_texture_copy(&mut memory, input, COLOR + 512, 256, (256, 256, 256)).unwrap(), "inside the input's buffer");
+                assert!(hardware.strided_texture_copy(&mut memory, input, OUTPUT, 512, (256, 256, 0)).unwrap(), "the CPU did it");
                 // into a buffer laid out as the input's, whose skipped tiles keep their bytes
                 const LAID_OUT: u32 = 0x20_0000;
                 memory.write(LAID_OUT, &[0xAB; 1024]);
-                assert!(hardware.strided_texture_copy(&mut memory, input, LAID_OUT, 512, 256, 256, 256).unwrap(), "laid out as the input");
+                assert!(hardware.strided_texture_copy(&mut memory, input, LAID_OUT, 512, (256, 256, 256)).unwrap(), "laid out as the input");
                 hardware.flush(&mut memory).unwrap();
                 let mut source = vec![0u8; 1024];
                 memory.read(COLOR, &mut source);
@@ -5347,6 +5347,82 @@ mod tests {
                 let (lines, skipped): (Vec<_>, Vec<_>) = laid_out.chunks(256).enumerate().partition(|(i, _)| i % 2 == 0);
                 assert_eq!(lines.into_iter().flat_map(|(_, l)| l.to_vec()).collect::<Vec<_>>(), expected, "scale {scale}, column {column}: laid out");
                 assert!(skipped.iter().all(|(_, l)| l.iter().all(|&b| b == 0xAB)), "scale {scale}, column {column}: the skipped tiles kept");
+            }
+        }
+    }
+
+    /// tiles of a buffer the GPU keeps whole (Hardware::set_held) copied, cleared and halved
+    /// in place on the GPU leave memory as the CPU would: the copies and the fill at any
+    /// scale, the halving at the console's, as at others the GPU averages scaled pixels.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_held_buffer_is_copied_cleared_and_halved_on_the_gpu_as_the_cpu_would() {
+        for scale in [1, 2, 4] {
+            let Ok(mut hardware) = hardware::Hardware::new() else { return };
+            assert_eq!(hardware.set_scale(scale), scale);
+            hardware.set_held(vec![(COLOR, 16 * 16 * 4, 16)]);
+            let mut registers = target_registers();
+            registers[REG_VIEWPORT_WIDTH] = float24(8.0);
+            registers[REG_VIEWPORT_HEIGHT] = float24(8.0);
+            registers[REG_FRAMEBUFFER_DIMENSIONS] = 16 | (15 << 12) | 1 << 24;
+            let mut memory = ConsoleMemory::default();
+            let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+            rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, RED));
+            // green over part of it, so the tiles differ
+            let corner: Vec<Vertex> = cover(-0.6, GREEN)
+                .into_iter()
+                .zip([[-1.0, -1.0], [0.4, -1.0], [-1.0, 0.7]])
+                .map(|(mut v, [x, y])| {
+                    v.clip[0] = x;
+                    v.clip[1] = y;
+                    v
+                })
+                .collect();
+            rasterize_shaded(&registers, &mut memory, &mut resources, &corner);
+            let hardware = resources.hardware.as_mut().unwrap();
+            hardware.flush(&mut memory).unwrap();
+            let mut before = vec![0u8; 1024];
+            memory.read(COLOR, &mut before);
+            assert_ne!(before[..256], before[768..], "the tiles differ, so a wrong one shows");
+            // tiles 0 and 2 into 1 and 3, a line of a tile skipping one
+            assert!(hardware.held_copy(&mut memory, COLOR, COLOR + 256, 512, (256, 256, 256)).unwrap());
+            // tiles read that the copy writes, the CPU does in order
+            assert!(!hardware.held_copy(&mut memory, COLOR, COLOR + 256, 512, (0, 0, 0)).unwrap());
+            // tile 2 filled, memory written as the fill engine does
+            assert!(hardware.held_fill(&mut memory, COLOR + 512, 256, &[1, 2, 3, 4]).unwrap());
+            memory.write(COLOR + 512, &[1, 2, 3, 4].repeat(64));
+            hardware.flush(&mut memory).unwrap();
+            let mut expected = before.clone();
+            expected.copy_within(0..256, 256);
+            expected.copy_within(512..768, 768);
+            expected[512..768].copy_from_slice(&[1, 2, 3, 4].repeat(64));
+            let mut after = vec![0u8; 1024];
+            memory.read(COLOR, &mut after);
+            assert_eq!(after, expected, "scale {scale}: copied and filled as the CPU would");
+            // halved into its own first tile, 8 wide
+            let transfer = hardware::Transfer {
+                input: COLOR,
+                output: COLOR,
+                input_width: 16,
+                output_width: 8,
+                output_height: 8,
+                copy: (8, 8),
+                scale: (2, 2),
+                flip: false,
+                input_linear: false,
+                output_tiled: true,
+                input_format: ColorFormat::Rgba8,
+                output_format: ColorFormat::Rgba8,
+            };
+            assert!(hardware.display_transfer(&mut memory, &transfer).unwrap(), "scale {scale}: halved on the GPU");
+            hardware.flush(&mut memory).unwrap();
+            let mut halved = vec![0u8; 1024];
+            memory.read(COLOR, &mut halved);
+            assert_eq!(halved[256..], after[256..], "scale {scale}: the rest of the buffer kept");
+            if scale == 1 {
+                let mut cpu = vec![0u8; 256];
+                crate::halve_tiles(&after, 16, &mut cpu, 8, (8, 8));
+                assert_eq!(halved[..256], cpu[..], "halved as the CPU would");
             }
         }
     }

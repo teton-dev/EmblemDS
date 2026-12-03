@@ -234,6 +234,8 @@ pub struct Gpu {
     tone: Option<ToneCopy>,
     /// see set_squeezed, kept for a renderer made later.
     squeezed: Vec<(u32, u32)>,
+    /// see set_held, kept for a renderer made later.
+    held: Vec<(u32, u32, u32)>,
     fixed_attribute_words: usize,
     /// vertices sent through the same registers in immediate mode.
     immediate: Immediate,
@@ -295,6 +297,7 @@ impl Gpu {
             fixed_attribute_staging: [0; 3],
             tone: None,
             squeezed: Vec::new(),
+            held: Vec::new(),
             fixed_attribute_words: 0,
             immediate: Immediate::default(),
             pending_jump: None,
@@ -409,15 +412,24 @@ impl Gpu {
         }
         let length = (end - start) as usize;
         let address = memory.translate(start);
+        let bytes = value.to_le_bytes();
+        let pattern = &bytes[..if matches!(width, 2 | 3) { width as usize } else { 4 }];
+        // tiles of a buffer the GPU keeps whole are cleared on it, see Hardware::set_held
+        #[allow(unused_mut)]
+        let mut held = false;
         #[cfg(feature = "vulkan")]
         if let Some(hardware) = self.resources.hardware.as_mut() {
-            if let Err(error) = hardware.before_fill(memory, address, length as u32, if matches!(width, 2 | 3) { width } else { 4 }) {
-                log::error!("the GPU could not write back a buffer, {error}");
+            held = hardware.held_fill(memory, address, length as u32, pattern).unwrap_or_else(|error| {
+                log::error!("the GPU could not clear a buffer it keeps, {error}");
+                false
+            });
+            if !held {
+                if let Err(error) = hardware.before_fill(memory, address, length as u32, pattern.len() as u32) {
+                    log::error!("the GPU could not write back a buffer, {error}");
+                }
             }
         }
 
-        let bytes = value.to_le_bytes();
-        let pattern = &bytes[..if matches!(width, 2 | 3) { width as usize } else { 4 }];
         log::debug!(
             "memory fill: 0x{start:08X}..0x{end:08X} with 0x{value:08X} ({width}-byte pattern)"
         );
@@ -434,7 +446,7 @@ impl Gpu {
         }
         self.fills += 1;
         #[cfg(feature = "vulkan")]
-        if let Some(hardware) = self.resources.hardware.as_mut() {
+        if let Some(hardware) = self.resources.hardware.as_mut().filter(|_| !held) {
             let filled = match memory.slice(address, length) {
                 Some(range) => range,
                 None => &buffer[..],
@@ -654,6 +666,26 @@ impl Gpu {
         let output_width = (output_gap & 0xFFFF) * 16;
         let output_skip = (output_gap >> 16) * 16;
 
+        // tiles of a buffer the GPU keeps whole into others of it, see Hardware::set_held
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            let lines = match (input_width, output_width) {
+                (0, _) | (_, 0) => Some((0, 0, 0)),
+                (a, b) if a == b => Some((a, input_skip, output_skip)),
+                _ => None,
+            };
+            if let Some(lines) = lines {
+                match hardware.held_copy(memory, input, output, size, lines) {
+                    Ok(true) => {
+                        self.transfers += 1;
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(error) => log::error!("the GPU could not copy inside a buffer it keeps, {error}"),
+                }
+            }
+        }
+
         // one contiguous run out of a buffer the host GPU drew stays on the
         // GPU, at the render scale, see Hardware::texture_copy
         // lines of whole tiles out of a buffer the host GPU drew, into a dense
@@ -668,7 +700,7 @@ impl Gpu {
             && EXPERIMENT.load(std::sync::atomic::Ordering::Relaxed) & 262144 == 0
         {
             if let Some(hardware) = self.resources.hardware.as_mut() {
-                match hardware.strided_texture_copy(memory, input, output, size, input_width, input_skip, output_skip) {
+                match hardware.strided_texture_copy(memory, input, output, size, (input_width, input_skip, output_skip)) {
                     Ok(true) => {
                         log::debug!("texture copy: 0x{input_paddr:08X} -> 0x{output_paddr:08X} size 0x{size:X} line 0x{input_width:X} skip 0x{input_skip:X} strided on the GPU");
                         self.transfers += 1;
@@ -738,6 +770,13 @@ impl Gpu {
             src += input_width + input_skip;
             dst += output_width + output_skip;
             remaining -= chunk;
+        }
+        // and what is left of a line, all of the copy where the line is longer: Echoes pads
+        // its glow buffer with 0xF00 bytes copied in lines of 0xF000
+        if remaining > 0 {
+            let rest = &mut buffer[..remaining as usize];
+            memory.read(src, rest);
+            memory.write(dst, rest);
         }
         self.transfers += 1;
     }
@@ -809,6 +848,7 @@ impl Gpu {
             None => raster::hardware::Hardware::with_device(std::sync::Arc::new(raster::hardware::own_device()?), false, kept)?,
         };
         hardware.set_squeezed(self.squeezed.clone());
+        hardware.set_held(self.held.clone());
         let scale = hardware.set_scale(scale);
         let shaded = if hardware.shades() { "" } else { ", vertices shaded on the CPU," };
         let direct = if hardware.direct() { ", shown straight from the GPU," } else { "" };
@@ -851,6 +891,16 @@ impl Gpu {
             hardware.set_squeezed(buffers.clone());
         }
         self.squeezed = buffers;
+    }
+
+    /// the buffers a title works on a tile at a time, which the host's GPU keeps on itself
+    /// whole (address, length in bytes, width in pixels), see enhancements::held.
+    pub fn set_held(&mut self, regions: Vec<(u32, u32, u32)>) {
+        #[cfg(feature = "vulkan")]
+        if let Some(hardware) = self.resources.hardware.as_mut() {
+            hardware.set_held(regions.clone());
+        }
+        self.held = regions;
     }
 
     pub fn set_tone(&mut self, tone: Option<ToneCopy>) {
@@ -1752,6 +1802,26 @@ mod tests {
         assert_eq!(gpu.transfers, 1);
         gpu.texture_copy(&mut memory, 0x100, 0x300, 0x40, 0, 0);
         assert_eq!(memory.0[0x300..0x340], before[0x100..0x140]);
+    }
+
+    /// a texture copy shorter than a line copies all of itself, the rest of a line after
+    /// whole ones too: Echoes pads its glow buffer copying 0xF00 bytes in lines of 0xF000.
+    #[test]
+    fn a_texture_copy_shorter_than_its_line_copies_all_of_it() {
+        let mut memory = FlatMemory((0..0x400u32).map(|i| i as u8).collect());
+        let before = memory.0.clone();
+        let mut gpu = Gpu::new();
+        // lines of 0x100 bytes (16 units of 16), 0x60 copied
+        gpu.texture_copy(&mut memory, 0x000, 0x200, 0x60, 0x10, 0x10);
+        assert_eq!(memory.0[0x200..0x260], before[0x000..0x060]);
+        assert_eq!(memory.0[0x260..0x300], before[0x260..0x300], "nothing past it");
+        // lines of 0x20 skipping 0x10 (gap 1 unit), 0x50 copied: two lines and half a third
+        let before = memory.0.clone();
+        gpu.texture_copy(&mut memory, 0x000, 0x300, 0x50, 0x0001_0002, 0x0001_0002);
+        assert_eq!(memory.0[0x300..0x320], before[0x000..0x020]);
+        assert_eq!(memory.0[0x330..0x350], before[0x030..0x050]);
+        assert_eq!(memory.0[0x360..0x370], before[0x060..0x070]);
+        assert_eq!(memory.0[0x370..0x380], before[0x370..0x380], "nothing past it");
     }
 
     #[test]

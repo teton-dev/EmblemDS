@@ -1036,6 +1036,47 @@ fn newest(surface: &Surface, (start, end): (u32, u32)) -> (bool, u32) {
 
 /// the rows of memory of a tiled surface a fill covers, when it covers some
 /// of its rows of tiles whole but not all of them.
+/// the surface a display transfer reads, its address and size, and the row the input starts
+/// at, see Hardware::transfer_input.
+type TransferInput = (u32, (u32, u32), u32);
+
+/// a buffer the GPU keeps whole, see Hardware::set_held: its address, its length in bytes
+/// and its width in pixels, RGBA8 and tiled.
+type Held = (u32, u32, u32);
+
+/// a tile of RGBA8, 8x8 pixels, in bytes: what a held buffer's transfers, copies and fills
+/// move whole.
+const HELD_TILE: u32 = 64 * 4;
+
+/// experiment bit: held buffers go the usual way, through memory, for A/B.
+const HELD_OFF: u32 = 1 << 24;
+
+/// a run of whole tiles in a row of tiles of one buffer and of another: (tile across, row of
+/// tiles) in each, and how many tiles.
+type TileMove = ((u32, u32), (u32, u32), u32);
+
+/// tiles [from, from + count) of a tiled buffer `from_across` tiles wide moved to tiles
+/// [to, to + count) of one `to_across` wide, the same bytes read at another width: the
+/// rectangles of whole tiles they are, (tile across, row of tiles) in either and how many
+/// tiles, none reaching past a row of tiles of either.
+fn tile_moves(from: u32, from_across: u32, to: u32, to_across: u32, count: u32) -> Vec<TileMove> {
+    let mut moves = Vec::new();
+    let mut done = 0;
+    while done < count {
+        let (a, b) = (from + done, to + done);
+        let tiles = (from_across - a % from_across).min(to_across - b % to_across).min(count - done);
+        moves.push(((a % from_across, a / from_across), (b % to_across, b / to_across), tiles));
+        done += tiles;
+    }
+    moves
+}
+
+/// the rows of tiles, as rows of pixels, tiles [first, first + count) of a buffer `across`
+/// tiles wide reach.
+fn tile_rows(first: u32, count: u32, across: u32) -> (u32, u32) {
+    (first / across * 8, (first + count).div_ceil(across) * 8)
+}
+
 fn rows_filled(surface: &Surface, addr: u32, len: u32) -> Option<(u32, u32)> {
     let row = surface.row_bytes() as u64;
     let start = (addr as u64).max(surface.addr as u64) - surface.addr as u64;
@@ -2259,6 +2300,10 @@ pub struct Hardware {
     /// resolution they are drawn at half the scale across, into the left half of their
     /// images, so the title's halving meets the screen's own pixels, see set_squeezed.
     squeezed: Vec<(u32, u32)>,
+    /// buffers a title works on a tile at a time, the GPU keeping them whole, see set_held.
+    held: Vec<Held>,
+    /// the images a held buffer is read or written through at another width, by size.
+    held_images: Vec<((u32, u32), Image)>,
     /// draws waiting to go into twins, after the rendering they follow ends,
     /// so that each run of draws into the same buffers renders into their
     /// twins once rather than once a draw.
@@ -2521,6 +2566,8 @@ impl Hardware {
                 pass: Pass::Real,
                 twins: false,
                 squeezed: Vec::new(),
+                held: Vec::new(),
+                held_images: Vec::new(),
                 twin_draws: Vec::new(),
                 twin_copies: QuickMap::default(),
                 twinned_inputs: None,
@@ -3257,6 +3304,13 @@ impl Hardware {
 
     /// records clearing rows of a surface's image or its twin's.
     fn clear_rows_of(&mut self, index: usize, view: vk::ImageView, rows: (u32, u32), pixel: &[u8]) {
+        let width = self.surfaces[index].width;
+        self.clear_rects_of(index, view, &[(0, rows.0, width, rows.1 - rows.0)], pixel);
+    }
+
+    /// records clearing rectangles of a surface's image or its twin's, each a column, a row
+    /// of memory, a width and a number of rows, in the surface's pixels.
+    fn clear_rects_of(&mut self, index: usize, view: vk::ImageView, rects: &[(u32, u32, u32, u32)], pixel: &[u8]) {
         let surface = &self.surfaces[index];
         let (width, height, kind) = (surface.width, surface.height, surface.kind);
         let scale = self.scale;
@@ -3292,12 +3346,17 @@ impl Hardware {
         };
         // rows of memory run down from the window's top, which is the
         // image's last row
-        let rect = [vk::ClearRect::default()
-            .rect(vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: ((height - rows.1) * scale) as i32 },
-                extent: vk::Extent2D { width: width * scale, height: (rows.1 - rows.0) * scale },
+        let rect: Vec<vk::ClearRect> = rects
+            .iter()
+            .map(|&(x, row, columns, rows)| {
+                vk::ClearRect::default()
+                    .rect(vk::Rect2D {
+                        offset: vk::Offset2D { x: (x * scale) as i32, y: ((height - row - rows) * scale) as i32 },
+                        extent: vk::Extent2D { width: columns * scale, height: rows * scale },
+                    })
+                    .layer_count(1)
             })
-            .layer_count(1)];
+            .collect();
         // SAFETY: recording, outside rendering, on an image in the general
         // layout made to be rendered into, the rectangle inside it
         unsafe {
@@ -5810,9 +5869,199 @@ impl Hardware {
         true
     }
 
+    /// the buffers a title works on a tile at a time through the transfer engine, the fill
+    /// engine and draws alike (enhancements::held), each an address, a length in bytes and
+    /// a width. every transfer, copy and fill inside one moves whole tiles, so what reads it
+    /// at another width finds the same tiles in another order: the GPU keeps it whole as one
+    /// surface and moves tiles between images, at any scale, rather than the CPU waiting for
+    /// it to come down for each step. Echoes' battle glow is one, halved, padded and halved
+    /// twice more inside its buffer and read back at three widths every frame of a swirl.
+    pub(crate) fn set_held(&mut self, regions: Vec<Held>) {
+        self.held = regions;
+    }
+
+    /// the held buffer bytes [addr, addr + len) lie in, whole tiles from its start.
+    fn held_at(&self, addr: u32, len: u32) -> Option<Held> {
+        // twins would need every step twice; frame interpolation takes the usual way
+        if crate::EXPERIMENT.load(Ordering::Relaxed) & HELD_OFF != 0 || self.twins || len == 0 {
+            return None;
+        }
+        self.held.iter().copied().find(|&(base, size, _)| {
+            addr >= base
+                && (addr - base).is_multiple_of(HELD_TILE)
+                && len.is_multiple_of(HELD_TILE)
+                && (addr - base) as u64 + len as u64 <= size as u64
+        })
+    }
+
+    /// the surface holding a held buffer, all of it, looked up as any other.
+    fn held_surface<M: GpuMemory>(&mut self, memory: &mut M, (base, size, width): Held) -> Result<usize, String> {
+        self.surface(memory, base, (width, size / (width * 4)), Kind::Color(ColorFormat::Rgba8), true)
+    }
+
+    /// the held surface, when one was made already.
+    fn held_surface_made(&self, (base, size, width): Held) -> Option<usize> {
+        let height = size / (width * 4);
+        self.surfaces.iter().position(|s| {
+            !s.retired && s.addr == base && s.width == width && s.height == height && s.kind == Kind::Color(ColorFormat::Rgba8) && s.tiled
+        })
+    }
+
+    /// an image a held buffer is read or written through at another width, width by height
+    /// pixels at the render scale, rows bottom first as a surface's, made once for each size.
+    fn held_image(&mut self, (width, height): (u32, u32)) -> Result<(vk::Image, vk::ImageView), String> {
+        if let Some((_, image)) = self.held_images.iter().find(|(size, _)| *size == (width, height)) {
+            return Ok((image.image, image.view));
+        }
+        self.end_rendering();
+        let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let image = self.image(width * self.scale, height * self.scale, COLOR_FORMAT, usage, vk::ImageAspectFlags::COLOR)?;
+        let made = (image.image, image.view);
+        self.held_images.push(((width, height), image));
+        Ok(made)
+    }
+
+    /// records moving tiles between images of tiled RGBA8 buffers at the render scale, each
+    /// image given with its buffer's width and height in pixels, rows bottom first, see
+    /// tile_moves: (first tile read, first tile written, tiles) each. what is read and what
+    /// is written within one image are apart (callers check).
+    fn copy_tiles(&mut self, (from, from_width, from_height): (vk::Image, u32, u32), (to, to_width, to_height): (vk::Image, u32, u32), moves: &[(u32, u32, u32)]) {
+        let n = self.scale;
+        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        let offset = |(x, row): (u32, u32), height: u32| vk::Offset3D { x: (x * 8 * n) as i32, y: ((height - row * 8 - 8) * n) as i32, z: 0 };
+        let regions: Vec<vk::ImageCopy> = moves
+            .iter()
+            .flat_map(|&(first, to_first, count)| tile_moves(first, from_width / 8, to_first, to_width / 8, count))
+            .map(|(a, b, tiles)| {
+                vk::ImageCopy::default()
+                    .src_subresource(layers)
+                    .dst_subresource(layers)
+                    .src_offset(offset(a, from_height))
+                    .dst_offset(offset(b, to_height))
+                    .extent(vk::Extent3D { width: tiles * 8 * n, height: 8 * n, depth: 1 })
+            })
+            .collect();
+        if regions.is_empty() {
+            return;
+        }
+        self.end_rendering();
+        self.barrier();
+        self.mark(Work::Copy, false);
+        // SAFETY: recording, outside rendering, between color images of the same format in
+        // the general layout made for transfers, the tiles inside both and those read apart
+        // from those written
+        unsafe {
+            self.unfenced = true;
+            self.device.cmd_copy_image(self.commands, from, vk::ImageLayout::GENERAL, to, vk::ImageLayout::GENERAL, &regions);
+        }
+        self.uploads = true;
+    }
+
+    /// the held surface's image, width and height, for copy_tiles.
+    fn held_tiles(&self, index: usize) -> (vk::Image, u32, u32) {
+        let s = &self.surfaces[index];
+        (s.image.image, s.width, s.height)
+    }
+
+    /// rows of tiles of a held surface the GPU changed: what it drew, for the CPU to get
+    /// before it reads or writes them, and the other surfaces over them to look again.
+    fn held_changed<M: GpuMemory>(&mut self, memory: &mut M, index: usize, rows: (u32, u32)) {
+        self.surfaces[index].drew(rows);
+        self.surfaces[index].guard_writes(memory);
+        self.overdrawn(index, rows, None);
+    }
+
+    /// a texture copy inside a held buffer, lines of whole tiles of it into others of it,
+    /// done on the GPU. false for anything else, and for lines read that others write,
+    /// which the CPU does in order. a line of 0 is one run of size bytes.
+    pub(crate) fn held_copy<M: GpuMemory>(&mut self, memory: &mut M, input: u32, output: u32, size: u32, (line, input_skip, output_skip): (u32, u32, u32)) -> Result<bool, String> {
+        // no line, or one longer than the copy, is one run of it
+        let (line, input_skip, output_skip) = if line == 0 || line >= size { (size, 0, 0) } else { (line, input_skip, output_skip) };
+        if size == 0 || !size.is_multiple_of(line) || ![line, input_skip, output_skip].iter().all(|n| n.is_multiple_of(HELD_TILE)) {
+            return Ok(false);
+        }
+        let lines = size / line;
+        let span = |skip: u32| lines * line + (lines - 1) * skip;
+        let Some(held) = self.held_at(input, span(input_skip)) else { return Ok(false) };
+        if self.held_at(output, span(output_skip)) != Some(held) {
+            return Ok(false);
+        }
+        let (base, _, width) = held;
+        let tiles = line / HELD_TILE;
+        let moves: Vec<(u32, u32, u32)> = (0..lines)
+            .map(|i| ((input - base + i * (line + input_skip)) / HELD_TILE, (output - base + i * (line + output_skip)) / HELD_TILE, tiles))
+            .collect();
+        let apart = moves.iter().all(|&(_, to, _)| moves.iter().all(|&(from, ..)| from + tiles <= to || to + tiles <= from));
+        if !apart {
+            return Ok(false);
+        }
+        self.begin()?;
+        let index = self.held_surface(memory, held)?;
+        let image = self.held_tiles(index);
+        self.copy_tiles(image, image, &moves);
+        let across = width / 8;
+        let first = moves.iter().map(|&(_, to, _)| to).min().unwrap_or(0);
+        let last = moves.iter().map(|&(_, to, _)| to + tiles).max().unwrap_or(0);
+        self.held_changed(memory, index, tile_rows(first, last - first, across));
+        log::debug!(target: "zakuro_gpu::writeback", "held copy 0x{input:08X} -> 0x{output:08X}, {lines} line(s) of {tiles} tile(s), on the GPU");
+        Ok(true)
+    }
+
+    /// a fill of whole tiles of a held buffer with one RGBA8 pixel, cleared on the GPU, the
+    /// surface's shadow holding what memory will once the fill writes it. called before the
+    /// fill writes memory. false for anything else.
+    pub(crate) fn held_fill<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, len: u32, pixel: &[u8]) -> Result<bool, String> {
+        if pixel.len() != 4 {
+            return Ok(false);
+        }
+        let Some(held) = self.held_at(addr, len) else { return Ok(false) };
+        let (base, _, width) = held;
+        self.begin()?;
+        let index = self.held_surface(memory, held)?;
+        let (first, count, across) = ((addr - base) / HELD_TILE, len / HELD_TILE, width / 8);
+        let rects: Vec<(u32, u32, u32, u32)> =
+            tile_moves(first, across, first, across, count).into_iter().map(|((x, row), _, tiles)| (x * 8, row * 8, tiles * 8, 8)).collect();
+        self.end_rendering();
+        self.barrier();
+        self.mark(Work::Clear, false);
+        let view = self.surface_view(index, false);
+        self.clear_rects_of(index, view, &rects, pixel);
+        self.uploads = true;
+        let start = (addr - base) as usize;
+        let surface = &mut self.surfaces[index];
+        surface.keep_rows(start..start + len as usize, pixel);
+        // the image and memory alike hold the pixel there, what was drawn around it stays
+        surface.replaced();
+        self.overdrawn(index, tile_rows(first, count, across), None);
+        log::debug!(target: "zakuro_gpu::writeback", "held fill 0x{addr:08X}+0x{len:X} on the GPU");
+        Ok(true)
+    }
+
+    /// a texture inside a held buffer read at another width than the buffer's, which a draw
+    /// gets from the held surface's tiles: the buffer and the surface, when one was made.
+    fn held_texture(&self, texture: &DrawnTexture) -> Option<(Held, usize)> {
+        if texture.format != ColorFormat::Rgba8 || !texture.width.is_multiple_of(8) || !texture.height.is_multiple_of(8) {
+            return None;
+        }
+        let held = self.held_at(texture.addr, texture.width * texture.height * 4)?;
+        // at its own width it is rows of the surface, the usual way
+        if texture.width == held.2 {
+            return None;
+        }
+        Some((held, self.held_surface_made(held)?))
+    }
+
     /// B04 D1 for a draw's texture: rows of a buffer the texture starts before, see
     /// merge_into_containing. called before holds() decides where the texture comes from.
     pub(crate) fn merge_for_texture<M: GpuMemory>(&mut self, memory: &mut M, texture: &DrawnTexture) {
+        // read at another width out of a buffer the GPU keeps whole, the surface holding it
+        // matches memory first, as a lookup has it
+        if let Some((held, _)) = self.held_texture(texture) {
+            if let Err(error) = self.begin().and_then(|()| self.held_surface(memory, held)) {
+                log::error!("the GPU could not look up a buffer it keeps, {error}");
+            }
+            return;
+        }
         if self.texture_source(texture).is_some() {
             return;
         }
@@ -5886,9 +6135,7 @@ impl Hardware {
         input: u32,
         output: u32,
         size: u32,
-        line: u32,
-        skip: u32,
-        output_skip: u32,
+        (line, skip, output_skip): (u32, u32, u32),
     ) -> Result<bool, String> {
         if line == 0 || skip == 0 || !size.is_multiple_of(line) || (output_skip != 0 && output_skip != skip) {
             return Ok(false);
@@ -6021,31 +6268,15 @@ impl Hardware {
         if t.copy.0 == 0 || t.copy.1 == 0 || (t.output_tiled && !whole) || short {
             return Ok(false);
         }
-        // the input rows read, from the first, which can start some rows into
-        // a buffer the GPU holds, titles draw both screens into one, a tiled
-        // buffer a row of tiles at a time
         let tiled = !t.input_linear;
         let rows = t.copy.1 * t.scale.1;
-        let step = if tiled { 8 } else { 1 };
-        let step_bytes = step * t.input_width * input_kind.bytes();
-        let row_in = |s: &Surface| {
-            let offset = t.input.checked_sub(s.addr).filter(|offset| offset % step_bytes == 0)? / step_bytes * step;
-            (offset + rows <= s.height).then_some(offset)
-        };
-        let search = |surfaces: &[Surface]| {
-            surfaces
-                .iter()
-                .filter(|s| !s.retired && s.kind == input_kind && s.tiled == tiled && s.width == t.input_width)
-                .filter_map(|s| Some((s, row_in(s)?)))
-                .max_by_key(|&(s, row)| newest(s, (row, row + rows)))
-                .map(|(s, row)| (s.addr, (s.width, s.height), row))
-        };
-        let mut found = search(&self.surfaces);
-        // an input that starts before a buffer the GPU drew, around it (B04 D1)
-        if found.is_none() && tiled && self.merge_into_containing(memory, t.input, t.input_width, rows, input_kind)? {
-            found = search(&self.surfaces);
+        // into or out of a buffer the GPU keeps whole, see set_held
+        let held_input = if tiled { self.held_at(t.input, t.input_width * rows * input_kind.bytes()) } else { None };
+        let held_output = if t.output_tiled { self.held_at(t.output, t.output_width * t.output_height * output_kind.bytes()) } else { None };
+        if held_input.is_some() || held_output.is_some() {
+            return self.held_transfer(memory, t, held_input, held_output);
         }
-        let Some((addr, input_size, row)) = found else {
+        let Some((addr, input_size, row)) = self.transfer_input(memory, t)? else {
             return Ok(false);
         };
         // rows read where the output goes, the CPU does in order. the rest
@@ -6132,6 +6363,157 @@ impl Hardware {
         Ok(true)
     }
 
+    /// the surface a display transfer reads, by its address and size, and the row the input
+    /// starts at, when the GPU holds one. the input can start some rows into a buffer the GPU
+    /// holds, titles draw both screens into one, a tiled buffer a row of tiles at a time.
+    fn transfer_input<M: GpuMemory>(&mut self, memory: &mut M, t: &Transfer) -> Result<Option<TransferInput>, String> {
+        let input_kind = Kind::Color(t.input_format);
+        let tiled = !t.input_linear;
+        let rows = t.copy.1 * t.scale.1;
+        let step = if tiled { 8 } else { 1 };
+        let step_bytes = step * t.input_width * input_kind.bytes();
+        let row_in = |s: &Surface| {
+            let offset = t.input.checked_sub(s.addr).filter(|offset| offset % step_bytes == 0)? / step_bytes * step;
+            (offset + rows <= s.height).then_some(offset)
+        };
+        let search = |surfaces: &[Surface]| {
+            surfaces
+                .iter()
+                .filter(|s| !s.retired && s.kind == input_kind && s.tiled == tiled && s.width == t.input_width)
+                .filter_map(|s| Some((s, row_in(s)?)))
+                .max_by_key(|&(s, row)| newest(s, (row, row + rows)))
+                .map(|(s, row)| (s.addr, (s.width, s.height), row))
+        };
+        let found = search(&self.surfaces);
+        // an input that starts before a buffer the GPU drew, around it (B04 D1)
+        if found.is_none() && tiled && self.merge_into_containing(memory, t.input, t.input_width, rows, input_kind)? {
+            return Ok(search(&self.surfaces));
+        }
+        Ok(found)
+    }
+
+    /// a display transfer into or out of a buffer the GPU keeps whole (see set_held), on
+    /// the GPU: rows of the held surface where the buffer's width is read or written, else
+    /// its tiles laid out at the transfer's width in an image of their own, the output's
+    /// put back among the surface's tiles once all of the input was read, as the CPU reads
+    /// all of it first. false for what this does not do, for the usual way.
+    fn held_transfer<M: GpuMemory>(&mut self, memory: &mut M, t: &Transfer, held_input: Option<Held>, held_output: Option<Held>) -> Result<bool, String> {
+        let rows = t.copy.1 * t.scale.1;
+        let rgba = ColorFormat::Rgba8;
+        if t.flip || !t.output_tiled {
+            return Ok(false);
+        }
+        let found = match held_input {
+            Some(_) => None,
+            None => match self.transfer_input(memory, t)? {
+                Some(found) => Some(found),
+                None => return Ok(false),
+            },
+        };
+        self.begin()?;
+        // a flush looking one of them up drops what the other had checked
+        let (source, target) = loop {
+            let source = match (held_input, found) {
+                (Some(held), _) => self.held_surface(memory, held)?,
+                (None, Some((addr, size, row))) => self.surface_rows(memory, addr, size, Kind::Color(t.input_format), true, Some((row, row + rows)), false)?,
+                (None, None) => return Ok(false),
+            };
+            let target = match held_output {
+                Some(held) => self.held_surface(memory, held)?,
+                None => self.surface(memory, t.output, (t.output_width, t.output_height), Kind::Color(t.output_format), true)?,
+            };
+            if self.surfaces[source].checked && self.surfaces[target].checked {
+                break (source, target);
+            }
+        };
+        if [source, target].iter().any(|&i| self.squeezed(i) || self.surfaces[i].twinned) {
+            return Ok(false);
+        }
+        let tile_row = |width: u32| width * 4 * 8;
+        // the input: rows of the surface, or its tiles at the input's width
+        let (from, from_row, from_height) = match (held_input, found) {
+            (Some((base, _, width)), _) if t.input_width == width && (t.input - base).is_multiple_of(tile_row(width)) => {
+                (self.surfaces[source].image.view, (t.input - base) / (width * 4), self.surfaces[source].height)
+            }
+            (Some((base, ..)), _) => {
+                if t.input_format != rgba || !t.input_width.is_multiple_of(8) || !rows.is_multiple_of(8) {
+                    return Ok(false);
+                }
+                let (image, view) = self.held_image((t.input_width, rows))?;
+                let held = self.held_tiles(source);
+                self.copy_tiles(held, (image, t.input_width, rows), &[((t.input - base) / HELD_TILE, 0, t.input_width * rows / 64)]);
+                (view, 0, rows)
+            }
+            (None, Some((_, (_, height), row))) => (self.surfaces[source].image.view, row, height),
+            (None, None) => return Ok(false),
+        };
+        // the output: rows of the surface, or an image of its own put back after
+        let mut through = None;
+        let (to, to_height) = match held_output {
+            Some((base, _, width)) if t.output_width == width && (t.output - base).is_multiple_of(tile_row(width)) => {
+                let first = (t.output - base) / (width * 4);
+                // the same rows read and written, the CPU does in order
+                if source == target && held_input.is_some() && from_row < first + t.output_height && first < from_row + rows {
+                    return Ok(false);
+                }
+                (self.surfaces[target].image.view, self.surfaces[target].height - first)
+            }
+            Some((base, ..)) => {
+                let size = (t.output_width, t.output_height);
+                if t.output_format != rgba || (held_input.is_some() && size == (t.input_width, rows)) {
+                    return Ok(false);
+                }
+                let (image, view) = self.held_image(size)?;
+                let (first, tiles) = ((t.output - base) / HELD_TILE, size.0 * size.1 / 64);
+                // what the transfer leaves of the output, the buffer holds
+                if t.copy != size {
+                    let held = self.held_tiles(target);
+                    self.copy_tiles(held, (image, size.0, size.1), &[(first, 0, tiles)]);
+                }
+                through = Some((image, first, tiles));
+                (view, size.1)
+            }
+            None => (self.surfaces[target].image.view, t.output_height),
+        };
+        let n = self.scale as i32;
+        let constants: [i32; 11] = [
+            t.copy.0 as i32 * n,
+            t.copy.1 as i32 * n,
+            rows as i32 * n,
+            to_height as i32 * n,
+            t.scale.0 as i32,
+            t.scale.1 as i32,
+            0,
+            format_index(t.input_format),
+            format_index(t.output_format),
+            from_row as i32 * n,
+            from_height as i32 * n,
+        ];
+        self.dispatch_transfer((from, to), constants, (t.copy.0 * self.scale, t.copy.1 * self.scale))?;
+        if let Some((image, first, tiles)) = through {
+            let held = self.held_tiles(target);
+            self.copy_tiles((image, t.output_width, t.output_height), held, &[(0, first, tiles)]);
+        }
+        match held_output {
+            Some((base, _, width)) => {
+                let tiles = t.output_width * t.output_height / 64;
+                self.held_changed(memory, target, tile_rows((t.output - base) / HELD_TILE, tiles, width / 8));
+            }
+            None => {
+                self.surfaces[target].changed();
+                self.surfaces[target].guard_writes(memory);
+                self.overdrawn(target, (0, self.surfaces[target].height), None);
+                self.capture(target)?;
+            }
+        }
+        log::debug!(
+            target: "zakuro_gpu::writeback",
+            "held transfer 0x{:08X} {}x{rows} -> 0x{:08X} {}x{} on the GPU",
+            t.input, t.input_width, t.output, t.output_width, t.output_height
+        );
+        Ok(true)
+    }
+
     /// records the transfer shader going over size pixels, from one image
     /// to another, as the constants say.
     fn dispatch_transfer(&mut self, (source, target): (vk::ImageView, vk::ImageView), constants: [i32; 11], size: (u32, u32)) -> Result<(), String> {
@@ -6198,7 +6580,8 @@ impl Hardware {
 
     /// whether the surface a texture is rows of holds all of its rows.
     pub(crate) fn covers(&self, texture: &DrawnTexture) -> bool {
-        self.texture_source(texture).is_some_and(|(index, row)| row + texture.height <= self.surfaces[index].height)
+        self.held_texture(texture).is_some()
+            || self.texture_source(texture).is_some_and(|(index, row)| row + texture.height <= self.surfaces[index].height)
     }
 
     /// whether a texture is rows of a surface the GPU drew and guest memory
@@ -6207,6 +6590,10 @@ impl Hardware {
     /// changed there since, or another surface drew over them, the texture
     /// comes from memory once what was drawn is written back.
     pub(crate) fn holds(&self, texture: &DrawnTexture) -> bool {
+        // read at another width out of a buffer the GPU keeps whole, see set_held
+        if self.held_texture(texture).is_some() {
+            return true;
+        }
         let Some((index, row)) = self.texture_source(texture) else { return false };
         let surface = &self.surfaces[index];
         let changed = surface.cleared.is_some_and(|(from, to)| {
@@ -6256,6 +6643,9 @@ impl Hardware {
     /// surface's last row has the rows past it as memory holds them. a twin
     /// one is copied from the surface's twin, when it has one.
     fn copy_texture(&mut self, texture: &DrawnTexture, bound: &BoundTexture, twin: bool) -> Result<vk::ImageView, String> {
+        if let Some((held, source)) = self.held_texture(texture) {
+            return self.copy_held_texture(texture, held, source);
+        }
         self.mark(Work::Copy, false);
         let (source, row) = self.texture_source(texture).ok_or("the buffer a texture was drawn into is gone")?;
         let twin = twin && self.surfaces[source].twinned;
@@ -6341,6 +6731,45 @@ impl Hardware {
             copy.surface = source;
             copy.generation = generation;
             copy.memory = memory;
+            copy.used = batch;
+        }
+        Ok(view)
+    }
+
+    /// the image of a texture read at another width out of a buffer the GPU keeps whole (see
+    /// set_held): the held surface's tiles laid out at the texture's width, then turned top
+    /// first as copy_texture turns a surface's rows, copied again whenever the surface
+    /// changed. Echoes' glow draws read what the draw before drew over the same bytes.
+    fn copy_held_texture(&mut self, texture: &DrawnTexture, (base, ..): Held, source: usize) -> Result<vk::ImageView, String> {
+        self.mark(Work::Copy, false);
+        let generation = self.surfaces[source].generation;
+        let batch = self.batch;
+        if let Some(copy) = self.copies.get_mut(texture) {
+            if copy.surface == source && copy.generation == generation && copy.memory.is_none() {
+                copy.used = batch;
+                return Ok(copy.image.view);
+            }
+        }
+        if !self.copies.contains_key(texture) {
+            let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST;
+            self.end_rendering();
+            let image = self.image(texture.width * self.scale, texture.height * self.scale, COLOR_FORMAT, usage, vk::ImageAspectFlags::COLOR)?;
+            self.copies.insert(*texture, Copied { image, surface: source, generation, memory: None, used: batch });
+        }
+        let view = self.copies[texture].image.view;
+        let (image, laid_out) = self.held_image((texture.width, texture.height))?;
+        let held = self.held_tiles(source);
+        self.copy_tiles(held, (image, texture.width, texture.height), &[((texture.addr - base) / HELD_TILE, 0, texture.width * texture.height / 64)]);
+        let n = self.scale;
+        let format = format_index(texture.format);
+        let (width, height) = ((texture.width * n) as i32, (texture.height * n) as i32);
+        let constants = [width, height, height, height, 1, 1, 1, format, format, 0, height];
+        self.dispatch_transfer((laid_out, view), constants, (texture.width * n, texture.height * n))?;
+        self.uploads = true;
+        if let Some(copy) = self.copies.get_mut(texture) {
+            copy.surface = source;
+            copy.generation = generation;
+            copy.memory = None;
             copy.used = batch;
         }
         Ok(view)
@@ -7525,6 +7954,9 @@ impl Drop for Hardware {
             for held in &self.movie_images {
                 self.destroy_image(&held.image);
             }
+            for (_, image) in &self.held_images {
+                self.destroy_image(image);
+            }
             for (buffer, _) in &self.movie_staging {
                 self.destroy_buffer(buffer);
             }
@@ -7873,6 +8305,18 @@ fn pick(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiles_read_at_another_width_move_in_runs_within_rows_of_both() {
+        // tiles 6..14 of a buffer 8 tiles wide are tiles 6..8 of its first row and 0..6 of
+        // its second; at 4 wide, tiles 2..4 of the second row and the third and fourth
+        assert_eq!(tile_moves(6, 8, 6, 4, 8), vec![((6, 0), (2, 1), 2), ((0, 1), (0, 2), 4), ((4, 1), (0, 3), 2)]);
+        // the same width, a whole row and part of the next
+        assert_eq!(tile_moves(0, 4, 8, 4, 6), vec![((0, 0), (0, 2), 4), ((0, 1), (0, 3), 2)]);
+        assert!(tile_moves(3, 4, 0, 2, 0).is_empty());
+        assert_eq!(tile_rows(6, 8, 8), (0, 16));
+        assert_eq!(tile_rows(16, 8, 8), (16, 24));
+    }
 
     #[test]
     fn only_a_rectangle_split_on_a_diagonal_covers_the_window() {
