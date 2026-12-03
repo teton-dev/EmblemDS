@@ -247,6 +247,20 @@ mod tests {
         }
     }
 
+    /// Fates Special Edition rev0 at 60 fps in battle: the wait for one vblank in the main loop and
+    /// the delta clamped from 1, the two words found in the game's pacing (0x6DCA84)
+    #[test]
+    fn fates_special_rev0_combat_60_patches_its_wait_and_its_delta() {
+        let combat = for_title(0x0004_0000_0017_9800, "rev0").into_iter().find(|code| code.name == "Combat 60 fps").unwrap();
+        let words: Vec<(u32, u32)> = combat
+            .lines
+            .iter()
+            .map(|line| (u32::from_str_radix(&line[..8], 16).unwrap(), u32::from_str_radix(&line[9..], 16).unwrap()))
+            .collect();
+        assert_eq!(words, vec![(0x0010_6190, 0xE3A0_5001), (0x0010_98DC, 0x33A0_2001)]);
+        assert!(for_title(0x0004_0000_0017_9800, "rev1").is_empty());
+    }
+
     #[test]
     fn only_echoes_rev0_keeps_its_glow_buffer_on_the_gpu() {
         assert_eq!(held(0x0004_0000_001B_4000, "rev0"), vec![(0x1F10_8D00, 0x2_0000, 128)]);

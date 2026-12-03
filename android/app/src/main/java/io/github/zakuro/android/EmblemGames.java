@@ -47,9 +47,9 @@ final class EmblemGames {
             "16:9", new String[][]{{"60 fps, original speed", "Combat 60 fps (original speed)"}, {"60 fps, faster", "Combat 60 fps (faster)"}}, true);
     static final Entry ECHOES = new Entry("00040000001B4000", "Fire Emblem Echoes: Shadows of Valentia", "US release", "CTR-P-AJJE", false,
             null, new String[][]{{"60 fps", "Combat 60 fps"}}, false);
-    // Fates Special Edition: 16:9, combat at 60 fps and HD movies are to be made for its own code and movies (PLAN.MD)
+    // Fates Special Edition: 16:9 and HD movies are still to be made for its own code and movies (PLAN.MD)
     static final Entry FATES = new Entry("0004000000179800", "Fire Emblem Fates", "Special Edition (US): all three paths", "CTR-P-BFZE", false,
-            null, new String[0][], false);
+            null, new String[][]{{"60 fps", "Combat 60 fps"}}, false);
     static final Entry[] ALL = {AWAKENING, ECHOES, FATES};
 
     /** Whether a title is Awakening (the only one with EmblemDS's own mods). */
