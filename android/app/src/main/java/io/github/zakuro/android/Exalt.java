@@ -438,13 +438,18 @@ final class Exalt {
         if (mode > 0) s.enhancements.add(game.combat[mode - 1][1]);
     }
 
-    /** ExaltDS's recommended settings, once, when the game is first set up: 16:9, no glow, 60 fps combat at its own speed. */
+    /**
+     * EmblemDS's recommended settings, once, when a game is first set up: of 16:9, no glow and 60 fps combat (its first
+     * speed, Awakening's at its own speed), what the game's entry has. A game set up before keeps its settings.
+     */
     static void firstSetup(Context c, String id) {
         if (prefs(c).getBoolean(id + ".defaults", false)) return;
+        EmblemGames.Entry game = EmblemGames.entry(id);
+        if (game == null) return;
         GameSettings s = GameSettings.load(c, id);
-        setWide(s, EmblemGames.AWAKENING, true);
-        s.enhancements.add("No glow");
-        setCombat(s, EmblemGames.AWAKENING, 1);
+        if (game.wide != null) setWide(s, game, true);
+        if (game.noGlow) s.enhancements.add("No glow");
+        if (game.combat.length > 0) setCombat(s, game, 1);
         s.save(c);
         prefs(c).edit().putBoolean(id + ".defaults", true).commit();
     }

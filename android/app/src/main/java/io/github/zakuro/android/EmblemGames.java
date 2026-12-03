@@ -31,25 +31,28 @@ final class EmblemGames {
         /**
          * The features each game has its own version of, made at its own addresses (enhancements.txt by title): the
          * 16:9 enhancement's name, or null; the combat speeds beyond the game's own 30 fps, as {menu label, enhancement
-         * name}; whether HD movies know the game's movies. A game shows the rows it has.
+         * name}; whether HD movies know the game's movies; whether it has a "No glow" enhancement. A game shows the rows
+         * it has, and its first setup turns on what it has (Exalt.firstSetup).
          */
         final String wide;
         final String[][] combat;
         final boolean hdMovies;
+        final boolean noGlow;
 
-        Entry(String id, String name, String note, String code, boolean awakeningMods, String wide, String[][] combat, boolean hdMovies) {
+        Entry(String id, String name, String note, String code, boolean awakeningMods, String wide, String[][] combat, boolean hdMovies,
+                boolean noGlow) {
             this.id = id; this.name = name; this.note = note; this.code = code; this.awakeningMods = awakeningMods;
-            this.wide = wide; this.combat = combat; this.hdMovies = hdMovies;
+            this.wide = wide; this.combat = combat; this.hdMovies = hdMovies; this.noGlow = noGlow;
         }
     }
 
     static final Entry AWAKENING = new Entry("00040000000A0500", "Fire Emblem Awakening", "US release", "CTR-P-AFEE", true,
-            "16:9", new String[][]{{"60 fps, original speed", "Combat 60 fps (original speed)"}, {"60 fps, faster", "Combat 60 fps (faster)"}}, true);
+            "16:9", new String[][]{{"60 fps, original speed", "Combat 60 fps (original speed)"}, {"60 fps, faster", "Combat 60 fps (faster)"}}, true, true);
     static final Entry ECHOES = new Entry("00040000001B4000", "Fire Emblem Echoes: Shadows of Valentia", "US release", "CTR-P-AJJE", false,
-            null, new String[][]{{"60 fps", "Combat 60 fps"}}, false);
-    // Fates Special Edition: 16:9 and HD movies are still to be made for its own code and movies (PLAN.MD)
+            null, new String[][]{{"60 fps", "Combat 60 fps"}}, false, true);
+    // Fates Special Edition: 16:9, HD movies and a "No glow" are still to be made for its own code and movies (PLAN.MD)
     static final Entry FATES = new Entry("0004000000179800", "Fire Emblem Fates", "Special Edition (US): all three paths", "CTR-P-BFZE", false,
-            null, new String[][]{{"60 fps", "Combat 60 fps"}}, false);
+            null, new String[][]{{"60 fps", "Combat 60 fps"}}, false, false);
     static final Entry[] ALL = {AWAKENING, ECHOES, FATES};
 
     /** Whether a title is Awakening (the only one with EmblemDS's own mods). */

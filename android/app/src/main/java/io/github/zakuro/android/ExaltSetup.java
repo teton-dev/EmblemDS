@@ -216,7 +216,7 @@ final class ExaltSetup {
                 Exalt.setOn(c, id, NAGA, naga);
             }
             finish(c, id);
-            if (awakening) Exalt.firstSetup(c, id);
+            Exalt.firstSetup(c, id);
             CartArt.refresh(c, id);
             EmblemGames.setLaunchFailed(c, id, false);
             EmblemGames.setCurrent(c, id);
