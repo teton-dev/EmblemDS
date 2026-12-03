@@ -248,16 +248,34 @@ mod tests {
     }
 
     /// Fates Special Edition rev0 at 60 fps in battle: the wait for one vblank in the main loop and
-    /// the delta clamped from 1, the two words found in the game's pacing (0x6DCA84)
+    /// the delta clamped from 1, the two words found in the game's pacing (0x6DCA84), and the caves
+    /// that step its frame-counted battle timers by that delta
     #[test]
-    fn fates_special_rev0_combat_60_patches_its_wait_and_its_delta() {
+    fn fates_special_rev0_combat_60_patches_its_wait_its_delta_and_its_frame_counted_timers() {
         let combat = for_title(0x0004_0000_0017_9800, "rev0").into_iter().find(|code| code.name == "Combat 60 fps").unwrap();
         let words: Vec<(u32, u32)> = combat
             .lines
             .iter()
             .map(|line| (u32::from_str_radix(&line[..8], 16).unwrap(), u32::from_str_radix(&line[9..], 16).unwrap()))
             .collect();
-        assert_eq!(words, vec![(0x0010_6190, 0xE3A0_5001), (0x0010_98DC, 0x33A0_2001)]);
+        // The main loop's wait and the delta's floor, then the calls into the caves.
+        let sites = [
+            (0x0010_6190, 0xE3A0_5001),
+            (0x0010_98DC, 0x33A0_2001),
+            (0x001F_1A80, 0xEB10_79DE),
+            (0x001C_83EC, 0xEB11_1F96),
+            (0x001C_8528, 0x1B11_1F4B),
+            (0x001C_852C, 0xE320_F000),
+            (0x0020_6DC4, 0xCB10_2535),
+            (0x0020_6E28, 0xEB10_2517),
+        ];
+        for site in sites {
+            assert!(words.contains(&site), "{site:08X?}");
+        }
+        // Everything else is the caves, in the text segment's zero padding (0x61011C..0x611000).
+        let caves: Vec<u32> = words.iter().filter(|word| !sites.contains(word)).map(|&(address, _)| address).collect();
+        assert_eq!(caves.len(), (0x0061_02B8 - 0x0061_0200) / 4);
+        assert!(caves.iter().enumerate().all(|(i, &address)| address == 0x0061_0200 + 4 * i as u32));
         assert!(for_title(0x0004_0000_0017_9800, "rev1").is_empty());
     }
 
