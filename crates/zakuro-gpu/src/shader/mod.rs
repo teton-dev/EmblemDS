@@ -739,7 +739,17 @@ impl ShaderUnit {
 
 /// runs the vertex shader over many vertices, a batch of them at a time,
 /// giving what running it on each would give.
+#[cfg(test)]
 pub fn run_vertices(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Vec<[Vec4; OUTPUT_REGISTERS]> {
+    let mut outputs = Vec::new();
+    run_vertices_into(unit, inputs, &mut outputs);
+    outputs
+}
+
+/// run_vertices into outputs, emptied first, which a caller keeps from one
+/// draw to the next: a draw's outputs are hundreds of KiB, which the
+/// allocator maps and zeroes afresh each time.
+pub fn run_vertices_into(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]], outputs: &mut Vec<[Vec4; OUTPUT_REGISTERS]>) {
     let decoded;
     let program = match &unit.decoded {
         Some(program) => program.as_ref(),
@@ -750,17 +760,18 @@ pub fn run_vertices(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Ve
     };
     // tracing NaNs is the interpreter's
     let trace_nan = log::log_enabled!(target: "zakuro_gpu::shader::nan", log::Level::Trace);
-    let mut outputs = vec![[ZERO; OUTPUT_REGISTERS]; inputs.len()];
+    outputs.clear();
+    outputs.resize(inputs.len(), [ZERO; OUTPUT_REGISTERS]);
     let (mut blocks, mut forks) = (Vec::with_capacity(16), Vec::new());
     // the program compiled, the batches it gives back shaded the way below
     #[cfg(feature = "jit")]
     if let Some(compiled) = unit.decoded.as_ref().filter(|_| !trace_nan).and_then(|program| jit::compiled(unit, program)) {
         let mut uniforms = None;
-        jit::run_vertices(&compiled, unit, program, inputs, &mut outputs, |inputs, outputs| {
+        jit::run_vertices(&compiled, unit, program, inputs, outputs, |inputs, outputs| {
             let uniforms = uniforms.get_or_insert_with(|| batch::Uniforms::new(unit));
             batch::run(unit, uniforms, program, inputs, outputs, &mut blocks, &mut forks);
         });
-        return outputs;
+        return;
     }
     let mut state = ShaderState::new();
     let uniforms = batch::Uniforms::new(unit);
@@ -775,7 +786,6 @@ pub fn run_vertices(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Ve
             *output = state.output;
         }
     }
-    outputs
 }
 
 /// runs the shader over one vertex.

@@ -681,7 +681,9 @@ fn process_vertices<'a>(
             Some(order) => Box::new(order.iter().map(|&i| shaded[i])),
             None => Box::new(shaded.iter().copied()),
         };
-        return (geometry_stage(registers, geometry_shader, &map, outputs), None);
+        let vertices = geometry_stage(registers, geometry_shader, &map, outputs);
+        Spare::give(shaded);
+        return (vertices, None);
     }
     // each vertex made once, by the threads that shade it
     let plan = VertexPlan::new(&map, registers[REG_VS_OUTPUT_MASK]);
@@ -749,6 +751,9 @@ struct Placement {
 impl Drop for Prepared {
     fn drop(&mut self) {
         Spare::give(std::mem::take(&mut self.shaded));
+        if let Some(order) = self.order.take() {
+            Spare::give(order);
+        }
     }
 }
 
@@ -769,6 +774,10 @@ struct Spares {
     vertices: Vec<Vec<Vertex>>,
     screens: Vec<Vec<Screen>>,
     words: Vec<Vec<u32>>,
+    /// shader inputs and outputs, 256 bytes a vertex.
+    registers: Vec<Vec<[Vec4; 16]>>,
+    /// which vertex each of a draw's is.
+    places: Vec<Vec<usize>>,
 }
 
 /// the most vectors of a kind kept, the largest kept, and the most bytes of a
@@ -781,7 +790,8 @@ const SPARES: usize = 64;
 const SPARE_BYTES: usize = 1 << 20;
 const SPARE_TOTAL_BYTES: usize = 8 << 20;
 
-static SPARE: Mutex<Spares> = Mutex::new(Spares { vertices: Vec::new(), screens: Vec::new(), words: Vec::new() });
+static SPARE: Mutex<Spares> =
+    Mutex::new(Spares { vertices: Vec::new(), screens: Vec::new(), words: Vec::new(), registers: Vec::new(), places: Vec::new() });
 
 /// the kinds of vector kept in Spares.
 trait Spare: Sized {
@@ -798,6 +808,16 @@ trait Spare: Sized {
         });
         let mut vector = found.unwrap_or_default();
         vector.reserve(capacity);
+        vector
+    }
+
+    /// a vector holding a copy of items.
+    fn copied(items: &[Self]) -> Vec<Self>
+    where
+        Self: Copy,
+    {
+        let mut vector = Self::take(items.len());
+        vector.extend_from_slice(items);
         vector
     }
 
@@ -833,6 +853,18 @@ impl Spare for Screen {
 impl Spare for u32 {
     fn kept(spares: &mut Spares) -> &mut Vec<Vec<Self>> {
         &mut spares.words
+    }
+}
+
+impl Spare for [Vec4; 16] {
+    fn kept(spares: &mut Spares) -> &mut Vec<Vec<Self>> {
+        &mut spares.registers
+    }
+}
+
+impl Spare for usize {
+    fn kept(spares: &mut Spares) -> &mut Vec<Vec<Self>> {
+        &mut spares.places
     }
 }
 
@@ -1092,7 +1124,9 @@ pub(crate) fn hand_out<M: GpuMemory>(
         })),
         None => {
             fetch(registers, memory, scratch, indexed);
-            Fetched::Inputs(std::mem::take(&mut scratch.inputs), indexed.then(|| scratch.order.clone()))
+            let fresh = Spare::take(scratch.inputs.len());
+            let inputs = std::mem::replace(&mut scratch.inputs, fresh);
+            Fetched::Inputs(inputs, indexed.then(|| Spare::copied(&scratch.order)))
         }
     };
     let seen = Arc::new(Seen {
@@ -1196,9 +1230,9 @@ impl Arrays {
                     scratch.unique.extend((0..self.count).map(|i| self.first + i));
                 }
             }
-            let mut inputs = Vec::new();
+            let mut inputs = Spare::take(scratch.unique.len());
             self.plan.decode(&self.arrays, self.low, &scratch.unique, &mut inputs);
-            (inputs, self.indices.is_some().then(|| scratch.order.clone()))
+            (inputs, self.indices.is_some().then(|| Spare::copied(&scratch.order)))
         })
     }
 }
@@ -1220,8 +1254,16 @@ fn prepare(seen: &Seen, fetched: Fetched) -> Option<Prepared> {
     };
     let geometry_shader = seen.geometry_shader.as_ref().unwrap_or_else(|| OFF.get_or_init(ShaderUnit::new));
     let (shaded, kept) = process_vertices(registers, &seen.vertex_shader, geometry_shader, &inputs, order.as_deref());
+    let kept = kept.is_some();
+    Spare::give(inputs);
     // the geometry shader's vertices come in order
-    let order = if kept.is_some() { order } else { None };
+    let order = match order {
+        Some(order) if !kept => {
+            Spare::give(order);
+            None
+        }
+        order => order,
+    };
     let placement = place(registers, &shaded, order.as_deref(), viewport);
     Some(Prepared { shaded, order, placement })
 }
@@ -1460,7 +1502,7 @@ fn in_pool() -> bool {
 
 fn shade(registers: &[u32], unit: &ShaderUnit, inputs: &[[Vec4; shader::INPUT_REGISTERS]]) -> Vec<[Vec4; 16]> {
     let mask = registers[REG_VS_OUTPUT_MASK];
-    shade_with(unit, inputs, Vec::new(), |outputs| pack_outputs(&outputs, mask))
+    shade_with(unit, inputs, Spare::take(inputs.len()), |outputs| pack_outputs(&outputs, mask))
 }
 
 /// runs the vertex shader over inputs, over threads when there are enough
@@ -1473,13 +1515,20 @@ fn shade_with<T: Send>(
     then: impl Fn([Vec4; shader::OUTPUT_REGISTERS]) -> T + Sync,
 ) -> Vec<T> {
     if inputs.len() < PARALLEL_VERTICES || !in_pool() {
-        made.extend(shader::run_vertices(unit, inputs).into_iter().map(then));
+        let mut outputs = Spare::take(inputs.len());
+        shader::run_vertices_into(unit, inputs, &mut outputs);
+        made.extend(outputs.drain(..).map(then));
+        Spare::give(outputs);
         return made;
     }
     // a few chunks a thread, handing out many small ones costs more than
     // the threads waiting on the last
     let chunk = (inputs.len() / (rayon::current_num_threads() * 4)).next_multiple_of(8).max(PARALLEL_CHUNK);
-    made.par_extend(inputs.par_chunks(chunk).flat_map_iter(|chunk| shader::run_vertices(unit, chunk).into_iter().map(&then)));
+    made.par_extend(inputs.par_chunks(chunk).flat_map_iter(|chunk| {
+        let mut outputs = Vec::new();
+        shader::run_vertices_into(unit, chunk, &mut outputs);
+        outputs.into_iter().map(&then)
+    }));
     made
 }
 
@@ -1504,7 +1553,7 @@ fn geometry_stage(
     // every invocation's inputs, then all of them through the shader in
     // batches
     let mut pending: Vec<Vec4> = Vec::with_capacity(16);
-    let mut invocations = Vec::new();
+    let mut invocations: Vec<[Vec4; 16]> = Spare::take(vertex_outputs.size_hint().0 / per_invocation);
     for outputs in vertex_outputs {
         pending.extend_from_slice(&outputs[..per_vertex]);
         if pending.len() < per_invocation {
@@ -1545,6 +1594,7 @@ fn geometry_stage(
             vertices.len(),
         );
     }
+    Spare::give(invocations);
     vertices
 }
 
