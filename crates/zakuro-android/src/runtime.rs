@@ -1093,6 +1093,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             benchmark_start = Instant::now();
         }
         let core_start = Instant::now();
+        let usage_before = ThreadUsage::now();
         for part in &zakuro_gpu::FRAME_NS {
             part.store(0, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1113,6 +1114,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         stats_cycles += cycles;
         benchmark_cycles += cycles;
         let work = core_start.elapsed();
+        let usage = ThreadUsage::now().since(usage_before);
         core_time += work;
         // Emulation work only: under FIFO the present below includes the vsync wait,
         // which would read as a full 16.7 ms frame and over-boost the clocks.
@@ -1246,6 +1248,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             let parts: Vec<String> = zakuro_gpu::FRAME_PARTS.iter().zip(&zakuro_gpu::FRAME_NS)
                 .map(|(name, ns)| format!("{name}_ms={:.2}", ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6)).collect();
             log::info!("frame hitch parts {}", parts.join(" "));
+            // the emulation thread's own CPU time against the frame's: far less means it waited,
+            // was preempted (involuntary switches) or paged in (major faults) rather than worked
+            log::info!("frame hitch thread cpu_ms={:.2} voluntary_switches={} involuntary_switches={} minor_faults={} major_faults={}",
+                usage.cpu.as_secs_f64() * 1000.0, usage.voluntary, usage.involuntary, usage.minor_faults, usage.major_faults);
         }
         benchmark_frames += 1;
         if stats_start.elapsed() >= Duration::from_secs(1) {
@@ -1364,4 +1370,60 @@ fn dlc_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     files.sort();
     log::error!("DLC: {} .cia file(s) in {}", files.len(), dir.display());
     files
+}
+
+/// the calling thread's CPU time, context switches and page faults (getrusage RUSAGE_THREAD),
+/// to tell a frame that worked long from one that waited, was preempted or paged in.
+#[derive(Clone, Copy, Default)]
+struct ThreadUsage {
+    cpu: Duration,
+    voluntary: i64,
+    involuntary: i64,
+    minor_faults: i64,
+    major_faults: i64,
+}
+
+impl ThreadUsage {
+    fn now() -> Self {
+        #[repr(C)]
+        struct Timeval {
+            seconds: i64,
+            micros: i64,
+        }
+        /// bionic's struct rusage on 64-bit Android
+        #[repr(C)]
+        struct Rusage {
+            user: Timeval,
+            system: Timeval,
+            counts: [i64; 14],
+        }
+        extern "C" {
+            fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+        }
+        const RUSAGE_THREAD: i32 = 1;
+        // SAFETY: getrusage only writes the struct it is given, laid out as bionic's
+        let mut usage: Rusage = unsafe { std::mem::zeroed() };
+        if unsafe { getrusage(RUSAGE_THREAD, &mut usage) } != 0 {
+            return Self::default();
+        }
+        let time = |t: &Timeval| Duration::from_micros((t.seconds * 1_000_000 + t.micros).max(0) as u64);
+        // counts: maxrss ixrss idrss isrss minflt majflt nswap inblock oublock msgsnd msgrcv nsignals nvcsw nivcsw
+        Self {
+            cpu: time(&usage.user) + time(&usage.system),
+            minor_faults: usage.counts[4],
+            major_faults: usage.counts[5],
+            voluntary: usage.counts[12],
+            involuntary: usage.counts[13],
+        }
+    }
+
+    fn since(self, before: Self) -> Self {
+        Self {
+            cpu: self.cpu.saturating_sub(before.cpu),
+            voluntary: self.voluntary - before.voluntary,
+            involuntary: self.involuntary - before.involuntary,
+            minor_faults: self.minor_faults - before.minor_faults,
+            major_faults: self.major_faults - before.major_faults,
+        }
+    }
 }

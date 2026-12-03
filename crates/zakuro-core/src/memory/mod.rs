@@ -3,7 +3,7 @@
 pub mod config;
 pub mod physical;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use zakuro_common::memory_map::*;
 use zakuro_common::VAddr;
@@ -100,6 +100,10 @@ pub struct Memory {
     /// while a loop is watched for changing nothing, what each byte the CPU
     /// wrote held before its first write, see crate::idle.
     write_log: Option<Box<WriteLog>>,
+    /// the last log, emptied, whose room the next one reuses: a watch starts
+    /// every few thousand interpreted steps, and a log grown again each time
+    /// rehashes all the way up.
+    spare_log: Option<Box<WriteLog>>,
 
     /// physical pages something keeps a copy of, the textures the GPU
     /// decoded, by page number, each with the watch it has been watched
@@ -114,7 +118,7 @@ pub struct Memory {
 /// what the CPU's writes wrote over, byte by byte.
 #[derive(Default)]
 struct WriteLog {
-    old: HashMap<VAddr, u8>,
+    old: zakuro_common::hash::IntMap<VAddr, u8>,
     /// it wrote more than is kept, too much for a loop that polls.
     overflowed: bool,
     /// every write kept, however many, so that all can be undone, for a
@@ -228,6 +232,7 @@ impl Memory {
             faults: BTreeMap::new(),
             faulted: 0,
             write_log: None,
+            spare_log: None,
             watched: zakuro_common::hash::IntMap::default(),
             watches: 0,
         }
@@ -298,17 +303,28 @@ impl Memory {
     /// starts noting what the CPU's writes write over, forgetting what was
     /// noted before.
     pub(crate) fn log_writes(&mut self) {
-        self.write_log = Some(Box::default());
+        self.start_log(false);
     }
 
     pub(crate) fn stop_logging_writes(&mut self) {
-        self.write_log = None;
+        if let Some(log) = self.write_log.take() {
+            self.spare_log = Some(log);
+        }
+    }
+
+    /// a new log in the room of the last one, which goes.
+    fn start_log(&mut self, all: bool) {
+        let mut log = self.write_log.take().or_else(|| self.spare_log.take()).unwrap_or_default();
+        log.old.clear();
+        log.overflowed = false;
+        log.all = all;
+        self.write_log = Some(log);
     }
 
     /// starts noting what every write of the CPU writes over, however many,
     /// forgetting what was noted before, see undo_writes.
     pub(crate) fn log_all_writes(&mut self) {
-        self.write_log = Some(Box::new(WriteLog { all: true, ..WriteLog::default() }));
+        self.start_log(true);
     }
 
     /// whether the CPU's writes are being noted, for a watched loop or a
@@ -324,6 +340,7 @@ impl Memory {
         for (&addr, &old) in &log.old {
             self.write_bytes(addr, &[old]);
         }
+        self.spare_log = Some(log);
         self.log_all_writes();
     }
 
