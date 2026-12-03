@@ -1036,6 +1036,26 @@ impl Handed {
         let (shared, work) = (self.seen.clone(), self.job.clone());
         rayon::spawn(move || work.run(&shared));
     }
+
+    /// whether a thread of the pool is doing the work now.
+    fn running(&self) -> bool {
+        matches!(*self.job.state.lock().unwrap(), Work::Running)
+    }
+}
+
+/// while a thread of the pool still does the work of the draw the real walk
+/// reached, the walk does the work of the draws after it that no thread
+/// started yet, nearest first, instead of waiting: it would do most of them
+/// itself on reaching them. Echoes' battle at 3x: the real walk waited on
+/// about 3 draws a frame, 1 ms in all, while the pool's threads were busy a
+/// quarter of the time.
+pub(crate) fn help<'a>(handed: &Handed, after: impl Iterator<Item = &'a Handed>) {
+    for next in after {
+        if !handed.running() {
+            return;
+        }
+        next.job.run(&next.seen);
+    }
 }
 
 /// what the walk ahead read of a draw's vertices: the shader inputs of

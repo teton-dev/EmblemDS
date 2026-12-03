@@ -1368,6 +1368,9 @@ impl Gpu {
         });
         self.prepare_shaders();
         let handed = self.ahead.pop_front().flatten();
+        if let Some(handed) = &handed {
+            raster::help(handed, self.ahead.iter().flatten());
+        }
         // frame interpolation draws it again in between, where it moved
         let geometry = self.internal[REG_GEOSTAGE_CONFIG] & 0x3 == 2;
         let twins = self.resources.twins();
