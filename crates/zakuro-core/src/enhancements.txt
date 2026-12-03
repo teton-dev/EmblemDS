@@ -238,7 +238,7 @@ No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its ba
 0019A998 E3A01000
 0019A9F4 E3A01001
 0019AF30 EA0E3072
-Combat 60 fps | rev0 | Awakening-Port | Battles, and the swirls into and out of them, run at 60 fps, at the speed they always had. A battle asks for 2 vblanks a frame (30 fps); it gets 1, with a frame taking 2 when it runs late, counting for both. The battle's characters already move by the time that passed, and the swirl's clock, the zoom and the fade of its trail and of a special attack's, and a battle sequence's waits are made to keep their time too. A few things counting frames still run a little shorter, about a third of a second over a battle
+Combat 60 fps | rev0 | Awakening-Port | Battles, and the swirls into and out of them, run at 60 fps, at the speed they always had. A battle asks for 2 vblanks a frame (30 fps); it gets 1, with a frame taking 2 when it runs late, counting for both. The battle's characters already move by the time that passed, and the swirl's clock, the zoom and the fade of its trail and of a special attack's, and a battle sequence's waits are made to keep their time too. Some things still count frames and run shorter at 60: a special attack's trail lasts two thirds as long, and a battle reaches its swirl out about 1.5 s sooner than at 30 fps. Between 30 and 60 fps they speed up with the frame rate, about 1.5 times as fast at 45
 # the code at 0x527200, its source; assembled with the NDK's clang (--target=armv6k-none-eabi
 # -mfloat-abi=hard -mfpu=vfpv2) and ld.lld -Ttext=0x527200 --defsym=swirl_clock_back=0x1E2DB0
 # --defsym=wait_back=0x321AB8. the frame pacing is at 0x5C84C0 (+0x10 the fewest vblanks a
