@@ -68,16 +68,17 @@ const TONED: [(u64, &str, &str, zakuro_gpu::ToneCopy); 2] = [
         "No glow",
         // Fire Emblem Awakening's scene, 256x416 RGBA8, into its glow's buffer
         // the lift, then 133% brightness, 102% contrast and 110% more saturation, chosen by eye
-        zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1838_0000, size: 0x6_8000, lift: 1.0, gain: 1.33, contrast: 1.02, saturation: 1.375 },
+        zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1838_0000, size: 0x6_8000, lift: 1.0, gain: 1.33, contrast: 1.02, saturation: 1.375, bloom: 0.0, threshold: 0.0 },
     ),
     (
         0x0004_0000_001B_4000,
         "rev0",
         "No glow",
         // Fire Emblem Echoes' battle scene, 256x400 RGBA8, copied onto itself where the bloom
-        // was left out (enhancements.txt). the values fitted to the bloom's own picture over
-        // 17 steady battle frames: its mean colour, its chroma and its brightness percentiles
-        zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1800_0000, size: 0x6_4000, lift: 0.15, gain: 1.25, contrast: 1.08, saturation: 0.93 },
+        // was left out, on every frame (enhancements.txt). a bloom of its brighter parts and a
+        // lift fitted to the game's own glow over 16 steady battle frames (mean colour, chroma,
+        // brightness percentiles and edges: bloom 1.3), then the bloom taken to 1.0, softer
+        zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1800_0000, size: 0x6_4000, lift: 0.3, gain: 1.0, contrast: 1.0, saturation: 1.1, bloom: 1.0, threshold: 0.4 },
     ),
 ];
 
@@ -230,7 +231,9 @@ mod tests {
         let branch = plain.lines.last().unwrap();
         assert_eq!(branch, "0019AF30 EA0E3072");
         assert_eq!(0x0019_AF30 + 8 + 4 * (0xEA0E_3072u32 & 0x00FF_FFFF), 0x0052_7100);
-        assert!(plain.lines[..plain.lines.len() - 1].iter().all(|line| line.starts_with("00527")));
+        // the cave, then the composite's glow term taken out (0x19A998, 0x19A9F4)
+        assert!(plain.lines[..plain.lines.len() - 3].iter().all(|line| line.starts_with("00527")));
+        assert_eq!(&plain.lines[plain.lines.len() - 3..plain.lines.len() - 1], ["0019A998 E3A01000", "0019A9F4 E3A01001"]);
         let found = tones(id, "rev0");
         assert_eq!((found.len(), found[0].0.as_str(), found[0].1.input, found[0].1.output, found[0].1.size), (1, "No glow", 0x1800_0000, 0x1800_0000, 0x6_4000));
     }

@@ -179,20 +179,12 @@ Combat 60 fps (original speed) | rev0 | Awakening-Port | As Combat 60 fps (faste
 002FB018 3F000000
 
 = 00040000001B4000 Fire Emblem Echoes: Shadows of Valentia (USA)
-No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its battles' 3D, a haze meant for the console's small screen. Its pass shrinks the scene three times and blurs it, which on this hardware means reading the picture back from the GPU several times a frame. The swirls into and out of a battle and the flash of a special attack still draw with the game's own pass; the rest of the time the GPU brightens and saturates the scene instead, after the 3D and before the battle's 2D, by a curve that lifts it about as much without spreading light around anything
+No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its battles' 3D, a haze meant for the console's small screen, on every frame, the swirls into and out of a battle and a special attack's flash too. Its pass shrinks the scene three times and blurs it, which on this hardware means reading the picture back from the GPU several times a frame. In its place the GPU lays a light bloom of its own over the scene, after the 3D and before the battle's 2D, softer than the game's. The swirls and the trail a special attack leaves still draw with the game's own pass, its glow taken out of the picture
 # the code at 0x527100 (the zeros after the text), its source; assembled with the NDK's clang
 # (--target=armv6k-none-eabi) and ld.lld -Ttext=0x527100, the game's functions by --defsym:
-#   cave:   ldr r12, =0x5F0D9C        @ the glow's state
-#           ldrb r1, [r12, #9]         @ the swirls' and the flash's blend
-#           ldrb r2, [r12, #10]        @ a timer set around them
-#           orr r1, r1, r2
-#           ldrb r2, [r12, #0x14]      @ the radial path
-#           orrs r1, r1, r2
-#           beq steady
-#           push {r4-r11, lr}          @ the pass's own first instruction, then the pass
-#           b 0x19AF34
-#   steady: push {r4, lr}
+#   cave:   push {r4, lr}
 #           sub sp, sp, #16
+#           mov r4, r0                 @ the pass's own argument
 #           bl 0x113684                @ ends the draw buffer, the scene's draws first
 #           bl 0x10B370                @ the scene's color buffer
 #           mov r3, r0
@@ -202,29 +194,47 @@ No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its ba
 #           str r2, [sp, #4]
 #           str r1, [sp, #8]
 #           bl 0x4EAFDC                @ texture copy (input, width, gap, output; width, gap, size)
+#           mov r0, r4
 #           add sp, sp, #16
-#           pop {r4, pc}
-00527100 E59FC050
-00527104 E5DC1009
-00527108 E5DC200A
-0052710C E1811002
-00527110 E5DC2014
-00527114 E1911002
-00527118 0A000001
-0052711C E92D4FF0
-00527120 EAF1CF83
-00527124 E92D4010
-00527128 E24DD010
-0052712C EBEFB154
-00527130 EBEF908E
-00527134 E1A03000
-00527138 E3A01919
-0052713C E3A02000
-00527140 E58D1000
-00527144 E58D2004
-00527148 E58D1008
-0052714C EBFF0FA2
-00527150 E28DD010
-00527154 E8BD8010
-00527158 005F0D9C
+#           pop {r4, lr}
+#           ldr r12, =0x5F0D9C        @ the glow's state
+#           ldrb r1, [r12, #9]         @ the swirls' and the trail's blend
+#           ldrb r2, [r12, #10]        @ a timer set around them
+#           orr r1, r1, r2
+#           ldrb r2, [r12, #0x14]      @ the radial path
+#           orrs r1, r1, r2
+#           bxeq lr                    @ no effect: the pass is left out
+#           push {r4-r11, lr}          @ the pass's own first instruction, then the pass
+#           b 0x19AF34
+# the copy of the scene onto itself marks where the GPU lays its bloom. the pass's composite
+# (0x19A918) adds the glow, its texture 1, as tex1.a * k + tex1.a (combiner stage 0, k its
+# state's +0x12) times tex1 onto the scene (stage 1): stage 0 multiplies by k = 0 instead,
+# which leaves the scene, then the colour matrix and the trail as the game draws them
+00527100 E92D4010
+00527104 E24DD010
+00527108 E1A04000
+0052710C EBEFB15C
+00527110 EBEF9096
+00527114 E1A03000
+00527118 E3A01919
+0052711C E3A02000
+00527120 E58D1000
+00527124 E58D2004
+00527128 E58D1008
+0052712C EBFF0FAA
+00527130 E1A00004
+00527134 E28DD010
+00527138 E8BD4010
+0052713C E59FC01C
+00527140 E5DC1009
+00527144 E5DC200A
+00527148 E1811002
+0052714C E5DC2014
+00527150 E1911002
+00527154 012FFF1E
+00527158 E92D4FF0
+0052715C EAF1CF74
+00527160 005F0D9C
+0019A998 E3A01000
+0019A9F4 E3A01001
 0019AF30 EA0E3072

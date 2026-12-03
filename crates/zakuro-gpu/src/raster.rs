@@ -5427,6 +5427,55 @@ mod tests {
         }
     }
 
+    /// the tone's bloom spreads a bright spot's light onto the dark around it at any scale,
+    /// and without a bloom the tone leaves a black pixel black.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_bloom_spreads_a_bright_spot_and_no_bloom_keeps_black_black() {
+        const SIZE: u32 = 32 * 32 * 4;
+        for (scale, bloom) in [(1, 0.0), (1, 1.0), (4, 1.0)] {
+            let Ok(mut hardware) = hardware::Hardware::new() else { return };
+            assert_eq!(hardware.set_scale(scale), scale);
+            let mut registers = target_registers();
+            registers[REG_VIEWPORT_WIDTH] = float24(16.0);
+            registers[REG_VIEWPORT_HEIGHT] = float24(16.0);
+            registers[REG_FRAMEBUFFER_DIMENSIONS] = 32 | (31 << 12) | 1 << 24;
+            let mut memory = ConsoleMemory::default();
+            let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+            rasterize_shaded(&registers, &mut memory, &mut resources, &cover(-0.5, [0.0, 0.0, 0.0, 1.0]));
+            // a white spot of about 4x4 pixels in the middle
+            let spot: Vec<Vertex> = [[-0.125, -0.125], [0.375, -0.125], [-0.125, 0.375]]
+                .into_iter()
+                .zip(cover(-0.6, [1.0; 4]))
+                .map(|([x, y], mut v)| {
+                    v.clip[0] = x;
+                    v.clip[1] = y;
+                    v
+                })
+                .collect();
+            rasterize_shaded(&registers, &mut memory, &mut resources, &spot);
+            let lit = |memory: &mut ConsoleMemory| {
+                let mut pixels = vec![0u8; SIZE as usize];
+                memory.read(COLOR, &mut pixels);
+                // RGBA8 in memory goes alpha, blue, green, red
+                pixels.chunks(4).filter(|p| p[1..].iter().any(|&c| c > 0)).count()
+            };
+            let hardware = resources.hardware.as_mut().unwrap();
+            hardware.flush(&mut memory).unwrap();
+            let before = lit(&mut memory);
+            assert!((4..32).contains(&before), "the spot drawn, {before} pixels");
+            let tone = crate::ToneCopy { input: COLOR, output: COLOR, size: SIZE, lift: 0.0, gain: 1.0, contrast: 1.0, saturation: 1.0, bloom, threshold: 0.4 };
+            assert!(hardware.tone(&mut memory, COLOR, SIZE, &tone).unwrap());
+            hardware.flush(&mut memory).unwrap();
+            let after = lit(&mut memory);
+            if bloom > 0.0 {
+                assert!(after > before + 16, "scale {scale}: light spread from {before} to {after} pixels");
+            } else {
+                assert_eq!(after, before, "the black around the spot stays black");
+            }
+        }
+    }
+
     /// B05: a transfer's output nobody reads stops being copied for the host after a few
     /// frames, and memory still gets the newest picture when something does read it.
     #[cfg(feature = "vulkan")]

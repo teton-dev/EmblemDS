@@ -214,6 +214,11 @@ pub struct ToneCopy {
     pub gain: f32,
     pub contrast: f32,
     pub saturation: f32,
+    /// how much of a light bloom drawn from the scene's brighter parts is added back over it
+    /// before the tone, 0 for none, and the brightness below which nothing glows, 0 to 1.
+    /// see tone.comp.
+    pub bloom: f32,
+    pub threshold: f32,
 }
 
 pub struct Gpu {

@@ -2304,6 +2304,9 @@ pub struct Hardware {
     held: Vec<Held>,
     /// the images a held buffer is read or written through at another width, by size.
     held_images: Vec<((u32, u32), Image)>,
+    /// the tone's glow and spread images, a quarter of the scene's size at 1x either way,
+    /// with that size, see tone.comp.
+    tone_images: Option<((u32, u32), [Image; 2])>,
     /// draws waiting to go into twins, after the rendering they follow ends,
     /// so that each run of draws into the same buffers renders into their
     /// twins once rather than once a draw.
@@ -2568,6 +2571,7 @@ impl Hardware {
                 squeezed: Vec::new(),
                 held: Vec::new(),
                 held_images: Vec::new(),
+                tone_images: None,
                 twin_draws: Vec::new(),
                 twin_copies: QuickMap::default(),
                 twinned_inputs: None,
@@ -7036,9 +7040,9 @@ impl Hardware {
         Ok(())
     }
 
-    /// brightens and saturates the color buffer the GPU holds at addr, size bytes of it, in
-    /// place, see tone.comp: a title's 3D scene, where it would have laid its glow over it.
-    /// false when the GPU holds no such buffer.
+    /// lays a light bloom over the color buffer the GPU holds at addr, size bytes of it, and
+    /// brightens and saturates it, in place, see tone.comp: a title's 3D scene, where it would
+    /// have laid its glow over it. false when the GPU holds no such buffer.
     pub(crate) fn tone<M: GpuMemory>(&mut self, memory: &mut M, addr: u32, size: u32, tone: &crate::ToneCopy) -> Result<bool, String> {
         let kind = Kind::Color(ColorFormat::Rgba8);
         let found = self.surfaces.iter().position(|s| !s.retired && s.tiled && s.addr == addr && s.size() == size && s.kind == kind);
@@ -7049,30 +7053,51 @@ impl Hardware {
             return Ok(false);
         }
         if self.tone.is_none() {
-            self.tone = Some(self.compute(TONE_SPIRV, &[vk::DescriptorType::STORAGE_IMAGE], 6 * 4)?);
+            self.tone = Some(self.compute(TONE_SPIRV, &[vk::DescriptorType::STORAGE_IMAGE; 3], 11 * 4)?);
         }
         let (layout, pipeline) = self.tone.as_ref().map(|compute| (compute.layout, compute.pipeline)).expect("made above");
         self.mark(Work::Transfer, false);
         self.end_rendering();
-        self.barrier();
-        let size = (width * self.scale, height * self.scale);
-        let info = [vk::DescriptorImageInfo::default().image_view(self.surfaces[index].image.view).image_layout(vk::ImageLayout::GENERAL)];
-        let writes = [vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&info)];
-        let mut bytes = Vec::with_capacity(24);
-        bytes.extend((size.0 as i32).to_le_bytes());
-        bytes.extend((size.1 as i32).to_le_bytes());
-        for value in [tone.lift, tone.gain, tone.contrast, tone.saturation] {
-            bytes.extend(value.to_le_bytes());
+        // the bloom's images, a quarter of the scene at 1x whatever the scale, so the bloom
+        // costs the same at any scale. made once for the size and kept
+        let small = (width.div_ceil(4), height.div_ceil(4));
+        if self.tone_images.as_ref().is_none_or(|(made, _)| *made != small) {
+            for image in self.tone_images.take().iter().flat_map(|(_, images)| images) {
+                self.destroy_image(image);
+            }
+            let make = || self.image(small.0, small.1, vk::Format::R16G16B16A16_SFLOAT, vk::ImageUsageFlags::STORAGE, vk::ImageAspectFlags::COLOR);
+            self.tone_images = Some((small, [make()?, make()?]));
         }
-        // SAFETY: recording, outside rendering, on an image in the general layout made for
-        // storage
-        unsafe {
-            self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
-            compute_pushed(&mut self.pushed);
-            self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
-            self.unfenced = true;
-            self.device.cmd_dispatch(self.commands, size.0.div_ceil(8), size.1.div_ceil(8), 1);
+        let views = self.tone_images.as_ref().map(|(_, [glow, spread])| (glow.view, spread.view)).expect("made above");
+        let size = (width * self.scale, height * self.scale);
+        let infos = [self.surfaces[index].image.view, views.0, views.1].map(|view| [vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL)]);
+        let writes: Vec<_> = infos
+            .iter()
+            .enumerate()
+            .map(|(binding, info)| vk::WriteDescriptorSet::default().dst_binding(binding as u32).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(info))
+            .collect();
+        // without a bloom only the last stage, the tone, runs
+        let stages = if tone.bloom > 0.0 { 0..4 } else { 3..4 };
+        for stage in stages {
+            let mut bytes = Vec::with_capacity(44);
+            for value in [size.0, size.1, small.0, small.1, stage] {
+                bytes.extend((value as i32).to_le_bytes());
+            }
+            for value in [tone.lift, tone.gain, tone.contrast, tone.saturation, tone.bloom, tone.threshold] {
+                bytes.extend(value.to_le_bytes());
+            }
+            let groups = if stage == 3 { size } else { small };
+            self.barrier();
+            // SAFETY: recording, outside rendering, on images in the general layout made for
+            // storage, each stage after a barrier on what the last wrote
+            unsafe {
+                self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
+                self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
+                compute_pushed(&mut self.pushed);
+                self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
+                self.unfenced = true;
+                self.device.cmd_dispatch(self.commands, groups.0.div_ceil(8), groups.1.div_ceil(8), 1);
+            }
         }
         self.surfaces[index].changed();
         self.surfaces[index].guard_writes(memory);
@@ -7955,6 +7980,9 @@ impl Drop for Hardware {
                 self.destroy_image(&held.image);
             }
             for (_, image) in &self.held_images {
+                self.destroy_image(image);
+            }
+            for image in self.tone_images.iter().flat_map(|(_, images)| images) {
                 self.destroy_image(image);
             }
             for (buffer, _) in &self.movie_staging {
