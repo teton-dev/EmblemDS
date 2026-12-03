@@ -68,7 +68,7 @@ const TONED: [(u64, &str, &str, zakuro_gpu::ToneCopy); 2] = [
         "No glow",
         // Fire Emblem Awakening's scene, 256x416 RGBA8, into its glow's buffer
         // the lift, then 133% brightness, 102% contrast and 110% more saturation, chosen by eye
-        zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1838_0000, size: 0x6_8000, lift: 1.0, gain: 1.33, contrast: 1.02, saturation: 1.375, bloom: 0.0, threshold: 0.0 },
+        zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1838_0000, size: 0x6_8000, lift: 1.0, gain: 1.33, contrast: 1.02, saturation: 1.375, bloom: 0.0, threshold: 0.0, faded: false },
     ),
     (
         0x0004_0000_001B_4000,
@@ -77,8 +77,9 @@ const TONED: [(u64, &str, &str, zakuro_gpu::ToneCopy); 2] = [
         // Fire Emblem Echoes' battle scene, 256x400 RGBA8, copied onto itself where the bloom
         // was left out, on every frame (enhancements.txt). a bloom of its brighter parts and a
         // lift fitted to the game's own glow over 16 steady battle frames (mean colour, chroma,
-        // brightness percentiles and edges: bloom 1.3), then the bloom taken to 1.0, softer
-        zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1800_0000, size: 0x6_4000, lift: 0.3, gain: 1.0, contrast: 1.0, saturation: 1.1, bloom: 1.0, threshold: 0.4 },
+        // brightness percentiles and edges: bloom 1.3), then the bloom taken to 1.0, softer.
+        // faded: through the swirls the copy's line width says how much of it to lay
+        zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1800_0000, size: 0x6_4000, lift: 0.3, gain: 1.0, contrast: 1.0, saturation: 1.1, bloom: 1.0, threshold: 0.4, faded: true },
     ),
 ];
 
@@ -238,6 +239,13 @@ mod tests {
         assert_eq!(&plain.lines[composites], ["0019A998 E3A01000", "0019A9F4 E3A01001", "0019ADF8 E3A01000", "0019AE58 E3A01001"]);
         let found = tones(id, "rev0");
         assert_eq!((found.len(), found[0].0.as_str(), found[0].1.input, found[0].1.output, found[0].1.size), (1, "No glow", 0x1800_0000, 0x1800_0000, 0x6_4000));
+        // the copy's line width carries the glow's strength through the swirls, up to the
+        // whole copy, 0x6400 units of 16 bytes: the cave's 0x6400 / 255^2 and its clamp
+        assert!(found[0].1.faded);
+        let units = plain.lines.iter().find(|line| line.starts_with("005271B0")).unwrap();
+        let units = f32::from_bits(u32::from_str_radix(&units[9..], 16).unwrap());
+        assert!((units * 255.0 * 255.0 - 0x6400 as f32).abs() < 0.5, "{units}");
+        assert!(plain.lines.contains(&"00527158 83A01B19".to_owned()), "movhi r1, #0x6400");
     }
 
     #[test]
