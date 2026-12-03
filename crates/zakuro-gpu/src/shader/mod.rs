@@ -42,9 +42,9 @@ pub const TEMP_START: Vec4 = [0.0, 0.0, 0.0, 1.0];
 /// shader state that persists between vertices.
 #[derive(Clone)]
 pub struct ShaderUnit {
-    pub program: Box<[u32; PROGRAM_SIZE]>,
-    pub descriptors: Box<[u32; DESCRIPTOR_SIZE]>,
-    pub float_uniforms: Box<[Vec4; FLOAT_UNIFORMS]>,
+    pub program: Shared<[u32; PROGRAM_SIZE]>,
+    pub descriptors: Shared<[u32; DESCRIPTOR_SIZE]>,
+    pub float_uniforms: Shared<[Vec4; FLOAT_UNIFORMS]>,
     pub int_uniforms: [[u8; 4]; 4],
     pub bool_uniforms: u16,
     pub entry_point: u32,
@@ -64,6 +64,32 @@ pub struct ShaderUnit {
     /// the runs of words the unit's fingerprint last went over, and their
     /// hashes.
     hashed: Option<Box<Hashed>>,
+}
+
+/// words of a shader unit that the copies taken for draws (for_draw) share
+/// until the unit writes them, which copies them then. the program alone is
+/// 16 KiB, and Echoes' battle hands about 90 draws a frame to other threads.
+#[derive(Clone)]
+pub struct Shared<T: Clone>(Arc<T>);
+
+impl<T: Clone> Shared<T> {
+    fn new(value: T) -> Self {
+        Shared(Arc::new(value))
+    }
+}
+
+impl<T: Clone> std::ops::Deref for Shared<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        Arc::make_mut(&mut self.0)
+    }
 }
 
 #[derive(Clone)]
@@ -97,9 +123,9 @@ impl Default for ShaderUnit {
 impl ShaderUnit {
     pub fn new() -> ShaderUnit {
         ShaderUnit {
-            program: Box::new([0; PROGRAM_SIZE]),
-            descriptors: Box::new([0; DESCRIPTOR_SIZE]),
-            float_uniforms: Box::new([ZERO; FLOAT_UNIFORMS]),
+            program: Shared::new([0; PROGRAM_SIZE]),
+            descriptors: Shared::new([0; DESCRIPTOR_SIZE]),
+            float_uniforms: Shared::new([ZERO; FLOAT_UNIFORMS]),
             int_uniforms: [[0; 4]; 4],
             bool_uniforms: 0,
             entry_point: 0,
@@ -355,7 +381,9 @@ impl ShaderUnit {
                 if wide { 32 } else { 24 },
             );
         }
-        if self.float_uniform_index < FLOAT_UNIFORMS {
+        // compared first: a write while a draw's copy shares the uniforms
+        // copies them, and titles upload many of them again unchanged
+        if self.float_uniforms.get(self.float_uniform_index).is_some_and(|now| now.map(f32::to_bits) != value.map(f32::to_bits)) {
             self.float_uniforms[self.float_uniform_index] = value;
         }
         self.float_uniform_index += 1;
