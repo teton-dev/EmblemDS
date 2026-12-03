@@ -742,9 +742,9 @@ pub fn run(unit: &ShaderUnit, state: &mut ShaderState) {
 }
 
 /// runs a geometry shader over many primitives' inputs, a batch of them
-/// at a time, giving each one's triangles in order, what running it on
-/// each would give.
-pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Vec<Vec<batch::Triangle>> {
+/// at a time, giving their triangles one primitive after another, what
+/// running it on each in turn would give.
+pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Vec<batch::Triangle> {
     let decoded;
     let program = match &unit.decoded {
         Some(program) => program.as_ref(),
@@ -754,20 +754,22 @@ pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) 
         }
     };
     let trace_nan = log::log_enabled!(target: "zakuro_gpu::shader::nan", log::Level::Trace);
-    let mut triangles = Vec::with_capacity(inputs.len());
+    // most primitives emit a quad or so
+    let mut triangles = Vec::with_capacity(inputs.len() * 2);
     let (mut blocks, mut forks) = (Vec::with_capacity(16), Vec::new());
     #[cfg(feature = "jit")]
     if let Some(compiled) = unit.decoded.as_ref().filter(|_| !trace_nan).and_then(|program| jit::compiled(unit, program)) {
-        let mut uniforms = None;
+        let mut fallback: Option<(batch::Uniforms, batch::Emitters)> = None;
         jit::run_geometry(&compiled, unit, program, inputs, &mut triangles, |inputs, triangles| {
-            let uniforms = uniforms.get_or_insert_with(|| batch::Uniforms::new(unit));
-            let mut emitters = batch::Emitters::new();
-            batch::run_geometry(unit, uniforms, program, inputs, &mut emitters, &mut blocks, &mut forks);
-            triangles.extend(emitters.triangles.into_iter().take(inputs.len()));
+            let (uniforms, emitters) = fallback.get_or_insert_with(|| (batch::Uniforms::new(unit), batch::Emitters::new()));
+            emitters.reset();
+            batch::run_geometry(unit, uniforms, program, inputs, emitters, &mut blocks, &mut forks);
+            emitters.take(inputs.len(), triangles);
         });
         return triangles;
     }
     let uniforms = batch::Uniforms::new(unit);
+    let mut emitters = batch::Emitters::new();
     for inputs in inputs.chunks(batch::LANES) {
         if trace_nan {
             for input in inputs {
@@ -775,13 +777,13 @@ pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) 
                 state.input = *input;
                 let mut emitter = Emitter::default();
                 execute(unit, program, &mut state, Some(&mut emitter));
-                triangles.push(emitter.triangles);
+                triangles.extend(emitter.triangles);
             }
             continue;
         }
-        let mut emitters = batch::Emitters::new();
+        emitters.reset();
         batch::run_geometry(unit, &uniforms, program, inputs, &mut emitters, &mut blocks, &mut forks);
-        triangles.extend(emitters.triangles.into_iter().take(inputs.len()));
+        emitters.take(inputs.len(), &mut triangles);
     }
     triangles
 }

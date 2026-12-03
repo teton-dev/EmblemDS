@@ -1286,39 +1286,37 @@ fn geometry_stage(
         invocations.push(map_inputs(registers, REG_GS_BLOCK, &pending[..per_invocation]));
         pending.clear();
     }
-    // many primitives go over threads, like many vertices do
-    let emitted: Vec<Vec<_>> = if invocations.len() < PARALLEL_VERTICES / 4 {
-        shader::run_geometry_many(unit, &invocations)
-    } else {
-        invocations.par_chunks(PARALLEL_CHUNK / 4).flat_map_iter(|chunk| shader::run_geometry_many(unit, chunk)).collect()
-    };
-
+    // many primitives go over threads, like many vertices do, each chunk's
+    // triangles made vertices where they were shaded
     let plan = VertexPlan::new(map, output_mask);
-    let mut vertices = Vec::new();
-    for (input, triangles) in invocations.iter().zip(&emitted) {
-        if vertices.is_empty() && log::log_enabled!(log::Level::Trace) {
-            let used_uniforms = unit.float_uniforms.iter().filter(|u| **u != shader::ZERO).count();
-            log::trace!(
-                "geometry shader: entry {} com mode 0x{:X}, {per_vertex} per vertex, \
-                 {per_invocation} per invocation, input map 0x{:08X}, output mask 0x{:X}, \
-                 {used_uniforms} non-zero uniforms, bools 0x{:X}, ints {:?}, inputs {:?}, \
-                 first output {:?}, {} triangles",
-                unit.entry_point,
-                registers[REG_VS_COM_MODE],
-                registers[REG_GS_BLOCK + SHADER_INPUT_MAP_LOW],
-                output_mask,
-                unit.bool_uniforms,
-                unit.int_uniforms,
-                &input[..per_invocation.min(4)],
-                triangles.first().map(|t| &t[0][..4]),
-                triangles.len(),
-            );
-        }
-        for triangle in triangles {
-            for outputs in triangle {
-                vertices.push(plan.vertex(outputs));
-            }
-        }
+    let shade = |chunk: &[[Vec4; shader::INPUT_REGISTERS]]| -> Vec<Vertex> {
+        let triangles = shader::run_geometry_many(unit, chunk);
+        let mut vertices = Vec::with_capacity(triangles.len() * 3);
+        vertices.extend(triangles.iter().flatten().map(|outputs| plan.vertex(outputs)));
+        vertices
+    };
+    let vertices: Vec<Vertex> = if invocations.len() < PARALLEL_VERTICES / 4 {
+        shade(&invocations)
+    } else {
+        invocations.par_chunks(PARALLEL_CHUNK / 4).flat_map_iter(shade).collect()
+    };
+    if log::log_enabled!(log::Level::Trace) {
+        let used_uniforms = unit.float_uniforms.iter().filter(|u| **u != shader::ZERO).count();
+        log::trace!(
+            "geometry shader: entry {} com mode 0x{:X}, {per_vertex} per vertex, \
+             {per_invocation} per invocation, input map 0x{:08X}, output mask 0x{:X}, \
+             {used_uniforms} non-zero uniforms, bools 0x{:X}, ints {:?}, first inputs {:?}, \
+             {} primitives, {} vertices",
+            unit.entry_point,
+            registers[REG_VS_COM_MODE],
+            registers[REG_GS_BLOCK + SHADER_INPUT_MAP_LOW],
+            output_mask,
+            unit.bool_uniforms,
+            unit.int_uniforms,
+            invocations.first().map(|input| &input[..per_invocation.min(4)]),
+            invocations.len(),
+            vertices.len(),
+        );
     }
     vertices
 }
@@ -1345,7 +1343,7 @@ fn fixed_geometry(registers: &[u32], unit: &ShaderUnit, map: &OutputMap, vertex_
         }
         if at >= end {
             at = start;
-            for triangle in shader::run_geometry_many(&unit, &[[shader::ZERO; shader::INPUT_REGISTERS]]).into_iter().flatten() {
+            for triangle in shader::run_geometry_many(&unit, &[[shader::ZERO; shader::INPUT_REGISTERS]]) {
                 vertices.extend(triangle.iter().map(|outputs| plan.vertex(outputs)));
             }
         }

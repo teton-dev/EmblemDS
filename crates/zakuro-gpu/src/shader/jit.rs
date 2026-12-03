@@ -157,6 +157,15 @@ impl Emitted {
             triangles: std::array::from_fn(|_| Vec::new()),
         }
     }
+
+    /// as new for the next batch, the triangle lists emptied and kept, so a
+    /// draw's batches allocate them once.
+    fn reset(&mut self) {
+        self.slot = [0; LANES];
+        self.completes = [false; LANES];
+        self.slots = [[[[0.0; 4]; OUTPUT_REGISTERS]; 3]; LANES];
+        self.triangles.iter_mut().for_each(Vec::clear);
+    }
 }
 
 // the operations too rare to be worth compiling, done the interpreter's way
@@ -501,27 +510,28 @@ pub(super) fn run_vertices(
 }
 
 /// runs the geometry shader over the primitives' inputs, LANES at a time,
-/// giving each one's triangles, the batches the program gives back going to
-/// fallback.
+/// their triangles onto the end of triangles in order, the batches the
+/// program gives back going to fallback.
 pub(super) fn run_geometry(
     compiled: &Compiled,
     unit: &ShaderUnit,
     program: &Program,
     inputs: &[[Vec4; INPUT_REGISTERS]],
-    triangles: &mut Vec<Vec<Triangle>>,
-    mut fallback: impl FnMut(&[[Vec4; INPUT_REGISTERS]], &mut Vec<Vec<Triangle>>),
+    triangles: &mut Vec<Triangle>,
+    mut fallback: impl FnMut(&[[Vec4; INPUT_REGISTERS]], &mut Vec<Triangle>),
 ) {
     let mut context = Context::new(unit);
+    let mut emitted = Emitted::new(program.outputs);
     let (mut runs, mut returned) = (0, 0);
     for inputs in inputs.chunks(LANES) {
         context.fill(program.inputs, inputs);
-        let mut emitted = Emitted::new(program.outputs);
+        emitted.reset();
         context.emitted = &mut emitted;
         runs += 1;
         let ran = compiled.run(&mut context);
         context.emitted = std::ptr::null_mut();
         if ran {
-            triangles.extend(emitted.triangles.into_iter().take(inputs.len()));
+            emitted.triangles[..inputs.len()].iter_mut().for_each(|lane| triangles.append(lane));
         } else {
             returned += 1;
             fallback(inputs, triangles);

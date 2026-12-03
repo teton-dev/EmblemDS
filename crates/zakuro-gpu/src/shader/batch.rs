@@ -83,6 +83,21 @@ impl Emitters {
             triangles: std::array::from_fn(|_| Vec::new()),
         }
     }
+
+    /// as new for the next batch, the triangle lists emptied and kept, so a
+    /// draw's batches allocate them once.
+    pub(super) fn reset(&mut self) {
+        self.slot = [0; LANES];
+        self.completes = [false; LANES];
+        self.slots = [[[[0.0; 4]; OUTPUT_REGISTERS]; 3]; LANES];
+        self.triangles.iter_mut().for_each(Vec::clear);
+    }
+
+    /// the triangles of the first lanes, one lane after another, moved onto
+    /// the end of triangles.
+    pub(super) fn take(&mut self, lanes: usize, triangles: &mut Vec<Triangle>) {
+        self.triangles[..lanes].iter_mut().for_each(|lane| triangles.append(lane));
+    }
 }
 
 /// shades up to LANES vertices, writing their output registers.
