@@ -874,11 +874,11 @@ enum Work {
 }
 
 impl Job {
-    /// does the work, unless another thread took it.
-    fn run(&self, seen: &Seen) {
+    /// does the work, unless another thread took it, and says whether it did.
+    fn run(&self, seen: &Seen) -> bool {
         let mut state = self.state.lock().unwrap();
         if !matches!(*state, Work::Waiting(_)) {
-            return;
+            return false;
         }
         let Work::Waiting(fetched) = std::mem::replace(&mut *state, Work::Running) else {
             unreachable!("work that was waiting")
@@ -887,7 +887,80 @@ impl Job {
         let prepared = prepare(seen, fetched);
         *self.state.lock().unwrap() = Work::Done(prepared);
         self.done.notify_all();
+        true
     }
+}
+
+/// work handed to the pool and not yet run by one of its threads, which
+/// take the heaviest first, then the earliest in the list.
+struct Queued {
+    weight: u64,
+    order: u64,
+    seen: Arc<Seen>,
+    job: Arc<Job>,
+}
+
+impl Queued {
+    fn key(&self) -> (u64, std::cmp::Reverse<u64>) {
+        (self.weight, std::cmp::Reverse(self.order))
+    }
+}
+
+impl PartialEq for Queued {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for Queued {}
+
+impl PartialOrd for Queued {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Queued {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+/// the work queued, and the order the next goes in at.
+static QUEUED: Mutex<(std::collections::BinaryHeap<Queued>, u64)> = Mutex::new((std::collections::BinaryHeap::new(), 0));
+
+/// the pool's threads running queued work, at most runners().
+static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// how many of the pool's threads run queued work at once: the pool's size.
+fn runners() -> usize {
+    rayon::current_num_threads()
+}
+
+/// on a thread of the pool: runs the work queued, the heaviest first, until
+/// there is none, skipping work the real walk took or dropped. a runner
+/// that goes on rather than one spawned for each piece of work: waking a
+/// sleeping thread for each cost the emulation thread a futex call a draw.
+fn run_queued() {
+    use std::sync::atomic::Ordering;
+    loop {
+        while let Some(next) = QUEUED.lock().ok().and_then(|mut queued| queued.0.pop()) {
+            next.job.run(&next.seen);
+        }
+        RUNNING.fetch_sub(1, Ordering::SeqCst);
+        // work queued after the queue looked empty, and before this runner
+        // stopped counting, would wait for the next start otherwise
+        let more = QUEUED.lock().is_ok_and(|queued| !queued.0.is_empty());
+        if !more || !claim_runner() {
+            return;
+        }
+    }
+}
+
+/// counts one more runner unless there are enough, and says whether it did.
+fn claim_runner() -> bool {
+    use std::sync::atomic::Ordering;
+    RUNNING.try_update(Ordering::SeqCst, Ordering::SeqCst, |running| (running < runners()).then_some(running + 1)).is_ok()
 }
 
 impl Handed {
@@ -1026,15 +1099,22 @@ impl Handed {
     /// about how long the work takes: its vertices, a geometry shader's
     /// several times over for the primitives it makes of them (Echoes'
     /// battle: about 980 primitives a frame making 15.9k vertices).
-    pub(crate) fn weight(&self) -> u64 {
+    fn weight(&self) -> u64 {
         let vertices = self.seen.registers[REG_VERTEX_COUNT] as u64;
         if self.seen.geometry_shader.is_some() { vertices * 8 } else { vertices }
     }
 
-    /// hands the work to the pool's threads.
+    /// hands the work to the pool's threads, as the walk ahead finds it:
+    /// they start on it at once, the heaviest queued first.
     pub(crate) fn start(&self) {
-        let (shared, work) = (self.seen.clone(), self.job.clone());
-        rayon::spawn(move || work.run(&shared));
+        if let Ok(mut queued) = QUEUED.lock() {
+            let order = queued.1;
+            queued.1 += 1;
+            queued.0.push(Queued { weight: self.weight(), order, seen: self.seen.clone(), job: self.job.clone() });
+        }
+        if claim_runner() {
+            rayon::spawn(run_queued);
+        }
     }
 
     /// whether a thread of the pool is doing the work now.
