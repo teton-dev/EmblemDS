@@ -12,15 +12,14 @@ import java.util.SortedSet;
  * (crates/zakuro-android/src/setup.rs, enum Game) recognises the same games; this adds what the picker and the menu
  * show and which of EmblemDS's own mods a game has.
  *
- * <p>A game's title ID is known once it is set up (setup reads it from the player's file). Fates Special Edition is
- * recognised by its product code until a dump confirms its title ID, so its entry has none: an installed game whose
- * ID matches no entry with an ID is that one.
+ * <p>Setup reads a game's title ID from the player's file and accepts only these IDs, so every installed title has an
+ * entry.
  */
 final class EmblemGames {
     private EmblemGames() { }
 
     static final class Entry {
-        /** The title ID, or null when it is only known from the player's file (Fates Special Edition). */
+        /** The title ID (16 uppercase hex digits). */
         final String id;
         final String name;
         /** The few words the picker writes under it before it is set up. */
@@ -37,7 +36,7 @@ final class EmblemGames {
 
     static final Entry AWAKENING = new Entry("00040000000A0500", "Fire Emblem Awakening", "US release", "CTR-P-AFEE", true);
     static final Entry ECHOES = new Entry("00040000001B4000", "Fire Emblem Echoes: Shadows of Valentia", "US release", "CTR-P-AJJE", false);
-    static final Entry FATES = new Entry(null, "Fire Emblem Fates", "Special Edition (US): all three paths", "CTR-P-BFZE", false);
+    static final Entry FATES = new Entry("0004000000179800", "Fire Emblem Fates", "Special Edition (US): all three paths", "CTR-P-BFZE", false);
     static final Entry[] ALL = {AWAKENING, ECHOES, FATES};
 
     /** Whether a title is Awakening (the only one with EmblemDS's own mods). */
@@ -46,11 +45,11 @@ final class EmblemGames {
     /** The installed games' title IDs. */
     static SortedSet<String> installed(Context c) { return GameImport.importedIds(c.getFilesDir()); }
 
-    /** The entry a title ID belongs to: the one with that ID, else (an installed title no entry names) Fates. */
+    /** The entry a title ID belongs to, or null for a title EmblemDS doesn't play. */
     static Entry entry(String id) {
         if (id == null) return null;
-        for (Entry e : ALL) if (id.equals(e.id)) return e;
-        return FATES;
+        for (Entry e : ALL) if (id.equalsIgnoreCase(e.id)) return e;
+        return null;
     }
 
     /** The installed title of an entry, or null when it isn't set up. */

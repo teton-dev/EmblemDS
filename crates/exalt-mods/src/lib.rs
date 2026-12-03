@@ -14,6 +14,11 @@ pub const EUR: u64 = 0x0004_0000_0009_F100;
 /// Fire Emblem Echoes: Shadows of Valentia, USA (CTR-P-AJJE)
 pub const ECHOES_USA: u64 = 0x0004_0000_001B_4000;
 
+/// Fire Emblem Fates, USA: Special Edition (CTR-P-BFZE, all three paths on one card) and
+/// Conquest (CTR-P-BFYE), both read from the player's dumps (2026-12-03).
+pub const FATES_SPECIAL_USA: u64 = 0x0004_0000_0017_9800;
+pub const FATES_CONQUEST_USA: u64 = 0x0004_0000_0017_9600;
+
 /// ExaltDS's game-code overrides for Awakening's USA release, compiled into title.so with the
 /// game's own code (3dsrecomp's overrides): Recall Fate in the battle map menu, the feet ground
 /// hook, and the SpotPass bonuses on by default.
@@ -50,11 +55,10 @@ mod tests {
         assert!(!awakening_layers(ECHOES_USA));
     }
 
-    /// Fates Special Edition's title ID is not confirmed yet (no dump): any title that isn't
-    /// Awakening USA, whatever its ID, gets no overrides and no layers.
+    /// Any title that isn't Awakening USA (Fates among them) gets no overrides and no layers.
     #[test]
     fn a_title_without_an_entry_gets_nothing_of_awakening() {
-        for id in [0x0004_0000_0017_9800, 0x0004_0000_0000_0000, u64::MAX] {
+        for id in [FATES_SPECIAL_USA, FATES_CONQUEST_USA, 0x0004_0000_0000_0000, u64::MAX] {
             assert!(overrides(id).is_empty());
             assert!(!awakening_layers(id));
         }

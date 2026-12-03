@@ -230,4 +230,25 @@ mod tests {
             std::fs::write(format!("{out}/banner{n}.bin"), picture(chosen.width, chosen.height, &decode(chosen).unwrap())).unwrap();
         }
     }
+
+    /// Reads real dumps as setup and the picker do: EMBLEM_DUMPS=path;path. Prints each title's
+    /// ID, product code, icon title and the banner picture the cart's label would use.
+    #[test]
+    #[ignore]
+    fn real_dumps() {
+        let Ok(roms) = std::env::var("EMBLEM_DUMPS") else { return };
+        for rom in roms.split(';') {
+            let title = zakuro_fs::Title::load(std::path::Path::new(rom)).unwrap();
+            let smdh = title.exefs_file("icon").and_then(zakuro_fs::smdh::Smdh::parse).expect("icon");
+            let cgfx = exalt_mods::lz::unpack(title.exefs_file("banner").and_then(cbmd_common).expect("banner")).unwrap();
+            let textures = cgfx_textures(&cgfx);
+            let chosen = splash(&textures).expect("a picture for the label");
+            assert!(decode(chosen).is_some());
+            eprintln!(
+                "{rom}: {:016X} {} \"{}\" ({}), label {} {}x{} format {}",
+                title.program_id(), title.ncch.product_code.trim_end_matches(' '), smdh.name, smdh.publisher,
+                chosen.name, chosen.width, chosen.height, chosen.format
+            );
+        }
+    }
 }

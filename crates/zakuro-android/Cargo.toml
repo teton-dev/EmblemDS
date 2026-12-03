@@ -19,6 +19,9 @@ lz4_flex = "0.14.0"
 [dev-dependencies]
 zakuro-gpu = { path = "../zakuro-gpu", default-features = false }
 zakuro-core = { path = "../zakuro-core" }
+# cart_art's real_dumps test reads dumps as setup and the picker do
+zakuro-fs = { path = "../zakuro-fs" }
+exalt-mods = { path = "../exalt-mods" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
