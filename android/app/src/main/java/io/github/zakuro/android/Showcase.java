@@ -23,6 +23,8 @@ import java.util.List;
  * while it shows them: the picker owns and releases them.
  */
 final class Showcase extends FrameLayout {
+    /** Shown.place for a game whose files are on internal storage (not shown as a fact). */
+    static final String INTERNAL = "Internal storage";
     /** What the showcase shows for a game. */
     static final class Shown {
         final EmblemGames.Entry game;
@@ -145,8 +147,9 @@ final class Showcase extends FrameLayout {
         facts.add(new String[]{next.product != null && !next.product.isEmpty() ? next.product : next.game.code, ""});
         if (next.id == null) facts.add(new String[]{"Not set up", ""});
         else {
-            facts.add(new String[]{next.failed ? "Stopped last time" : "Ready", "gold"});
-            if (next.place != null) facts.add(new String[]{next.place, ""});
+            // only what is worth a glance: trouble, and files away from internal storage
+            if (next.failed) facts.add(new String[]{"Stopped last time", "gold"});
+            if (next.place != null && !next.place.equals(INTERNAL)) facts.add(new String[]{next.place, "gold"});
             if (next.game.wide != null) facts.add(new String[]{"16:9", ""});
             if (next.game.combat.length > 0) facts.add(new String[]{"60 fps combat", ""});
             if (next.game.hdMovies) facts.add(new String[]{"HD movies", ""});
@@ -156,7 +159,7 @@ final class Showcase extends FrameLayout {
             p.rightMargin = dp(8);
             chips.addView(Glass.chip(getContext(), fact[0], !fact[1].isEmpty()), p);
         }
-        legend.setText(next.id == null ? "A  Set up      B  Close" : "A  Play      Y  Options      B  Close");
+        legend.setText((next.id == null ? "A  Set up" : "A  Play") + "      ◀ ▶  Game      B  Close");
     }
 
     /** Lets go of the pictures (the picker is about to release them). */

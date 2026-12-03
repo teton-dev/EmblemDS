@@ -298,20 +298,16 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     }
 
     /**
-     * Whether the main display (where the picker's window is) is the device's bottom screen. Android doesn't say where
-     * a screen sits, so the touchscreens decide: a device with exactly one (the Retroid Pocket Duo: its 1920x1080 main
-     * display is the bottom screen, the 1280x960 one above it has no touch) has it under the player's hands; a device
-     * whose screens both take touch (the AYN Thor) keeps the main display on top, as Android places it there.
+     * Devices whose main display (where Android puts the picker's window) is their bottom screen, by Build.MODEL. Android
+     * says nothing of where a screen sits, and both screens of these devices take touch, so it is known per device:
+     * the Retroid Pocket Duo's main display is its 1920x1080 bottom screen, the 1280x960 one above it the second. On
+     * any other device (the AYN Thor) the main display is the top screen.
      */
-    private boolean mainIsBottom() {
-        android.hardware.input.InputManager input = getSystemService(android.hardware.input.InputManager.class);
-        if (input == null) return false;
-        int touchscreens = 0;
-        for (int id : input.getInputDeviceIds()) {
-            android.view.InputDevice device = input.getInputDevice(id);
-            if (device != null && !device.isVirtual() && device.supportsSource(android.view.InputDevice.SOURCE_TOUCHSCREEN)) touchscreens++;
-        }
-        return touchscreens == 1;
+    private static final java.util.Set<String> MAIN_AT_BOTTOM = java.util.Collections.singleton("Retroid Pocket Duo");
+
+    /** Whether the main display is the device's bottom screen. */
+    private static boolean mainIsBottom() {
+        return MAIN_AT_BOTTOM.contains(android.os.Build.MODEL);
     }
 
     /** The second built-in panel: the lowest-numbered public display other than the main one (a TV added later is higher). */
@@ -447,7 +443,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         if (showcase != null) {
             Map<String, String> info = id == null ? null : details.get(id);
             GameStorage.Place place = id == null ? null : GameStorage.place(this, id);
-            String where = place == null ? null : place == GameStorage.Place.INTERNAL ? "Internal storage"
+            String where = place == null ? null : place == GameStorage.Place.INTERNAL ? Showcase.INTERNAL
                     : place == GameStorage.Place.CARD ? "On microSD card" : "microSD card not in";
             showcase.show(new Showcase.Shown(entry, id, backdrop, id == null ? null : logos.get(id),
                     info == null ? null : info.get("name"), info == null ? null : info.get("publisher"),
