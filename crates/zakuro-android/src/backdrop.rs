@@ -1,0 +1,484 @@
+//! The pictures EmblemDS's game picker shows on the top screen while a game is pointed at, read from the
+//! player's own game file when the game is set up: a backdrop (a painted scene or the world map, which the
+//! picker blurs behind its glass) and the game's title logo. Nothing of any game is shipped with the app; the
+//! picker keeps the results in its own files.
+//!
+//! The games keep these as textures in two containers: CTPK (Awakening's ui and chapter pictures) and BCH
+//! (Echoes' and Fates' ui materials). Each result is `w` and `h` as little endian u32, then w*h RGBA bytes,
+//! the format cart_art and Logo use.
+
+use crate::cart_art::Texture;
+
+fn u16_at(data: &[u8], at: usize) -> Option<u32> { Some(u16::from_le_bytes(data.get(at..at.checked_add(2)?)?.try_into().ok()?) as u32) }
+fn u32_at(data: &[u8], at: usize) -> Option<u32> { Some(u32::from_le_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?)) }
+
+/// The bytes the first mip level of a PICA format takes (the formats cart_art's decode knows).
+fn level_bytes(format: u32, width: u32, height: u32) -> Option<usize> {
+    let texels = width as usize * height as usize;
+    Some(match format {
+        0 => texels * 4,
+        1 => texels * 3,
+        2..=6 => texels * 2,
+        7..=9 => texels,
+        10..=12 => texels / 2,
+        13 => texels,
+        _ => return None,
+    })
+}
+
+fn plausible(width: u32, height: u32) -> bool {
+    width >= 8 && height >= 8 && width <= 1024 && height <= 1024 && width % 8 == 0 && height % 8 == 0
+}
+
+/// The textures of a CTPK (already unpacked): a 0x20 byte header, then a 0x20 byte entry per texture (its
+/// name's offset, size, data offset from the data start, PICA format, width and height as u16).
+pub fn ctpk_textures(ctpk: &[u8]) -> Vec<Texture<'_>> {
+    let mut found = Vec::new();
+    let _ = (|| -> Option<()> {
+        if ctpk.get(..4)? != b"CTPK" { return None; }
+        let count = u16_at(ctpk, 6)? as usize;
+        let data_start = u32_at(ctpk, 8)? as usize;
+        for index in 0..count.min(256) {
+            let entry = 0x20 + index * 0x20;
+            let name_at = u32_at(ctpk, entry)? as usize;
+            let name = ctpk.get(name_at..)?.split(|&b| b == 0).next().map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
+            let offset = data_start.checked_add(u32_at(ctpk, entry + 8)? as usize)?;
+            let format = u32_at(ctpk, entry + 12)?;
+            let (width, height) = (u16_at(ctpk, entry + 16)?, u16_at(ctpk, entry + 18)?);
+            if !plausible(width, height) { continue; }
+            let Some(size) = level_bytes(format, width, height) else { continue };
+            let Some(data) = ctpk.get(offset..offset.checked_add(size)?) else { continue };
+            found.push(Texture { name, width, height, format, data });
+        }
+        Some(())
+    })();
+    found
+}
+
+/// PICA registers of texture unit 0 that a BCH's texture commands set: the size (width << 16 | height), the
+/// data's address and the format.
+const TEXUNIT0_DIM: u32 = 0x82;
+const TEXUNIT0_ADDR: u32 = 0x85;
+const TEXUNIT0_TYPE: u32 = 0x8E;
+
+/// Relocation kinds (BCH version 0x21 and later) that make a GPU command's address point into the data
+/// section and into the extended data section, as Echoes' and Fates' files have them.
+const RELOCATE_TO_DATA: u32 = 0x25;
+const RELOCATE_TO_EXTENDED: u32 = 0x2A;
+
+/// The textures of a BCH (H3D, already unpacked; the layout of version 0x21 and later, which Echoes and Fates
+/// use). A BCH keeps each texture as the GPU commands that set it up. Before the file's relocation is
+/// applied, the address a command sets is the texture's offset in a data section; the relocation entry for
+/// that word says which (the data or the extended data). The commands are read rather than the texture
+/// records, which keeps the reader to the header and the relocation table. Names are not read.
+pub fn bch_textures(bch: &[u8]) -> Vec<Texture<'_>> {
+    let mut found = Vec::new();
+    let _ = (|| -> Option<()> {
+        if bch.get(..4)? != b"BCH\0" || *bch.get(4)? <= 0x20 { return None; }
+        let commands = u32_at(bch, 0x10)? as usize;
+        let (data, extended, relocation) = (u32_at(bch, 0x14)? as usize, u32_at(bch, 0x18)? as usize, u32_at(bch, 0x1C)? as usize);
+        let commands_len = u32_at(bch, 0x28)? as usize;
+        let (data_len, extended_len, relocation_len) = (u32_at(bch, 0x2C)? as usize, u32_at(bch, 0x30)? as usize, u32_at(bch, 0x34)? as usize);
+        let words = bch.get(commands..commands.checked_add(commands_len)?)?;
+        // the section each relocated command word points into, by its offset in the commands
+        let mut sections = std::collections::HashMap::new();
+        for at in (relocation..relocation.checked_add(relocation_len)?).step_by(4) {
+            let entry = u32_at(bch, at)?;
+            let base = match entry >> 25 {
+                RELOCATE_TO_DATA => (data, data_len),
+                RELOCATE_TO_EXTENDED => (extended, extended_len),
+                _ => continue,
+            };
+            sections.insert(((entry & 0x1FF_FFFF) << 2) as usize, base);
+        }
+        let mut address_at = 0;
+        let mut state: (Option<u32>, Option<u32>, Option<u32>) = (None, None, None);
+        let mut at = 0;
+        while at + 8 <= words.len() {
+            let param = u32_at(words, at)?;
+            let header = u32_at(words, at + 4)?;
+            let register = header & 0xFFFF;
+            let extra = ((header >> 20) & 0x7FF) as usize;
+            let consecutive = header >> 31 != 0;
+            let mut set = |register: u32, value: u32, offset: usize| match register {
+                TEXUNIT0_DIM => state.0 = Some(value),
+                TEXUNIT0_ADDR => { state.1 = Some(value); address_at = offset; }
+                TEXUNIT0_TYPE => state.2 = Some(value),
+                _ => {}
+            };
+            set(register, param, at);
+            for n in 0..extra {
+                let offset = at + 8 + n * 4;
+                set(if consecutive { register + 1 + n as u32 } else { register }, u32_at(words, offset)?, offset);
+            }
+            at += 8 + extra * 4;
+            at = (at + 7) & !7;
+            if let (Some(dim), Some(address), Some(format)) = state {
+                state = (None, None, None);
+                let (width, height) = (dim >> 16, dim & 0xFFFF);
+                let Some(&(base, len)) = sections.get(&address_at) else { continue };
+                if !plausible(width, height) { continue; }
+                let Some(size) = level_bytes(format, width, height) else { continue };
+                let start = address as usize;
+                if start.checked_add(size).is_none_or(|end| end > len) { continue; }
+                let Some(pixels) = bch.get(base + start..base + start + size) else { continue };
+                if !found.iter().any(|t: &Texture| t.data.as_ptr() == pixels.as_ptr()) {
+                    found.push(Texture { name: format!("{address:x}"), width, height, format, data: pixels });
+                }
+            }
+        }
+        Some(())
+    })();
+    found
+}
+
+/// A decoded picture: width, height, RGBA rows top first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Picture {
+    fn of(texture: &Texture) -> Option<Picture> {
+        Some(Picture { width: texture.width, height: texture.height, rgba: crate::cart_art::decode(texture)? })
+    }
+
+    /// The `w` x `h` rectangle at the top left (a top screen picture is 400x240 in a 512x256 texture).
+    fn crop(&self, w: u32, h: u32) -> Picture {
+        let (w, h) = (w.min(self.width), h.min(self.height));
+        let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+        for y in 0..h as usize {
+            let row = y * self.width as usize * 4;
+            rgba.extend_from_slice(&self.rgba[row..row + w as usize * 4]);
+        }
+        Picture { width: w, height: h, rgba }
+    }
+
+    /// Cut to what is drawn (alpha at least VISIBLE), or None when nothing is.
+    fn trim(&self) -> Option<Picture> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+        for y in 0..h {
+            for x in 0..w {
+                if self.rgba[(y * w + x) * 4 + 3] >= VISIBLE { x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x + 1); y1 = y1.max(y + 1); }
+            }
+        }
+        if x1 <= x0 { return None; }
+        let mut rgba = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+        for y in y0..y1 { rgba.extend_from_slice(&self.rgba[(y * w + x0) * 4..(y * w + x1) * 4]); }
+        Some(Picture { width: (x1 - x0) as u32, height: (y1 - y0) as u32, rgba })
+    }
+
+    /// Dark lettering on a light ground (Fates' logo, kept as luminance) as white lettering with the ink as
+    /// its alpha, so it reads on the dark glass.
+    fn ink_to_alpha(mut self) -> Picture {
+        for p in self.rgba.chunks_exact_mut(4) {
+            let lum = (p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000;
+            p.copy_from_slice(&[255, 255, 255, 255 - lum as u8]);
+        }
+        self
+    }
+
+    /// The picture at half its size and blurred (three passes of a box blur, about a Gaussian), for the
+    /// backdrop behind the picker's glass. Done once, here, so the picker never blurs while it draws.
+    pub fn blurred(&self, radius: usize) -> Picture {
+        let (w, h) = ((self.width / 2).max(1) as usize, (self.height / 2).max(1) as usize);
+        let src_w = self.width as usize;
+        let mut pixels = vec![[0u32; 4]; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = [0u32; 4];
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let at = ((2 * y + dy).min(self.height as usize - 1) * src_w + (2 * x + dx).min(src_w - 1)) * 4;
+                    for c in 0..4 { sum[c] += self.rgba[at + c] as u32; }
+                }
+                pixels[y * w + x] = sum.map(|s| s / 4);
+            }
+        }
+        for _ in 0..3 {
+            pixels = box_pass(&pixels, w, h, radius, true);
+            pixels = box_pass(&pixels, w, h, radius, false);
+        }
+        Picture { width: w as u32, height: h as u32, rgba: pixels.iter().flat_map(|p| p.map(|c| c as u8)).collect() }
+    }
+
+    /// `w`, `h`, then the RGBA bytes: what the picker reads.
+    pub fn bytes(&self) -> Vec<u8> { crate::cart_art::picture(self.width, self.height, &self.rgba) }
+}
+
+/// One pass of a box blur along rows (across) or columns, the edges held.
+fn box_pass(pixels: &[[u32; 4]], w: usize, h: usize, radius: usize, across: bool) -> Vec<[u32; 4]> {
+    let (lines, length) = if across { (h, w) } else { (w, h) };
+    let at = |line: usize, i: usize| if across { line * w + i } else { i * w + line };
+    let span = 2 * radius as u32 + 1;
+    let mut out = vec![[0u32; 4]; pixels.len()];
+    for line in 0..lines {
+        let mut sum = [0u32; 4];
+        for i in 0..=2 * radius {
+            let p = pixels[at(line, i.saturating_sub(radius).min(length - 1))];
+            for c in 0..4 { sum[c] += p[c]; }
+        }
+        for i in 0..length {
+            out[at(line, i)] = sum.map(|s| s / span);
+            let leaving = pixels[at(line, i.saturating_sub(radius))];
+            let entering = pixels[at(line, (i + radius + 1).min(length - 1))];
+            for c in 0..4 { sum[c] = sum[c] + entering[c] - leaving[c]; }
+        }
+    }
+    out
+}
+
+/// Alpha below this is background when trimming a logo.
+const VISIBLE: u8 = 16;
+/// The 3DS's top screen, which the backdrops are painted for.
+const SCREEN: (u32, u32) = (400, 240);
+
+/// Where a game keeps a picture: a file of its RomFS and the texture in it (a CTPK texture's name, or a BCH
+/// texture's offset in its section, as bch_textures names them).
+struct Source {
+    file: &'static str,
+    texture: &'static str,
+}
+
+/// What the picker shows for a game: its backdrop, and its logo (None: the game's title screen wordmark,
+/// read as Logo does).
+struct Art {
+    backdrop: Source,
+    logo: Option<Source>,
+    /// The logo is dark ink on a light ground (to be turned into white lettering).
+    logo_is_ink: bool,
+}
+
+/// The pictures of each game EmblemDS plays (EmblemGames.java), by title ID. The US releases only, which are
+/// the only ones setup accepts.
+fn art(program_id: u64) -> Option<Art> {
+    Some(match program_id {
+        // Awakening: the Exalt's crest on parchment behind its chapter titles; the title screen's wordmark
+        0x0004_0000_000A_0500 => Art { backdrop: Source { file: "chapter/bg/part1.ctpk.lz", texture: "story_009" }, logo: None, logo_is_ink: false },
+        // Echoes: the title screen (the crest on crimson cloth) and its logo, from the title's material in
+        // the North American English folder (the one outside it has the Japanese subtitle)
+        0x0004_0000_001B_4000 => Art {
+            backdrop: Source { file: "ui/mat/@NOA_EN/Title.bch.lz", texture: "10000" },
+            logo: Some(Source { file: "ui/mat/@NOA_EN/Title.bch.lz", texture: "20800" }),
+            logo_is_ink: false,
+        },
+        // Fates: the opening's dragon scroll; the "Fire Emblem Fates" title card (black on white)
+        0x0004_0000_0017_9800 => Art {
+            backdrop: Source { file: "ui/OP.bch.lz", texture: "0" },
+            logo: Some(Source { file: "ui/TitleLogo.bch.lz", texture: "60000" }),
+            logo_is_ink: true,
+        },
+        _ => return None,
+    })
+}
+
+/// The named texture of an unpacked CTPK or BCH, decoded.
+fn find(file: &[u8], texture: &str) -> Option<Picture> {
+    let textures = if file.starts_with(b"CTPK") { ctpk_textures(file) } else { bch_textures(file) };
+    Picture::of(textures.iter().find(|t| t.name.eq_ignore_ascii_case(texture) || t.name.trim_end_matches(".tga").eq_ignore_ascii_case(texture))?)
+}
+
+/// Reads a game's backdrop and logo with `read_file` (a RomFS path to its unpacked bytes). Either may be
+/// missing: the picker then does without it.
+pub fn read(program_id: u64, read_file: impl Fn(&str) -> Option<Vec<u8>>) -> Result<(Option<Picture>, Option<Picture>), String> {
+    let art = art(program_id).ok_or_else(|| format!("no backdrop is known for title {program_id:016X}"))?;
+    let backdrop = read_file(art.backdrop.file).and_then(|f| find(&f, art.backdrop.texture)).map(|p| p.crop(SCREEN.0, SCREEN.1));
+    let logo = match &art.logo {
+        Some(source) => read_file(source.file).and_then(|f| find(&f, source.texture)).and_then(|p| {
+            if art.logo_is_ink { p.ink_to_alpha().trim() } else { p.trim() }
+        }),
+        None => read_file("ui/title_E.ctpk.lz").and_then(|f| crate::logo::wordmark(&f, "titleUpper").ok())
+            .map(|(width, height, rgba)| Picture { width, height, rgba }),
+    };
+    Ok((backdrop, logo))
+}
+
+/// How far the backdrop is blurred, in pixels of its half-size copy (200x120 for a top screen picture).
+pub const BLUR_RADIUS: usize = 4;
+
+#[cfg(target_os = "android")]
+mod jni_bridge {
+    use jni::objects::{JClass, JString};
+    use jni::sys::jstring;
+    use jni::JNIEnv;
+    use std::path::{Path, PathBuf};
+
+    fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let part = path.with_extension("part");
+        std::fs::write(&part, bytes).map_err(|e| format!("{}: {e}", part.display()))?;
+        std::fs::rename(&part, path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Writes the backdrop, blurred, to `backdrop` and the logo to `logo` (each removed when the game has
+    /// none the picker can use), and the game's own details to `info`: its HOME Menu name and publisher,
+    /// product code and title ID, a `key=value` line each. An error only when the game file can't be read.
+    fn extract(rom: &Path, backdrop: &Path, logo: &Path, info: &Path) -> Result<(), String> {
+        let title = zakuro_fs::Title::load(rom).map_err(|e| format!("The game file can't be read: {e}"))?;
+        let smdh = title.exefs_file("icon").and_then(zakuro_fs::smdh::Smdh::parse);
+        let clean = |s: &str| s.replace(['\n', '\r', '='], " ").trim().to_owned();
+        let details = format!(
+            "name={}\npublisher={}\nproduct={}\ntitle={:016X}\n",
+            smdh.as_ref().map(|s| clean(&s.name)).unwrap_or_default(),
+            smdh.as_ref().map(|s| clean(&s.publisher)).unwrap_or_default(),
+            clean(title.ncch.product_code.trim_end_matches('\0')),
+            title.program_id()
+        );
+        write(info, details.as_bytes())?;
+        let romfs = title.romfs.as_ref().ok_or("the game has no RomFS")?;
+        let read_file = |name: &str| {
+            let file = romfs.lookup(name).ok()?;
+            exalt_mods::lz::unpack(title.read_romfs(&file, 0, file.data_size as usize)?).ok()
+        };
+        let (picture, wordmark) = super::read(title.program_id(), read_file)?;
+        for (path, found) in [(backdrop, picture.map(|p| p.blurred(super::BLUR_RADIUS))), (logo, wordmark)] {
+            match found {
+                Some(p) => write(path, &p.bytes())?,
+                None => {
+                    log::warn!("EmblemDS: {} has no {} the picker can use", rom.display(), path.display());
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Null when the game was read (each picture written when the game has it), else what went wrong.
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_zakuro_android_Backdrop_nativeExtract<'a>(mut env: JNIEnv<'a>, _: JClass<'a>, rom: JString<'a>, backdrop: JString<'a>, logo: JString<'a>, info: JString<'a>) -> jstring {
+        let text = |env: &mut JNIEnv<'a>, s: &JString<'a>| env.get_string(s).map(String::from).unwrap_or_default();
+        let [rom, backdrop, logo, info] = [&rom, &backdrop, &logo, &info].map(|s| PathBuf::from(text(&mut env, s)));
+        let result = std::panic::catch_unwind(|| extract(&rom, &backdrop, &logo, &info)).unwrap_or_else(|_| Err("Reading the game's backdrop failed unexpectedly.".to_owned()));
+        match result {
+            Ok(()) => std::ptr::null_mut(),
+            Err(error) => env.new_string(error).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An 8x8 RGBA8 texture in a CTPK whose texels are all `rgba`, named "tex.tga".
+    fn ctpk(rgba: [u8; 4]) -> Vec<u8> {
+        let mut c = vec![0u8; 0x80];
+        c[..4].copy_from_slice(b"CTPK");
+        c[6] = 1;
+        c[8..12].copy_from_slice(&0x80u32.to_le_bytes());
+        c[0x20..0x24].copy_from_slice(&0x60u32.to_le_bytes());
+        c[0x24..0x28].copy_from_slice(&256u32.to_le_bytes());
+        c[0x30..0x32].copy_from_slice(&8u16.to_le_bytes());
+        c[0x32..0x34].copy_from_slice(&8u16.to_le_bytes());
+        c[0x60..0x67].copy_from_slice(b"tex.tga");
+        for _ in 0..64 { c.extend_from_slice(&[rgba[3], rgba[2], rgba[1], rgba[0]]); } // stored A, B, G, R
+        c
+    }
+
+    #[test]
+    fn a_ctpk_texture_is_found_by_name() {
+        let file = ctpk([10, 20, 30, 255]);
+        let picture = find(&file, "tex").unwrap();
+        assert_eq!((picture.width, picture.height), (8, 8));
+        assert_eq!(&picture.rgba[..4], &[10, 20, 30, 255]);
+        assert!(find(&file, "other").is_none());
+        assert!(ctpk_textures(b"CTPK").is_empty());
+    }
+
+    /// A version 0x22 BCH with one 8x8 RGBA8 texture in its extended data, set up by three commands whose
+    /// address word the relocation table sends there.
+    fn bch() -> Vec<u8> {
+        let mut b = vec![0u8; 0x200];
+        b[..4].copy_from_slice(b"BCH\0");
+        b[4] = 0x22;
+        let (commands, extended, relocation) = (0x80u32, 0x100u32, 0x1F0u32);
+        b[0x10..0x14].copy_from_slice(&commands.to_le_bytes());
+        b[0x14..0x18].copy_from_slice(&extended.to_le_bytes());
+        b[0x18..0x1C].copy_from_slice(&extended.to_le_bytes());
+        b[0x1C..0x20].copy_from_slice(&relocation.to_le_bytes());
+        b[0x28..0x2C].copy_from_slice(&24u32.to_le_bytes()); // three commands
+        b[0x30..0x34].copy_from_slice(&256u32.to_le_bytes());
+        b[0x34..0x38].copy_from_slice(&4u32.to_le_bytes());
+        for (n, (register, value)) in [(0x82u32, 8u32 << 16 | 8), (0x85, 0), (0x8E, 0)].into_iter().enumerate() {
+            let at = commands as usize + n * 8;
+            b[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            b[at + 4..at + 8].copy_from_slice(&(0x000F_0000 | register).to_le_bytes());
+        }
+        // the address word is the second command's parameter, 8 bytes into the commands
+        b[0x1F0..0x1F4].copy_from_slice(&(RELOCATE_TO_EXTENDED << 25 | 8 >> 2).to_le_bytes());
+        b[0x100..0x104].copy_from_slice(&[255, 3, 2, 1]);
+        b
+    }
+
+    #[test]
+    fn a_bch_texture_is_found_through_its_commands() {
+        let file = bch();
+        let textures = bch_textures(&file);
+        assert_eq!(textures.len(), 1);
+        assert_eq!((textures[0].name.as_str(), textures[0].width, textures[0].format), ("0", 8, 0));
+        assert_eq!(&find(&file, "0").unwrap().rgba[..4], &[1, 2, 3, 255]);
+        // without the relocation entry the address can't be placed, and the texture isn't guessed at
+        let mut unplaced = file.clone();
+        unplaced[0x1F0..0x1F4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(bch_textures(&unplaced).is_empty());
+        let mut short = file;
+        short.truncate(0x140);
+        assert!(bch_textures(&short).is_empty());
+    }
+
+    #[test]
+    fn crop_trim_ink_and_blur() {
+        let mut p = Picture { width: 4, height: 2, rgba: vec![0; 32] };
+        p.rgba[(1 * 4 + 2) * 4..][..4].copy_from_slice(&[9, 9, 9, 200]);
+        let t = p.trim().unwrap();
+        assert_eq!((t.width, t.height, &t.rgba[..]), (1, 1, &[9u8, 9, 9, 200][..]));
+        assert_eq!(p.crop(2, 1).rgba.len(), 8);
+        let ink = Picture { width: 1, height: 1, rgba: vec![0, 0, 0, 255] }.ink_to_alpha();
+        assert_eq!(ink.rgba, [255, 255, 255, 255]);
+        // a flat picture stays flat when blurred, at half its size
+        let flat = Picture { width: 16, height: 8, rgba: [40u8, 80, 120, 255].repeat(128) };
+        let blurred = flat.blurred(3);
+        assert_eq!((blurred.width, blurred.height), (8, 4));
+        assert!(blurred.rgba.chunks(4).all(|p| p == [40, 80, 120, 255]));
+    }
+
+    /// Reads the backdrop and logo of real dumps as setup does: EMBLEM_DUMPS=path;path, EMBLEM_OUT=folder
+    /// (backdrop-N.bin, blurred-N.bin, logo-N.bin).
+    #[test]
+    #[ignore]
+    fn real_dumps() {
+        let (Ok(roms), Ok(out)) = (std::env::var("EMBLEM_DUMPS"), std::env::var("EMBLEM_OUT")) else { return };
+        for (n, rom) in roms.split(';').enumerate() {
+            let title = zakuro_fs::Title::load(std::path::Path::new(rom)).unwrap();
+            let romfs = title.romfs.as_ref().unwrap();
+            let read_file = |name: &str| {
+                let file = romfs.lookup(name).ok()?;
+                exalt_mods::lz::unpack(title.read_romfs(&file, 0, file.data_size as usize)?).ok()
+            };
+            let (backdrop, logo) = read(title.program_id(), read_file).unwrap();
+            let (backdrop, logo) = (backdrop.expect("a backdrop"), logo.expect("a logo"));
+            eprintln!("{rom}: backdrop {}x{}, logo {}x{}", backdrop.width, backdrop.height, logo.width, logo.height);
+            std::fs::write(format!("{out}/backdrop-{n}.bin"), backdrop.bytes()).unwrap();
+            std::fs::write(format!("{out}/blurred-{n}.bin"), backdrop.blurred(BLUR_RADIUS).bytes()).unwrap();
+            std::fs::write(format!("{out}/logo-{n}.bin"), logo.bytes()).unwrap();
+        }
+    }
+
+    /// Writes every texture of real files for a look: EMBLEM_TEX=path;path (unpacked CTPK or BCH files),
+    /// EMBLEM_OUT=folder. Each is <file's index>-<texture's index>-<w>x<h>-f<format>.bin.
+    #[test]
+    #[ignore]
+    fn real_textures() {
+        let (Ok(files), Ok(out)) = (std::env::var("EMBLEM_TEX"), std::env::var("EMBLEM_OUT")) else { return };
+        for (n, path) in files.split(';').enumerate() {
+            let bytes = std::fs::read(path).unwrap();
+            let textures = if bytes.starts_with(b"CTPK") { ctpk_textures(&bytes) } else { bch_textures(&bytes) };
+            for (i, t) in textures.iter().enumerate() {
+                eprintln!("{path}: {i} {} {}x{} format {}", t.name, t.width, t.height, t.format);
+                let Some(rgba) = crate::cart_art::decode(t) else { continue };
+                std::fs::write(format!("{out}/{n}-{i}-{}x{}-f{}.bin", t.width, t.height, t.format), crate::cart_art::picture(t.width, t.height, &rgba)).unwrap();
+            }
+        }
+    }
+}

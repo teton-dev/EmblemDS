@@ -18,6 +18,8 @@ import java.util.Locale;
  *
  * <p>Setup is three steps on one page: the game file (any game EmblemDS plays: setup says which it is), the DLC if
  * the player has it, and the game's options (Naga's Tear, for Awakening); then Set up, with its progress below.
+ *
+ * <p>Drawn as the picker is (Glass): the page is a pane of glass over the game's blurred backdrop, under its logo.
  */
 public final class ExaltHome extends Activity {
     /** The installed game's title ID; or, with none, EXTRA_ENTRY: the game to set up (EmblemGames.ALL's index). */
@@ -36,6 +38,10 @@ public final class ExaltHome extends Activity {
     private boolean naga = true;
     /** Keep the game's files on the microSD card (GameStorage) instead of internal storage. */
     private boolean toCard;
+    /** The page's ground, and the game's backdrop and logo on it while the page is open (let go in onDestroy). */
+    private final Glass.Ground ground = new Glass.Ground();
+    private android.graphics.Bitmap backdrop, logo;
+    private ImageView logoView;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -55,48 +61,85 @@ public final class ExaltHome extends Activity {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setGravity(Gravity.CENTER_HORIZONTAL);
-        GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{0xFF17234A, 0xFF0A0F22});
-        page.setBackground(bg);
-        page.setPadding(dp(32), dp(28), dp(32), dp(24));
+        page.setPadding(dp(32), dp(24), dp(32), dp(24));
 
-        TextView brand = new TextView(this);
-        brand.setText("EmblemDS"); brand.setTextSize(15); brand.setTextColor(Exalt.GOLD); brand.setTypeface(Typeface.DEFAULT_BOLD);
-        brand.setLetterSpacing(0.12f); brand.setGravity(Gravity.CENTER);
-        page.addView(brand);
-        heading = new TextView(this);
-        heading.setTextSize(28); heading.setTextColor(Exalt.INK); heading.setTypeface(Typeface.DEFAULT_BOLD);
+        // the game's logo above the pane, where it has one (read from its file when it was set up)
+        logoView = new ImageView(this);
+        logoView.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        logoView.setAdjustViewBounds(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(420), dp(96));
+        lp.bottomMargin = dp(14);
+        page.addView(logoView, lp);
+        loadArt();
+
+        LinearLayout pane = new LinearLayout(this);
+        pane.setOrientation(LinearLayout.VERTICAL);
+        pane.setGravity(Gravity.CENTER_HORIZONTAL);
+        pane.setBackground(Glass.panel(this));
+        pane.setPadding(dp(28), dp(22), dp(28), dp(20));
+        page.addView(pane, new LinearLayout.LayoutParams(dp(520), -2));
+
+        TextView brand = Glass.heading(this, "EmblemDS");
+        brand.setGravity(Gravity.CENTER);
+        pane.addView(brand);
+        heading = Glass.text(this, "", 26, Glass.INK, true);
         heading.setGravity(Gravity.CENTER);
-        page.addView(heading);
+        heading.setPadding(0, dp(4), 0, 0);
+        pane.addView(heading);
         View bar = new View(this);
-        GradientDrawable gold = new GradientDrawable(); gold.setColor(Exalt.GOLD); gold.setCornerRadius(dp(2));
+        GradientDrawable gold = new GradientDrawable(); gold.setColor(Glass.GOLD); gold.setCornerRadius(dp(2));
         bar.setBackground(gold);
-        LinearLayout.LayoutParams barSize = new LinearLayout.LayoutParams(dp(40), dp(3)); barSize.setMargins(0, dp(8), 0, dp(8));
-        page.addView(bar, barSize);
+        LinearLayout.LayoutParams barSize = new LinearLayout.LayoutParams(dp(40), dp(3)); barSize.setMargins(0, dp(10), 0, dp(6));
+        pane.addView(bar, barSize);
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setIndeterminate(true);
-        progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(Exalt.GOLD));
+        progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(Glass.GOLD));
         progress.setVisibility(View.GONE);
-        LinearLayout.LayoutParams ps = new LinearLayout.LayoutParams(dp(420), dp(4)); ps.setMargins(0, dp(12), 0, 0);
-        page.addView(progress, ps);
-        status = new TextView(this);
-        status.setTextSize(14); status.setTextColor(Exalt.MUTED); status.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams ps = new LinearLayout.LayoutParams(-1, dp(4)); ps.setMargins(0, dp(12), 0, 0);
+        pane.addView(progress, ps);
+        status = Glass.text(this, "", 14, Glass.MUTED, false);
+        status.setGravity(Gravity.CENTER);
         status.setPadding(0, dp(10), 0, dp(10));
-        page.addView(status);
+        pane.addView(status);
 
         actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.VERTICAL);
-        page.addView(actions, new LinearLayout.LayoutParams(dp(440), -2));
+        pane.addView(actions, new LinearLayout.LayoutParams(-1, -2));
         refresh();
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        scroll.setBackground(bg);
-        scroll.addView(page);
+        scroll.setBackground(ground);
+        FrameLayout centred = new FrameLayout(this);
+        centred.addView(page, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+        scroll.addView(centred);
         setContentView(scroll);
         WindowInsetsController c = getWindow().getInsetsController();
         if (c != null) { c.hide(WindowInsets.Type.systemBars()); c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE); }
     }
+
+    /** The installed game's backdrop and logo, when they were read; else the plain ground and no logo. */
+    private void loadArt() {
+        releaseArt();
+        if (id != null && Backdrop.extracted(this, id)) {
+            backdrop = Backdrop.backdrop(this, id);
+            logo = Backdrop.logo(this, id);
+        }
+        ground.set(backdrop);
+        logoView.setImageBitmap(logo);
+        logoView.setVisibility(logo != null ? View.VISIBLE : View.GONE);
+    }
+
+    private void releaseArt() {
+        ground.set(null);
+        if (logoView != null) logoView.setImageDrawable(null);
+        if (backdrop != null) backdrop.recycle();
+        if (logo != null) logo.recycle();
+        backdrop = logo = null;
+    }
+
+    @Override protected void onDestroy() { releaseArt(); super.onDestroy(); }
 
     private String name() { return entry != null ? entry.name : "a game"; }
     private boolean awakening() { return entry == null || entry.awakeningMods; }
@@ -176,11 +219,9 @@ public final class ExaltHome extends Activity {
         LinearLayout words = new LinearLayout(this);
         words.setOrientation(LinearLayout.VERTICAL);
         words.setPadding(dp(12), 0, 0, 0);
-        TextView t = new TextView(this);
-        t.setText(title); t.setTextSize(16); t.setTextColor(Exalt.INK); t.setTypeface(Typeface.DEFAULT_BOLD);
-        words.addView(t);
-        TextView n = new TextView(this);
-        n.setText(note); n.setTextSize(13); n.setTextColor(Exalt.MUTED); n.setSingleLine(true);
+        words.addView(Glass.text(this, title, 16, Glass.INK, true));
+        TextView n = Glass.text(this, note, 13, Glass.MUTED, false);
+        n.setSingleLine(true);
         n.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         words.addView(n);
         row.addView(words, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -190,15 +231,11 @@ public final class ExaltHome extends Activity {
     private Button button(String label, boolean primary, View.OnClickListener l) {
         Button b = new Button(this);
         b.setText(label); b.setAllCaps(false); b.setTextSize(16);
-        b.setTextColor(primary ? 0xFF1A1405 : Exalt.INK);
+        b.setTextColor(primary ? 0xFF1A1405 : Glass.INK);
         b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         b.setStateListAnimator(null);
         b.setSingleLine(true); b.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-        android.graphics.drawable.StateListDrawable s = new android.graphics.drawable.StateListDrawable();
-        s.addState(new int[]{android.R.attr.state_focused}, shape(primary ? 0xFFF0C766 : Exalt.PRESS, 0xFFFFFFFF));
-        s.addState(new int[]{android.R.attr.state_pressed}, shape(primary ? 0xFFF0C766 : Exalt.PRESS, 0));
-        s.addState(new int[]{}, shape(primary ? Exalt.GOLD : Exalt.FOCUS, 0));
-        b.setBackground(s);
+        b.setBackground(primary ? Glass.primary(this) : Glass.row(this, true));
         b.setOnClickListener(l);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(52)); lp.setMargins(0, dp(6), 0, dp(6));
         b.setLayoutParams(lp);
@@ -209,12 +246,12 @@ public final class ExaltHome extends Activity {
 
     private CheckBox check(String label, boolean on, Toggle t) {
         CheckBox c = new CheckBox(this);
-        c.setText(label); c.setTextSize(16); c.setTextColor(Exalt.INK);
-        c.setButtonTintList(android.content.res.ColorStateList.valueOf(Exalt.GOLD));
+        c.setText(label); c.setTextSize(16); c.setTextColor(Glass.INK);
+        c.setButtonTintList(android.content.res.ColorStateList.valueOf(Glass.GOLD));
         c.setChecked(on);
         c.setPadding(dp(8), 0, dp(14), 0);
         android.graphics.drawable.StateListDrawable s = new android.graphics.drawable.StateListDrawable();
-        s.addState(new int[]{android.R.attr.state_focused}, shape(Exalt.FOCUS, 0xFFFFFFFF));
+        s.addState(new int[]{android.R.attr.state_focused}, chosen());
         s.addState(new int[]{}, new android.graphics.drawable.ColorDrawable(0));
         c.setBackground(s);
         c.setOnCheckedChangeListener((b, v) -> t.on(v));
@@ -223,10 +260,11 @@ public final class ExaltHome extends Activity {
         return c;
     }
 
-    private GradientDrawable shape(int fill, int stroke) {
-        GradientDrawable g = new GradientDrawable(); g.setColor(fill); g.setCornerRadius(dp(12));
-        if (stroke != 0) g.setStroke(dp(2), stroke);
-        return g;
+    /** A tick's focused look: the chosen row's gold glass. */
+    private android.graphics.drawable.Drawable chosen() {
+        android.graphics.drawable.Drawable row = Glass.row(this, true);
+        row.setState(new int[]{android.R.attr.state_activated});
+        return row.getCurrent();
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
@@ -260,6 +298,7 @@ public final class ExaltHome extends Activity {
                 busy = false;
                 try {
                     GameLaunch.start(this, GameLaunch.intent(this, game));
+                    releaseArt();
                     finish();
                 } catch (Exception e) {
                     // a card that is out isn't the game failing
@@ -322,7 +361,9 @@ public final class ExaltHome extends Activity {
         run("Starting setup…", () -> {
             String made = ExaltSetup.run(getApplicationContext(), g, d, n, card, text -> runOnUiThread(() -> status.setText(text)));
             EmblemGames.Entry madeEntry = EmblemGames.entry(made);
-            runOnUiThread(() -> { id = made; entry = madeEntry; });
+            runOnUiThread(() -> status.setText("Reading the game's pictures for the game list…"));
+            Backdrop.refresh(getApplicationContext(), made);
+            runOnUiThread(() -> { id = made; entry = madeEntry; loadArt(); });
             boolean nagaOn = n && madeEntry.awakeningMods;
             return madeEntry.name + " is set up. Press Play; the menu (Back in game) has the settings, mods and textures."
                     + (nagaOn ? "\n\nNaga's Tear is on (experimental): you'll receive it the next time you enter the world map." : "");

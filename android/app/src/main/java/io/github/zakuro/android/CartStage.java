@@ -6,7 +6,6 @@ import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
 import android.opengl.GLES20;
-import android.opengl.GLES30;
 import android.opengl.GLSurfaceView;
 import android.opengl.GLUtils;
 import android.opengl.Matrix;
@@ -42,7 +41,8 @@ import javax.microedition.khronos.opengles.GL10;
  * with OpenGL ES 3 in a view of its own, which renders only while it is attached and visible. The chosen cart is lit
  * from the upper left with a rim of light on the faces that turn away from the eye (Fresnel) and throws a soft shadow
  * down and to the right on the backdrop; the slot's beam of light is one blended shape and the dust in it a few
- * dozen points. An app built without the asset has no stage ({@link #create} returns null). The click is made here
+ * dozen points. The stage is see-through: it is drawn over the picker's ground (the game's blurred backdrop, Glass),
+ * its shadow darkening what is under it and its light adding to it. An app built without the asset has no stage ({@link #create} returns null). The click is made here
  * from a few decaying tones and a burst of noise: no sound file.
  */
 final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
@@ -157,15 +157,20 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         "precision mediump float;\n"
         + "uniform vec4 uColor;\n"
         + "void main() { gl_FragColor = uColor; }\n";
+    // All of the shadow at one depth, at the back: a pixel it covers once is not drawn again (the depth test), so
+    // overlapping faces and copies never darken it twice
     private static final String SHADOW_VERTEX_SHADER =
         "uniform mat4 uProjection;\n"
         + "uniform mat4 uModel;\n"
         + "attribute vec3 aPosition;\n"
-        + "void main() { gl_Position = uProjection * (uModel * vec4(aPosition, 1.0)); }\n";
+        + "void main() {\n"
+        + "  gl_Position = uProjection * (uModel * vec4(aPosition, 1.0));\n"
+        + "  gl_Position.z = 0.9999 * gl_Position.w;\n"
+        + "}\n";
 
     // The shadow: the cart's outline on the backdrop behind it, down and to the right of the cart (the light is at the
-    // upper left). Its soft edge is a ring of lighter copies around the dark one, each kept only where it is darker
-    // than what is there (a "min" blend), so overlapping faces and copies never darken a pixel twice.
+    // upper left). Its soft edge is a ring of lighter copies around the dark one, drawn after it: each pixel takes
+    // the first copy that covers it (the shader's single depth), so overlapping faces and copies never darken it twice.
     private static final float SHADOW_RIGHT = 0.17f;
     private static final float SHADOW_DOWN = 0.15f;
     private static final float SHADOW_BEHIND = 0.9f;
@@ -204,7 +209,8 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         + "  float core = across * across * (3.0 - 2.0 * across);\n"
         + "  float streaks = 0.90 + 0.10 * sin(vBeam.x * 23.0 + uTime * 0.35) * sin(vBeam.x * 9.0 - uTime * 0.21);\n"
         + "  float along = (1.0 - vBeam.y) * (1.0 - 0.55 * vBeam.y);\n"
-        + "  gl_FragColor = vec4(vec3(1.0, 0.95, 0.84) * (0.21 * core * streaks * along * uStrength), 1.0);\n"
+        // light only (alpha 0): added to what is under the stage
+        + "  gl_FragColor = vec4(vec3(1.0, 0.95, 0.84) * (0.21 * core * streaks * along * uStrength), 0.0);\n"
         + "}\n";
 
     // Dust in the beam: a few points that rise slowly from the slot and catch the light now and then. aSeed: two places and a
@@ -233,7 +239,7 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         + "varying float vGlow;\n"
         + "void main() {\n"
         + "  float soft = 1.0 - smoothstep(0.1, 0.5, length(gl_PointCoord - vec2(0.5)));\n"
-        + "  gl_FragColor = vec4(vec3(1.0, 0.96, 0.86) * (0.55 * vGlow * soft), 1.0);\n"
+        + "  gl_FragColor = vec4(vec3(1.0, 0.96, 0.86) * (0.55 * vGlow * soft), 0.0);\n"
         + "}\n";
 
     /** A cart for the row: what the picker shows for one game. */
@@ -281,7 +287,6 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
     private final FloatBuffer vertices;
     private final ShortBuffer indices;
     private final int indexCount;
-    private final int background;
     private final Bitmap body;
     /** The sticker's and the back code's rectangles in the body's texture: u0 v0 u1 v1. */
     private final float[] labelRect = new float[4];
@@ -323,8 +328,8 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
     /** How much the slot's light is on (0..1): its opening glows with it. */
     private float slotGlow;
 
-    /** A stage with this background colour, or null when the app has no cart model (or it can't be read). */
-    static CartStage create(Context context, int background) {
+    /** A stage, or null when the app has no cart model (or it can't be read). */
+    static CartStage create(Context context) {
         ByteBuffer mesh;
         try (InputStream in = context.getAssets().open(MESH_ASSET)) {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -381,11 +386,10 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
             }
             indices.put((short) index);
         }
-        return new CartStage(context, background, vertices, indices, indexCount, body, rects);
+        return new CartStage(context, vertices, indices, indexCount, body, rects);
     }
 
-    private CartStage(Context context, int background, FloatBuffer vertices, ShortBuffer indices, int indexCount,
-            Bitmap body, float[] rects) {
+    private CartStage(Context context, FloatBuffer vertices, ShortBuffer indices, int indexCount, Bitmap body, float[] rects) {
         super(context);
         this.body = body;
         System.arraycopy(rects, 0, labelRect, 0, 4);
@@ -393,7 +397,6 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         this.vertices = vertices;
         this.indices = indices;
         this.indexCount = indexCount;
-        this.background = background;
         // The dust's places: fixed, from a small generator (the same dust every time)
         dust = ByteBuffer.allocateDirect(DUST_COUNT * 3 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
         int random = 0x1F2E3D4C;
@@ -401,18 +404,22 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
             random = random * 1664525 + 1013904223;
             dust.put((random >>> 8) / (float) (1 << 24));
         }
-        setEGLContextClientVersion(3); // the app needs OpenGL ES 3.2 anyway (the manifest): the shadow's min blend
+        setEGLContextClientVersion(3); // the app needs OpenGL ES 3.2 anyway (the manifest)
         setEGLConfigChooser(CartStage::chooseConfig);
+        // see-through, over the window: the picker's ground shows where nothing is drawn (the view must not be
+        // overlapped by others, which would be under it)
+        getHolder().setFormat(android.graphics.PixelFormat.TRANSLUCENT);
+        setZOrderOnTop(true);
         setRenderer(this);
         setRenderMode(RENDERMODE_CONTINUOUSLY);
     }
 
-    /** Smooth edges (4 samples) where the device has them, else a plain 8-bit config with a depth buffer. */
+    /** Smooth edges (4 samples) where the device has them, else a plain 8-bit config; with alpha and a depth buffer. */
     private static EGLConfig chooseConfig(EGL10 egl, EGLDisplay display) {
         final int EGL_OPENGL_ES3_BIT = 0x40;
         for (int samples : new int[] {4, 0}) {
             int[] attributes = {
-                EGL10.EGL_RED_SIZE, 8, EGL10.EGL_GREEN_SIZE, 8, EGL10.EGL_BLUE_SIZE, 8, EGL10.EGL_DEPTH_SIZE, 16,
+                EGL10.EGL_RED_SIZE, 8, EGL10.EGL_GREEN_SIZE, 8, EGL10.EGL_BLUE_SIZE, 8, EGL10.EGL_ALPHA_SIZE, 8, EGL10.EGL_DEPTH_SIZE, 16,
                 EGL10.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
                 EGL10.EGL_SAMPLE_BUFFERS, samples > 0 ? 1 : 0, EGL10.EGL_SAMPLES, samples,
                 EGL10.EGL_NONE,
@@ -484,6 +491,16 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         seatWanted = true;
     }
 
+    /**
+     * A game is starting: the stage stops drawing, its GL context (with every texture) goes, and it lets go of the
+     * carts' labels, so nothing of the picker is held while the game runs.
+     */
+    void release() {
+        row = new Row(new Slot[0], 0);
+        whenSeated = null;
+        onPause();
+    }
+
     // --- drawing (GL thread) ----------------------------------------------------------------------
 
     @Override
@@ -523,8 +540,7 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
 
     @Override
     public void onDrawFrame(GL10 unused) {
-        GLES20.glClearColor((background >> 16 & 0xFF) / 255f, (background >> 8 & 0xFF) / 255f,
-            (background & 0xFF) / 255f, 1f);
+        GLES20.glClearColor(0f, 0f, 0f, 0f);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
         if (program == 0 || flatProgram == 0 || shadowProgram == 0 || beamProgram == 0 || dustProgram == 0) {
             return;
@@ -674,29 +690,23 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         GLES20.glEnableVertexAttribArray(position);
         GLES20.glVertexAttribPointer(position, 3, GLES20.GL_FLOAT, false, VERTEX_FLOATS * 4, vertices);
         indices.position(0);
-        GLES20.glDisable(GLES20.GL_DEPTH_TEST);
         GLES20.glEnable(GLES20.GL_BLEND);
-        GLES20.glBlendEquation(GLES30.GL_MIN);
-        float red = (background >> 16 & 0xFF) / 255f;
-        float green = (background >> 8 & 0xFF) / 255f;
-        float blue = (background & 0xFF) / 255f;
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA); // black with alpha, premultiplied
         for (int copy = 0; copy <= SHADOW_RING; copy++) {
-            // The ring of lighter copies first, the dark one in the middle last (the order doesn't matter to "min")
-            boolean core = copy == SHADOW_RING;
+            // The dark copy in the middle first, then the ring of lighter ones: each pixel keeps the first
+            boolean core = copy == 0;
             double angle = 2 * Math.PI * copy / SHADOW_RING;
             float x = SHADOW_RIGHT + (core ? 0f : SHADOW_BLUR * (float) Math.cos(angle));
             float y = -SHADOW_DOWN + (core ? 0f : SHADOW_BLUR * (float) Math.sin(angle));
             Matrix.setIdentityM(scratch, 0);
             Matrix.translateM(scratch, 0, x, y, -SHADOW_BEHIND);
             Matrix.multiplyMM(shadowModel, 0, scratch, 0, model, 0);
-            float shade = 1f - (1f - (core ? SHADOW_CORE : SHADOW_EDGE)) * strength;
+            float dark = (1f - (core ? SHADOW_CORE : SHADOW_EDGE)) * strength;
             GLES20.glUniformMatrix4fv(modelLocation, 1, false, shadowModel, 0);
-            GLES20.glUniform4f(color, red * shade, green * shade, blue * shade, 1f);
+            GLES20.glUniform4f(color, 0f, 0f, 0f, dark);
             GLES20.glDrawElements(GLES20.GL_TRIANGLES, indexCount, GLES20.GL_UNSIGNED_SHORT, indices);
         }
-        GLES20.glBlendEquation(GLES20.GL_FUNC_ADD);
         GLES20.glDisable(GLES20.GL_BLEND);
-        GLES20.glEnable(GLES20.GL_DEPTH_TEST);
         GLES20.glDisableVertexAttribArray(position);
     }
 
