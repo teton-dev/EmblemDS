@@ -564,9 +564,7 @@ final class Sidebar {
         mods.addView(rebuildRow);
         mods.addView(row("Remove a mod", v -> removeMod()));
         mods.addView(row("Remove texture pack", v -> removePack()));
-        // HD movies know the movies of the games whose entry says so
-        EmblemGames.Entry title = EmblemGames.entry(id);
-        boolean movies = title != null && title.hdMovies;
+        boolean movies = hasMovies();
         if (movies) mods.addView(row("HD movies from your video", v -> pickVideo()));
         if (movies) mods.addView(row("Remove HD movies", v -> removeMovies()));
         TextView note = text("Choose ZIPs or 7z archives as downloaded (several at once is fine) or an extracted folder. A mod holds a romfs folder (like the feet mod), code patches (ips) or modpacks; a texture pack holds PNG pictures and is added to the installed pack." + (movies ? " HD movies: choose your own video of the game's anime movies (a disc rip or a recording); EmblemDS finds each movie in it and plays it in place of the game's. That takes a while." : "") + " Changes apply after Apply and restart.", 12, Exalt.MUTED);
@@ -585,8 +583,11 @@ final class Sidebar {
         modsStatus.setText((layers.isEmpty() ? "No mods imported." : layers.size() + (layers.size() == 1 ? " mod." : " mods."))
                 + (rebuild ? "\nCode patches are active. Rebuilding for these mods (below) is optional." : "")
                 + "\nHD texture pack: " + (hasPack() ? (s.textures ? "installed, on" : "installed, off") : "none")
-                + "\nHD movies: " + (ExaltMovies.installed(game, id) ? "installed" : "none"));
+                + (hasMovies() ? "\nHD movies: " + (ExaltMovies.installed(game, id) ? "installed" : "none") : ""));
     }
+
+    /** Whether HD movies know this game's movies (its entry says so). */
+    private boolean hasMovies() { EmblemGames.Entry title = EmblemGames.entry(id); return title != null && title.hdMovies; }
 
     private void recallFate() {
         int[] turns = game.recallTurns();
