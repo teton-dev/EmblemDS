@@ -32,7 +32,6 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
-import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -46,13 +45,14 @@ import java.util.Set;
 
 /**
  * EmblemDS's launcher: the game picker (after the goldenrod-eterna/SinjohDS picker). The games are 3DS cartridges in
- * a row on the top screen (CartStage), each with a label made from its own icon and banner, and a list on the bottom
- * screen (or beside the carts on a device with one screen): the games, then "Automatically start the last game on
- * boot". A game that isn't set up is greyed out; choosing it offers to set it up (ExaltHome).
+ * a row on the top screen (CartStage), each with a label made from its own icon and banner. The bottom screen (or the
+ * side beside the carts on a device with one screen) has a strip with the chosen game between its neighbours, then
+ * what can be done with it (play or set up, an icon on the home screen, moving its files to or from a microSD card,
+ * its saves and setup), then "Automatically start the last game on boot". A game that isn't set up is greyed out.
  *
  * <p>Opening the app starts a game straight away when only one is set up, or the last one played when the player
- * ticked the box; the game's menu ("Switch or add game") opens the picker with {@link #EXTRA_CHOOSE}, after warning
- * that unsaved progress will be lost.
+ * ticked the box; a game's home-screen icon starts that game ({@link #EXTRA_LAUNCH}); the game's menu ("Switch or add
+ * game") opens the picker with {@link #EXTRA_CHOOSE}, after warning that unsaved progress will be lost.
  *
  * <p>The game runs in a process of its own (":game", the manifest). Starting another game while one is still running
  * there (left with Home rather than through its menu) ends that process first, after the same warning.
@@ -61,6 +61,8 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     private static final String TAG = "EmblemDS";
     /** Opened to choose: never starts a game by itself. */
     static final String EXTRA_CHOOSE = "emblem_choose";
+    /** Opened from a game's icon on the home screen (addToLauncher): start that game (its title ID). */
+    static final String EXTRA_LAUNCH = "emblem_launch";
     private static final int BACKGROUND = 0xFF0C1124;
     private static final int STATUS_BAR = 0x8C070A16;
     /** A game starts this long after it is chosen even if the cart's seating never reports back. */
@@ -74,20 +76,21 @@ public final class GamePicker extends Activity implements DisplayManager.Display
 
     /** The games in the row's order: their installed title IDs (null: not set up). */
     private List<String> ids = new ArrayList<>();
-    /** The list's lines: the games, then the option. */
+    /** The chosen game: its index in EmblemGames.ALL, in the strip's middle and on the top screen. */
+    private int game;
+    /** The lower screen's lines for the chosen game (then the auto-start option), what each does, and the pointed-at one. */
     private final List<View> rows = new ArrayList<>();
+    private final List<Runnable> rowActions = new ArrayList<>();
     private int selected;
     private LinearLayout listColumn;
-    /** The set-up game whose options the list shows instead of the games (Y), or null. */
-    private String optionsFor;
-    /** What each of the options' lines does, in the lines' order. */
-    private final List<Runnable> optionActions = new ArrayList<>();
-    /** The options' note under the game's name: where its files are, a move's question, progress or outcome. */
-    private String optionsNote;
-    /** A move the options asked to confirm: to the card (true) or to internal storage (false); null for none. */
+    /** The note under the strip: a move's question, progress or outcome, or what an action said; null for none. */
+    private String note;
+    private TextView noteText;
+    /** A move waiting to be confirmed: to the card (true) or to internal storage (false); null for none. */
     private Boolean confirmMove;
     private boolean moving;
-    private TextView optionsText;
+    /** Play the chosen game once the picker shows (its home-screen icon was tapped while another game ran). */
+    private boolean playWhenShown;
     private TextView statusName, statusClock;
     private final BroadcastReceiver statusReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) { showStatus(); }
@@ -101,28 +104,51 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         displayManager.registerDisplayListener(this, handler);
         boolean choosing = getIntent() != null && getIntent().getBooleanExtra(EXTRA_CHOOSE, false);
         Set<String> installed = EmblemGames.installed(this);
-        String current = EmblemGames.current(this);
-        // Straight into a game: the only one, or the last one played when the player asked for that. Not after a failed
-        // start, when the game's page shows instead to fix its files.
-        if (!choosing && current != null && (installed.size() == 1 || EmblemGames.autoStart(this))
+        String direct = launchRequest(getIntent());
+        String current = direct != null ? direct : EmblemGames.current(this);
+        // Straight into a game: the one whose home-screen icon was tapped, the only one, or the last one played when
+        // the player asked for that. Not after a failed start, when the game's page shows instead to fix its files; not
+        // with its card out; and from an icon, not over another game still running (the picker asks first).
+        if ((direct != null || !choosing && current != null && (installed.size() == 1 || EmblemGames.autoStart(this)))
                 && GameStorage.place(this, current) != GameStorage.Place.CARD_MISSING) {
             if (EmblemGames.launchFailed(this, current)) {
                 startActivity(new Intent(this, ExaltHome.class).putExtra(ExaltHome.EXTRA_GAME, current));
                 finish();
                 return;
             }
-            if (!askDiagnostics(() -> launchNow(current))) launchNow(current);
-            return;
+            String running = runningGame(this);
+            if (direct == null || running == null || running.equals(direct)) {
+                if (!askDiagnostics(() -> launchNow(current))) launchNow(current);
+                return;
+            }
+            playWhenShown = true;
         }
         loadGames();
         String pointAt = current;
-        selected = 0;
-        for (int i = 0; i < ids.size(); i++) if (pointAt != null && pointAt.equals(ids.get(i))) selected = i;
+        game = 0;
+        for (int i = 0; i < ids.size(); i++) if (pointAt != null && pointAt.equals(ids.get(i))) game = i;
         moveToMainDisplay();
         askDiagnostics(null);
     }
 
-    @Override protected void onNewIntent(Intent intent) { super.onNewIntent(intent); setIntent(intent); }
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        // a game's home-screen icon while the picker is open: that game, started as with Play (onResume)
+        String direct = launchRequest(intent);
+        if (direct != null && !moving) {
+            loadGames();
+            game = Math.max(0, ids.indexOf(direct));
+            confirmMove = null; note = null;
+            playWhenShown = true;
+        }
+    }
+
+    /** The installed game a home-screen icon asks for, or null. */
+    private String launchRequest(Intent intent) {
+        String id = intent == null ? null : intent.getStringExtra(EXTRA_LAUNCH);
+        return id != null && EmblemGames.installed(this).contains(id) ? id : null;
+    }
 
     @Override
     protected void onResume() {
@@ -131,6 +157,8 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         starting = false;
         loadGames();
         placeList();
+        if (lowerScreen != null || listColumn != null) refill();
+        if (playWhenShown) { playWhenShown = false; handler.post(this::play); }
         IntentFilter status = new IntentFilter(Intent.ACTION_TIME_TICK);
         status.addAction(Intent.ACTION_TIME_CHANGED);
         status.addAction(Intent.ACTION_BATTERY_CHANGED);
@@ -200,7 +228,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     }
 
     private void refreshCarts() {
-        if (cartStage != null) cartStage.setCarts(cards(cartStage), selected);
+        if (cartStage != null) cartStage.setCarts(cards(cartStage), game);
     }
 
     // --- screens ----------------------------------------------------------------------------------
@@ -318,7 +346,6 @@ public final class GamePicker extends Activity implements DisplayManager.Display
 
     private void showStatus() {
         if (statusName != null) {
-            int game = Math.min(selected, EmblemGames.ALL.length - 1);
             statusName.setText(EmblemGames.ALL[game].name);
         }
         if (statusClock != null) {
@@ -330,7 +357,11 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         }
     }
 
-    /** The list: a line per game (greyed when not set up), then the auto-start option, in a column that scrolls. */
+    /**
+     * The lower screen: a strip with the chosen game in the middle and its neighbours beside it (left and right change
+     * the game, and the carts on the top screen follow), then what can be done with the chosen game, then the
+     * auto-start option. Up and down move along those lines.
+     */
     private View listScreen(Context context) {
         FrameLayout screen = new FrameLayout(context);
         screen.setBackgroundColor(BACKGROUND);
@@ -338,6 +369,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         listColumn.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(context, 22);
         listColumn.setPadding(pad, pad, pad, pad);
+        listColumn.setClipToPadding(false);
         ScrollView scroll = new ScrollView(context);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.addView(listColumn);
@@ -348,13 +380,48 @@ public final class GamePicker extends Activity implements DisplayManager.Display
 
     private void fillList() {
         rows.clear();
+        rowActions.clear();
         if (listColumn == null) return;
         Context context = listColumn.getContext();
         listColumn.removeAllViews();
-        optionsText = null;
-        if (optionsFor != null) { fillOptions(context); return; }
-        listColumn.addView(heading(context, "Choose a game"));
-        for (int i = 0; i < EmblemGames.ALL.length; i++) addRow(gameRow(context, i), 12);
+        listColumn.addView(strip(context));
+        String id = ids.get(game);
+        EmblemGames.Entry entry = EmblemGames.ALL[game];
+        noteText = new TextView(context);
+        noteText.setTextColor(Exalt.MUTED); noteText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        noteText.setPadding(dp(context, 4), dp(context, 12), dp(context, 4), dp(context, 2));
+        listColumn.addView(noteText);
+        if (moving) {
+            noteText.setText(note);
+            action(context, "Stop", () -> { GameStorage.stop = true; noteText.setText("Stopping…"); });
+            return;
+        }
+        if (confirmMove != null) {
+            boolean toCard = confirmMove;
+            noteText.setText(note);
+            action(context, toCard ? "Move to microSD card" : "Move to Internal Storage", () -> runMove(id, toCard));
+            action(context, "Cancel", () -> { confirmMove = null; note = null; refill(); });
+            return;
+        }
+        if (id == null) {
+            noteText.setText("Not set up yet. Setting it up takes about 5 to 15 minutes, from your own copy of the game.");
+            action(context, "Set up " + entry.name, () -> {
+                startActivity(new Intent(this, ExaltHome.class).putExtra(ExaltHome.EXTRA_ENTRY, game));
+                finish();
+            });
+        } else {
+            GameStorage.Place place = GameStorage.place(this, id);
+            boolean card = GameStorage.card(this) != null;
+            String where = place == GameStorage.Place.CARD ? "Its files are on the microSD card."
+                    : place == GameStorage.Place.CARD_MISSING ? GameStorage.CARD_OUT : "Its files are on internal storage.";
+            String text = entry.note + ". " + where + (EmblemGames.launchFailed(this, id) ? " It stopped last time." : "");
+            noteText.setText(note != null ? note + "\n" + text : text);
+            if (place != GameStorage.Place.CARD_MISSING) action(context, "Play", this::play);
+            action(context, "Add icon to launcher", () -> addToLauncher(id));
+            if (place == GameStorage.Place.INTERNAL && card) action(context, "Move to microSD card", () -> askMove(id, true));
+            if (place == GameStorage.Place.CARD) action(context, "Move to Internal Storage", () -> askMove(id, false));
+            action(context, "Saves and setup", () -> openPage(id));
+        }
         CheckBox auto = new CheckBox(context);
         auto.setText("Automatically start the last game on boot");
         auto.setTextColor(Exalt.INK); auto.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
@@ -363,88 +430,105 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         auto.setClickable(false); auto.setFocusable(false); // the line takes the tap and A
         auto.setPadding(dp(context, 10), dp(context, 12), dp(context, 14), dp(context, 12));
         auto.setBackground(rowBackground(context, 0x00000000));
-        addRow(auto, 18);
+        addRow(auto, 18, () -> {
+            EmblemGames.setAutoStart(this, !EmblemGames.autoStart(this));
+            auto.setChecked(EmblemGames.autoStart(this));
+        });
         TextView hint = new TextView(context);
-        hint.setText("With one game set up, EmblemDS always starts it. A: choose   Y: the game's options (storage, saves, setup)   B: close");
+        hint.setText("With one game set up, EmblemDS always starts it.   Left/right: game   A: choose   B: close");
         hint.setTextColor(Exalt.MUTED); hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         hint.setPadding(dp(context, 4), dp(context, 14), 0, 0);
         listColumn.addView(hint);
         showSelection();
     }
 
-    private static TextView heading(Context context, String text) {
-        TextView title = new TextView(context);
-        title.setText(text); title.setTextColor(Exalt.GOLD); title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        title.setTypeface(Typeface.DEFAULT_BOLD); title.setLetterSpacing(0.1f);
-        return title;
+    // --- the strip: which game is chosen ---------------------------------------------------------------
+
+    /** [ the game before | the chosen game, at half the width, its logo and name | the game after ], going round. */
+    private View strip(Context context) {
+        LinearLayout strip = new LinearLayout(context);
+        strip.setOrientation(LinearLayout.HORIZONTAL);
+        strip.setGravity(Gravity.CENTER_VERTICAL);
+        strip.setClipChildren(false); strip.setClipToPadding(false);
+        int count = EmblemGames.ALL.length;
+        int before = (game - 1 + count) % count, after = (game + 1) % count;
+        strip.addView(stripCell(context, before, false), new LinearLayout.LayoutParams(0, dp(context, 72), 1));
+        LinearLayout.LayoutParams middle = new LinearLayout.LayoutParams(0, dp(context, 96), 2);
+        middle.setMargins(dp(context, 8), dp(context, 6), dp(context, 8), dp(context, 6));
+        strip.addView(stripCell(context, game, true), middle);
+        strip.addView(stripCell(context, after, false), new LinearLayout.LayoutParams(0, dp(context, 72), 1));
+        return strip;
     }
 
-    // --- a game's options: where its files are, its page -------------------------------------------
-
-    /** The options of optionsFor, on the list's screen: moving its files between internal storage and a microSD card, its page. */
-    private void fillOptions(Context context) {
-        optionActions.clear();
-        String id = optionsFor;
-        EmblemGames.Entry game = EmblemGames.entry(id);
-        listColumn.addView(heading(context, game.name));
-        optionsText = new TextView(context);
-        optionsText.setTextColor(Exalt.INK); optionsText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        optionsText.setPadding(dp(context, 4), dp(context, 10), dp(context, 4), dp(context, 4));
-        listColumn.addView(optionsText);
-        if (moving) {
-            optionsText.setText(optionsNote);
-            option(context, "Stop", () -> { GameStorage.stop = true; optionsText.setText("Stopping…"); });
-            return;
+    private View stripCell(Context context, int index, boolean chosen) {
+        EmblemGames.Entry entry = EmblemGames.ALL[index];
+        String id = ids.get(index);
+        LinearLayout cell = new LinearLayout(context);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setGravity(Gravity.CENTER);
+        int pad = dp(context, 6);
+        cell.setPadding(pad, pad, pad, pad);
+        GradientDrawable back = new GradientDrawable();
+        back.setCornerRadius(dp(context, 14));
+        back.setColor(chosen ? Exalt.FOCUS : 0xFF161C33);
+        if (chosen) {
+            back.setStroke(dp(context, 2), Exalt.GOLD);
+            // the glow: a gold shadow round the chosen game
+            cell.setElevation(dp(context, 10));
+            cell.setOutlineAmbientShadowColor(Exalt.GOLD);
+            cell.setOutlineSpotShadowColor(Exalt.GOLD);
         }
-        if (confirmMove != null) {
-            boolean toCard = confirmMove;
-            optionsText.setText(optionsNote);
-            option(context, toCard ? "Move to microSD card" : "Move to Internal Storage", () -> runMove(id, toCard));
-            option(context, "Cancel", () -> { confirmMove = null; optionsNote = null; refill(); });
-            return;
+        cell.setBackground(back);
+        ImageView picture = new ImageView(context);
+        Bitmap logo = chosen && id != null ? CartArt.logo(context, id) : null;
+        Bitmap icon = id == null ? null : CartArt.icon(context, id);
+        int size = dp(context, chosen ? 44 : 32);
+        if (logo != null) {
+            picture.setImageBitmap(logo);
+            picture.setAdjustViewBounds(true);
+            cell.addView(picture, new LinearLayout.LayoutParams(-2, size));
+        } else if (icon != null) {
+            picture.setImageBitmap(icon);
+            picture.getDrawable().setFilterBitmap(false);
+            cell.addView(picture, new LinearLayout.LayoutParams(size, size));
         }
-        GameStorage.Place place = GameStorage.place(this, id);
-        boolean card = GameStorage.card(this) != null;
-        String where = place == GameStorage.Place.INTERNAL ? "Its files are on internal storage." + (card ? "" : " Put in a microSD card to move them there.")
-                : place == GameStorage.Place.CARD ? "Its files are on the microSD card. Its code and saves are on internal storage."
-                : GameStorage.CARD_OUT;
-        optionsText.setText(optionsNote != null ? optionsNote + "\n\n" + where : where);
-        if (place == GameStorage.Place.INTERNAL && card) option(context, "Move to microSD card", () -> askMove(id, true));
-        if (place == GameStorage.Place.CARD) option(context, "Move to Internal Storage", () -> askMove(id, false));
-        option(context, "Saves and setup", () -> openPage(id));
-        option(context, "Back", this::closeOptions);
+        TextView name = new TextView(context);
+        name.setText(chosen ? entry.name : EmblemGames.shortName(entry));
+        name.setTextColor(chosen ? Exalt.INK : Exalt.MUTED);
+        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, chosen ? 14 : 12);
+        name.setTypeface(chosen ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+        name.setGravity(Gravity.CENTER);
+        name.setSingleLine(true); name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        cell.addView(name, new LinearLayout.LayoutParams(-2, -2));
+        cell.setAlpha(id != null ? (chosen ? 1f : 0.75f) : (chosen ? 0.8f : 0.45f));
+        if (!chosen) cell.setOnClickListener(v -> chooseGame(index));
+        return cell;
     }
 
-    private void option(Context context, String label, Runnable action) {
-        TextView line = new TextView(context);
-        line.setText(label); line.setTextColor(Exalt.INK); line.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        line.setTypeface(Typeface.DEFAULT_BOLD);
-        int pad = dp(context, 14);
-        line.setPadding(pad, pad, pad, pad);
-        line.setBackground(rowBackground(context, Exalt.FOCUS));
-        optionActions.add(action);
-        addRow(line, 10);
-    }
-
-    /** Shows the list again as it is now (games or options), the first line pointed at. */
-    private void refill() {
-        selected = 0;
-        fillList();
-        showSelection();
-    }
-
-    private void openOptions(String id, String note) {
-        optionsFor = id; optionsNote = note; confirmMove = null;
+    /** The chosen game becomes index: the strip, its lines and the cart on the top screen follow. */
+    private void chooseGame(int index) {
+        if (moving || starting) return;
+        game = (index + EmblemGames.ALL.length) % EmblemGames.ALL.length;
+        confirmMove = null; note = null;
         refill();
     }
 
-    private void closeOptions() {
-        if (moving) return;
-        String id = optionsFor;
-        optionsFor = null; optionsNote = null; confirmMove = null;
-        loadGames();
+    // --- the chosen game's lines ------------------------------------------------------------------------
+
+    private void action(Context context, String label, Runnable run) {
+        TextView line = new TextView(context);
+        line.setText(label); line.setTextColor(Exalt.INK); line.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        line.setTypeface(Typeface.DEFAULT_BOLD);
+        int pad = dp(context, 13);
+        line.setPadding(pad, pad, pad, pad);
+        line.setBackground(rowBackground(context, Exalt.FOCUS));
+        addRow(line, 10, run);
+    }
+
+    /** Shows the lower screen again as it is now, its first line pointed at. */
+    private void refill() {
+        selected = 0;
         fillList();
-        selected = Math.max(0, ids.indexOf(id));
         showSelection();
     }
 
@@ -456,8 +540,9 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     /** The move's question: how much it copies, the free space, and that a running game ends. */
     private void askMove(String id, boolean toCard) {
         confirmMove = toCard;
-        optionsNote = "Measuring the game's files…";
+        note = "Measuring the game's files…";
         refill();
+        int asked = game;
         Context app = getApplicationContext();
         new Thread(() -> {
             String text;
@@ -469,18 +554,18 @@ public final class GamePicker extends Activity implements DisplayManager.Display
                 String running = runningGame(app);
                 if (id.equals(running)) text += "\n\n" + EmblemGames.entry(id).name + " is running: moving its files ends it. Unsaved progress will be lost; in-game saves and save states are kept.";
             } catch (Exception e) { text = e.getMessage(); }
-            String note = text;
+            String measured = text;
             handler.post(() -> {
-                if (isDestroyed() || !id.equals(optionsFor) || confirmMove == null || moving) return;
-                optionsNote = note;
-                if (optionsText != null) optionsText.setText(note);
+                if (isDestroyed() || game != asked || confirmMove == null || moving) return;
+                note = measured;
+                if (noteText != null) noteText.setText(measured);
             });
         }, "emblem-measure").start();
     }
 
     private void runMove(String id, boolean toCard) {
         moving = true; confirmMove = null;
-        optionsNote = "Starting…";
+        note = "Starting…";
         refill();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         Context app = getApplicationContext();
@@ -490,8 +575,8 @@ public final class GamePicker extends Activity implements DisplayManager.Display
                 if (id.equals(runningGame(app))) endGame(app);
                 GameStorage.move(app, id, toCard, (copied, total) -> handler.post(() -> {
                     String text = String.format(java.util.Locale.ROOT, "Copying… %.1f of %.1f GB", copied / 1e9, total / 1e9);
-                    optionsNote = text;
-                    if (optionsText != null && moving) optionsText.setText(text);
+                    note = text;
+                    if (noteText != null && moving) noteText.setText(text);
                 }));
                 done = toCard ? "Moved to the microSD card." : "Moved to internal storage.";
             } catch (Exception e) {
@@ -503,56 +588,57 @@ public final class GamePicker extends Activity implements DisplayManager.Display
                 moving = false;
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 if (isDestroyed()) return;
-                optionsFor = id; optionsNote = result;
+                note = result;
                 refill();
             });
         }, "emblem-move").start();
     }
 
-    private View gameRow(Context context, int index) {
-        EmblemGames.Entry game = EmblemGames.ALL[index];
-        String id = ids.get(index);
-        LinearLayout row = new LinearLayout(context);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        int pad = dp(context, 12);
-        row.setPadding(pad, pad, pad, pad);
-        row.setBackground(rowBackground(context, id != null ? Exalt.FOCUS : 0xFF161C33));
-        ImageView icon = new ImageView(context);
-        Bitmap art = id == null ? null : CartArt.icon(context, id);
-        if (art != null) { icon.setImageBitmap(art); icon.getDrawable().setFilterBitmap(false); }
-        else {
-            GradientDrawable blank = new GradientDrawable(); blank.setColor(0xFF242B45); blank.setCornerRadius(dp(context, 6));
-            icon.setBackground(blank);
+    // --- an icon on the home screen that starts one game ---------------------------------------------
+
+    /**
+     * Asks the launcher to pin an icon that starts the game straight away (EXTRA_LAUNCH), with the game's own HOME
+     * Menu icon from the player's file and its name. The launcher shows its own confirmation.
+     */
+    private void addToLauncher(String id) {
+        android.content.pm.ShortcutManager shortcuts = getSystemService(android.content.pm.ShortcutManager.class);
+        if (shortcuts == null || !shortcuts.isRequestPinShortcutSupported()) {
+            showNote("This device's launcher can't add icons for apps.");
+            return;
         }
-        row.addView(icon, new LinearLayout.LayoutParams(dp(context, 48), dp(context, 48)));
-        LinearLayout words = new LinearLayout(context);
-        words.setOrientation(LinearLayout.VERTICAL);
-        words.setPadding(dp(context, 14), 0, 0, 0);
-        TextView name = new TextView(context);
-        name.setText(game.name); name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        name.setTextColor(id != null ? Exalt.INK : 0xFF7A829C); name.setTypeface(Typeface.DEFAULT_BOLD);
-        words.addView(name);
-        TextView note = new TextView(context);
-        GameStorage.Place place = id == null ? null : GameStorage.place(context, id);
-        note.setText(id == null ? "Not set up: choose to set it up" : game.note
-                + (place == GameStorage.Place.CARD ? " · on microSD card" : place == GameStorage.Place.CARD_MISSING ? " · microSD card not in" : "")
-                + (EmblemGames.launchFailed(context, id) ? " · stopped last time" : ""));
-        note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13); note.setTextColor(id != null ? Exalt.MUTED : 0xFF59607A);
-        words.addView(note);
-        row.addView(words, new LinearLayout.LayoutParams(0, -2, 1));
-        row.setAlpha(id != null ? 1f : 0.7f);
-        return row;
+        EmblemGames.Entry entry = EmblemGames.entry(id);
+        Bitmap icon = CartArt.icon(this, id);
+        android.graphics.drawable.Icon picture = icon != null
+                ? android.graphics.drawable.Icon.createWithBitmap(Bitmap.createScaledBitmap(icon, 192, 192, true))
+                : android.graphics.drawable.Icon.createWithResource(this, getApplicationInfo().icon);
+        Intent launch = new Intent(Intent.ACTION_MAIN).setClass(this, GamePicker.class).putExtra(EXTRA_LAUNCH, id)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        android.content.pm.ShortcutInfo info = new android.content.pm.ShortcutInfo.Builder(this, "game-" + id)
+                .setShortLabel(entry.name).setLongLabel(entry.name).setIcon(picture).setIntent(launch).build();
+        try {
+            // an icon added before keeps its place; its picture and name are brought up to date
+            for (android.content.pm.ShortcutInfo pinned : shortcuts.getPinnedShortcuts())
+                if (pinned.getId().equals(info.getId())) { shortcuts.updateShortcuts(java.util.Collections.singletonList(info)); showNote(entry.name + " already has an icon on the home screen."); return; }
+            if (!shortcuts.requestPinShortcut(info, null)) showNote("The launcher didn't take the icon.");
+        } catch (IllegalStateException | IllegalArgumentException e) {
+            Log.w(TAG, "Pinning a shortcut for " + id, e);
+            showNote("The launcher didn't take the icon: " + e.getMessage());
+        }
     }
 
-    private void addRow(View view, int gapDp) {
+    private void showNote(String text) {
+        note = text;
+        if (noteText != null) noteText.setText(text);
+    }
+
+    private void addRow(View view, int gapDp, Runnable run) {
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.topMargin = dp(view.getContext(), gapDp);
         listColumn.addView(view, params);
         int index = rows.size();
         view.setOnClickListener(v -> { selected = index; showSelection(); activate(); });
-        view.setOnLongClickListener(v -> { selected = index; showSelection(); manage(); return true; });
         rows.add(view);
+        rowActions.add(run);
     }
 
     /** "Activated" marks the D-pad's choice: the lower screen's window never takes focus (the keys stay here). */
@@ -573,14 +659,13 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     }
 
     private void showSelection() {
+        if (cartStage != null) cartStage.choose(game);
+        showStatus();
         if (rows.isEmpty()) return;
         selected = Math.max(0, Math.min(selected, rows.size() - 1));
         for (int i = 0; i < rows.size(); i++) rows.get(i).setActivated(i == selected);
         View row = rows.get(selected);
         row.post(() -> row.requestRectangleOnScreen(new Rect(0, 0, row.getWidth(), row.getHeight()), false));
-        if (optionsFor != null) return; // the carts stay on the game whose options these are
-        if (selected < EmblemGames.ALL.length && cartStage != null) cartStage.choose(selected);
-        if (selected < EmblemGames.ALL.length) showStatus();
     }
 
     // --- choosing ---------------------------------------------------------------------------------
@@ -590,26 +675,24 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         int code = event.getKeyCode();
         boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
         switch (code) {
-            case KeyEvent.KEYCODE_DPAD_UP: case KeyEvent.KEYCODE_DPAD_LEFT:
-            case KeyEvent.KEYCODE_DPAD_DOWN: case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_DPAD_LEFT: case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_BUTTON_L1: case KeyEvent.KEYCODE_BUTTON_R1:
+                // the game: the strip on the lower screen and the carts on the top one
+                if (down) chooseGame(game + (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_BUTTON_L1 ? -1 : 1));
+                return true;
+            case KeyEvent.KEYCODE_DPAD_UP: case KeyEvent.KEYCODE_DPAD_DOWN:
                 if (down && !rows.isEmpty()) {
-                    // The list runs down the lower screen and the carts across the top one: both ways move along it
-                    boolean back = code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_LEFT;
-                    selected = (selected + (back ? -1 : 1) + rows.size()) % rows.size();
+                    selected = (selected + (code == KeyEvent.KEYCODE_DPAD_UP ? -1 : 1) + rows.size()) % rows.size();
                     showSelection();
                 }
                 return true;
             case KeyEvent.KEYCODE_BUTTON_A: case KeyEvent.KEYCODE_DPAD_CENTER: case KeyEvent.KEYCODE_ENTER:
                 if (down && event.getRepeatCount() == 0) activate();
                 return true;
-            case KeyEvent.KEYCODE_BUTTON_Y:
-                if (down && event.getRepeatCount() == 0) manage();
-                return true;
             case KeyEvent.KEYCODE_BUTTON_B:
                 if (!down) {
-                    if (optionsFor == null) finish();
-                    else if (confirmMove != null) { confirmMove = null; optionsNote = null; refill(); }
-                    else closeOptions();
+                    if (confirmMove != null) { confirmMove = null; note = null; refill(); }
+                    else if (!moving) finish();
                 }
                 return true;
             default:
@@ -617,29 +700,17 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         }
     }
 
-    /** A or a tap: a set-up game starts, one that isn't offers setup, the option flips. */
+    /** A or a tap: the pointed-at line. */
     private void activate() {
-        if (starting || selected < 0 || selected >= rows.size()) return;
-        if (optionsFor != null) { if (selected < optionActions.size()) optionActions.get(selected).run(); return; }
-        if (selected >= EmblemGames.ALL.length) {
-            EmblemGames.setAutoStart(this, !EmblemGames.autoStart(this));
-            ((CheckBox) rows.get(selected)).setChecked(EmblemGames.autoStart(this));
-            return;
-        }
-        EmblemGames.Entry game = EmblemGames.ALL[selected];
-        String id = ids.get(selected);
-        if (id == null) {
-            int index = selected;
-            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(game.name + " isn't set up")
-                    .setMessage("Set it up now from your own copy of the game? It takes about 5 to 15 minutes.")
-                    .setPositiveButton("Set up", (d, w) -> {
-                        startActivity(new Intent(this, ExaltHome.class).putExtra(ExaltHome.EXTRA_ENTRY, index));
-                        finish();
-                    })
-                    .setNegativeButton("Not now", null).show();
-            return;
-        }
-        if (GameStorage.place(this, id) == GameStorage.Place.CARD_MISSING) { openOptions(id, null); return; }
+        if (starting || selected < 0 || selected >= rowActions.size()) return;
+        rowActions.get(selected).run();
+    }
+
+    /** Play: the chosen game starts (after the switch warning when another game still runs). */
+    private void play() {
+        String id = ids.get(game);
+        if (id == null || starting || moving) return;
+        if (GameStorage.place(this, id) == GameStorage.Place.CARD_MISSING) { refill(); return; }
         if (EmblemGames.launchFailed(this, id)) { openPage(id); return; }
         String running = runningGame(this);
         if (running != null && !running.equals(id)) {
@@ -650,15 +721,6 @@ public final class GamePicker extends Activity implements DisplayManager.Display
             return;
         }
         start(id);
-    }
-
-    /** Y or a long press: the pointed-at game's options (where its files are, its page), or its setup. */
-    private void manage() {
-        if (starting || optionsFor != null || selected >= EmblemGames.ALL.length) return;
-        String id = ids.get(selected);
-        if (id != null) { openOptions(id, null); return; }
-        startActivity(new Intent(this, ExaltHome.class).putExtra(ExaltHome.EXTRA_ENTRY, selected));
-        finish();
     }
 
     /** The cart slots in, then the game starts (its own process ended first if it runs another game). */
@@ -685,7 +747,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
             GameLaunch.start(this, GameLaunch.intent(this, id));
             finish();
         } catch (Exception e) {
-            if (GameStorage.place(this, id) == GameStorage.Place.CARD_MISSING) { starting = false; openOptions(id, null); return; }
+            if (GameStorage.place(this, id) == GameStorage.Place.CARD_MISSING) { starting = false; game = Math.max(0, ids.indexOf(id)); refill(); return; }
             EmblemGames.setLaunchFailed(this, id, true);
             starting = false;
             startActivity(new Intent(this, ExaltHome.class).putExtra(ExaltHome.EXTRA_GAME, id));

@@ -55,6 +55,13 @@ final class EmblemGames {
             null, new String[][]{{"60 fps", "Combat 60 fps"}}, false, false);
     static final Entry[] ALL = {AWAKENING, ECHOES, FATES};
 
+    /** The game's name without "Fire Emblem" and its subtitle, for where there is little room: "Awakening", "Echoes", "Fates". */
+    static String shortName(Entry e) {
+        String name = e.name.startsWith("Fire Emblem ") ? e.name.substring("Fire Emblem ".length()) : e.name;
+        int colon = name.indexOf(':');
+        return colon > 0 ? name.substring(0, colon) : name;
+    }
+
     /** Whether a title is Awakening (the only one with EmblemDS's own mods). */
     static boolean isAwakening(String id) { return AWAKENING.id.equals(id); }
 

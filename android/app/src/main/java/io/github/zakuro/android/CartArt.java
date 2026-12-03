@@ -50,6 +50,11 @@ final class CartArt {
     static Bitmap icon(Context c, String id) { return read(new File(folder(c, id), "icon.bin")); }
     /** The picture from the game's banner, or null (none, or not read yet). */
     static Bitmap banner(Context c, String id) { return read(new File(folder(c, id), "banner.bin")); }
+    /** The game's logo from its banner when the banner has one (a picture with transparency, as Echoes'), else null. */
+    static Bitmap logo(Context c, String id) {
+        Bitmap banner = banner(c, id);
+        return banner != null && banner.hasAlpha() && !opaque(banner) ? banner : null;
+    }
     static boolean extracted(Context c, String id) { return new File(folder(c, id), "icon.bin").isFile(); }
 
     /** w, h (little endian), RGBA. */
