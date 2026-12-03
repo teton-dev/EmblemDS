@@ -250,6 +250,18 @@ fn main() {
     if let Some(bits) = std::env::var("ZAKURO_EXPERIMENT").ok().and_then(|bits| bits.parse().ok()) {
         zakuro_gpu::EXPERIMENT.store(bits, std::sync::atomic::Ordering::Relaxed);
     }
+    // ZAKURO_WAIT_WARM=1 lets the launch warm-up of the shader programs and pipelines saved
+    // the last time finish before the first frame, as it has long before a battle in the app.
+    // the programs queued to warm up are not compiled for the game meanwhile, which shades
+    // them in the interpreter, so a run started at once measures the warm-up too
+    if std::env::var("ZAKURO_WAIT_WARM").is_ok_and(|v| v == "1") {
+        let started = std::time::Instant::now();
+        let left = || zakuro_gpu::WARM_LEFT.iter().map(|left| left.load(std::sync::atomic::Ordering::Relaxed)).sum::<usize>();
+        while left() > 0 && started.elapsed() < std::time::Duration::from_secs(120) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        println!("warm-up done in {:?}, {} left", started.elapsed(), left());
+    }
     // the waits counted while loading are not the run's
     let _ = (zakuro_gpu::take_wait_stats(), zakuro_gpu::take_caller_stats());
     while frame < frames {
