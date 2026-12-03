@@ -238,3 +238,159 @@ No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its ba
 0019A998 E3A01000
 0019A9F4 E3A01001
 0019AF30 EA0E3072
+Combat 60 fps | rev0 | Awakening-Port | Battles, and the swirls into and out of them, run at 60 fps, at the speed they always had. A battle asks for 2 vblanks a frame (30 fps); it gets 1, with a frame taking 2 when it runs late, counting for both. The battle's characters already move by the time that passed, and the swirl's clock, the zoom and the fade of its trail and of a special attack's, and a battle sequence's waits are made to keep their time too. A few things counting frames still run a little shorter, about a third of a second over a battle
+# the code at 0x527200, its source; assembled with the NDK's clang (--target=armv6k-none-eabi
+# -mfloat-abi=hard -mfpu=vfpv2) and ld.lld -Ttext=0x527200 --defsym=swirl_clock_back=0x1E2DB0
+# --defsym=wait_back=0x321AB8. the frame pacing is at 0x5C84C0 (+0x10 the fewest vblanks a
+# frame, +0x14 the most, +0x1C this frame's delta), the setter 0x408300; battles ask for 2 at
+# 0x41ACC0 and 0x17C80C; the swirl's clock is 0x1E2D8C, its curves 0x1E2624; the trail's
+# zoom 0x177848; the glow pass's composite 0x19A918; MapSequenceBattleCommon::ProcWaitMSec
+# 0x321AB0.
+#   @ eq when a battle runs at 60: min 1, max 2 (what request sets) and this frame's delta 1
+#   .macro sixty
+#       ldr r12, =0x5C84D0
+#       ldr r12, [r12]
+#       cmp r12, #1
+#       ldreq r12, =0x5C84D4
+#       ldreq r12, [r12]
+#       cmpeq r12, #2
+#       ldreq r12, =0x5C84DC
+#       ldreq r12, [r12]
+#       cmpeq r12, #1
+#   .endm
+#   request:                        @ the battle's request for 2 vblanks a frame, from 0x41ACC8 and 0x17C814
+#       ldr r1, =0x5C84C0           @ the frame pacing
+#       mov r0, #1
+#       str r0, [r1, #0x10]         @ at least 1 vblank a frame
+#       str r0, [r1, #0x1C]         @ this frame's delta
+#       mov r0, #2
+#       str r0, [r1, #0x14]         @ at most 2, a slow frame counts for both
+#       mov r0, #0
+#       str r0, [r1, #0x18]         @ no override
+#       bx lr
+#   time:                           @ the swirl's clock, from 0x1E2DAC: s0 += 1 a frame, 0.5 at 60
+#       sixty
+#       vaddne.f32 s0, s0, s16
+#       bne back_time
+#       vldr s2, half
+#       vadd.f32 s0, s0, s2
+#   back_time:
+#       b swirl_clock_back
+#   zoom:                           @ the trail's zoom a frame, from 0x1778B8: half at 60
+#       vcvt.f32.u32 s20, s0
+#       sixty
+#       bxne lr
+#       vldr s0, half
+#       vmul.f32 s20, s20, s0
+#       bx lr
+#   blend:                          @ how much of the trail stays a frame, from 0x19AB80: its square root at 60
+#       ldrb r1, [r6, #9]
+#       sixty
+#       bxne lr
+#       vmov s0, r1
+#       vcvt.f32.u32 s0, s0
+#       vldr s1, full
+#       vmul.f32 s0, s0, s1
+#       vsqrt.f32 s0, s0
+#       vcvt.u32.f32 s0, s0
+#       vmov r1, s0
+#       bx lr
+#   wait:                           @ a battle sequence's wait, from 0x321AB0: a frame less each frame, every other frame at 60
+#       ldr r1, [r0, #0x30]
+#       sub r2, r1, #1
+#       sixty
+#       bne back_wait
+#       ldr r12, =0x5C84C0          @ the main loop's frames
+#       ldr r12, [r12]
+#       tst r12, #1
+#       movne r2, r1
+#   back_wait:
+#       b wait_back
+#   .ltorg
+#   half: .float 0.5
+#   full: .float 255.0
+00527200 E59F111C
+00527204 E3A00001
+00527208 E5810010
+0052720C E581001C
+00527210 E3A00002
+00527214 E5810014
+00527218 E3A00000
+0052721C E5810018
+00527220 E12FFF1E
+00527224 E59FC0FC
+00527228 E59CC000
+0052722C E35C0001
+00527230 059FC0F4
+00527234 059CC000
+00527238 035C0002
+0052723C 059FC0EC
+00527240 059CC000
+00527244 035C0001
+00527248 1E300A08
+0052724C 1A000001
+00527250 ED9F1A37
+00527254 EE300A01
+00527258 EAF2EED4
+0052725C EEB8AA40
+00527260 E59FC0C0
+00527264 E59CC000
+00527268 E35C0001
+0052726C 059FC0B8
+00527270 059CC000
+00527274 035C0002
+00527278 059FC0B0
+0052727C 059CC000
+00527280 035C0001
+00527284 112FFF1E
+00527288 ED9F0A29
+0052728C EE2AAA00
+00527290 E12FFF1E
+00527294 E5D61009
+00527298 E59FC088
+0052729C E59CC000
+005272A0 E35C0001
+005272A4 059FC080
+005272A8 059CC000
+005272AC 035C0002
+005272B0 059FC078
+005272B4 059CC000
+005272B8 035C0001
+005272BC 112FFF1E
+005272C0 EE001A10
+005272C4 EEB80A40
+005272C8 EDDF0A1A
+005272CC EE200A20
+005272D0 EEB10AC0
+005272D4 EEBC0AC0
+005272D8 EE101A10
+005272DC E12FFF1E
+005272E0 E5901030
+005272E4 E2412001
+005272E8 E59FC038
+005272EC E59CC000
+005272F0 E35C0001
+005272F4 059FC030
+005272F8 059CC000
+005272FC 035C0002
+00527300 059FC028
+00527304 059CC000
+00527308 035C0001
+0052730C 1A000003
+00527310 E59FC00C
+00527314 E59CC000
+00527318 E31C0001
+0052731C 11A02001
+00527320 EAF7E9E4
+00527324 005C84C0
+00527328 005C84D0
+0052732C 005C84D4
+00527330 005C84DC
+00527334 3F000000
+00527338 437F0000
+00321AB0 EA08160A
+0019AB80 EB0E31C3
+001778B8 EB0EBE67
+001E2DAC EA0D111C
+0017C814 EB0EAA79
+0041ACC8 EB04314C
