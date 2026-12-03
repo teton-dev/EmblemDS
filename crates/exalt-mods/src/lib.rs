@@ -49,4 +49,14 @@ mod tests {
         assert!(awakening_layers(USA));
         assert!(!awakening_layers(ECHOES_USA));
     }
+
+    /// Fates Special Edition's title ID is not confirmed yet (no dump): any title that isn't
+    /// Awakening USA, whatever its ID, gets no overrides and no layers.
+    #[test]
+    fn a_title_without_an_entry_gets_nothing_of_awakening() {
+        for id in [0x0004_0000_0017_9800, 0x0004_0000_0000_0000, u64::MAX] {
+            assert!(overrides(id).is_empty());
+            assert!(!awakening_layers(id));
+        }
+    }
 }

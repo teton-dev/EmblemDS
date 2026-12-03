@@ -42,11 +42,17 @@ final class ModLayout {
         final List<String> notes = new ArrayList<>();
     }
 
-    /** The game's region as the names mods use for it in file names. */
+    /**
+     * The game's region as the names mods use for it in file names. EmblemDS's games are known by their cart codes
+     * (EmblemGames), whose last letter is the region; that also covers Fates Special Edition, whose title ID is only
+     * known from the player's file. Awakening's EUR release has no entry (setup refuses it) and is named here.
+     */
     private static String[] regionNames(String titleId) {
-        switch (titleId.toUpperCase(Locale.ROOT)) {
-            case "00040000000A0500": case "00040000001B4000": return new String[]{"na", "us", "usa"};
-            case "000400000009F100": return new String[]{"eu", "pal", "eur"};
+        if (titleId.equalsIgnoreCase("000400000009F100")) return new String[]{"eu", "pal", "eur"};
+        String code = EmblemGames.entry(titleId.toUpperCase(Locale.ROOT)).code;
+        switch (code.charAt(code.length() - 1)) {
+            case 'E': return new String[]{"na", "us", "usa"};
+            case 'P': return new String[]{"eu", "pal", "eur"};
             default: return new String[]{"jp", "jpn"};
         }
     }
