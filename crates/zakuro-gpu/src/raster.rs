@@ -757,6 +757,15 @@ impl Drop for Prepared {
     }
 }
 
+/// a vector from Spares, given back when it is dropped.
+struct Pooled<T: Spare>(Vec<T>);
+
+impl<T: Spare> Drop for Pooled<T> {
+    fn drop(&mut self) {
+        Spare::give(std::mem::take(&mut self.0));
+    }
+}
+
 impl Drop for Placement {
     fn drop(&mut self) {
         Spare::give(std::mem::take(&mut self.placed));
@@ -3508,13 +3517,15 @@ fn primitives<'a>(
 }
 
 /// the vertices of each triangle out of count of them, for a list, a strip
-/// (1) or a fan (2).
-fn assemble(topology: u32, count: usize) -> Vec<(usize, usize, usize)> {
-    match topology {
-        1 => (2..count).map(|i| if i % 2 == 0 { (i - 2, i - 1, i) } else { (i - 1, i - 2, i) }).collect(),
-        2 => (2..count).map(|i| (0, i - 1, i)).collect(),
-        _ => (0..count / 3).map(|t| (t * 3, t * 3 + 1, t * 3 + 2)).collect(),
-    }
+/// (1) or a fan (2), made as they are wanted rather than kept in a vector.
+fn assemble(topology: u32, count: usize) -> impl ExactSizeIterator<Item = (usize, usize, usize)> {
+    let triangles = if matches!(topology, 1 | 2) { count.saturating_sub(2) } else { count / 3 };
+    (0..triangles).map(move |t| match topology {
+        1 if t % 2 == 0 => (t, t + 1, t + 2),
+        1 => (t + 1, t, t + 2),
+        2 => (0, t + 1, t + 2),
+        _ => (t * 3, t * 3 + 1, t * 3 + 2),
+    })
 }
 
 /// assembles shaded vertices into triangles the way the primitive configuration
@@ -3691,7 +3702,7 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
             }
         }
     }
-    let (processed, placed_here);
+    let (shaded_here, placed_here);
     // the order goes to the software path the GPU falls back on alone
     #[cfg_attr(not(feature = "vulkan"), allow(unused_variables))]
     let (shaded, order, placement) = match vertices {
@@ -3701,9 +3712,10 @@ fn rasterize<M: GpuMemory>(registers: &[u32], memory: &mut M, resources: &mut Re
             (shaded, None, &placed_here)
         }
         Vertices::Unshaded { vertex_shader, geometry_shader, inputs, order } => {
-            processed = process_vertices(registers, vertex_shader, geometry_shader, inputs, order);
-            placed_here = place(registers, &processed.0, processed.1, viewport);
-            (&processed.0[..], processed.1, &placed_here)
+            let (shaded, order) = process_vertices(registers, vertex_shader, geometry_shader, inputs, order);
+            shaded_here = Pooled(shaded);
+            placed_here = place(registers, &shaded_here.0, order, viewport);
+            (&shaded_here.0[..], order, &placed_here)
         }
         // arrays the GPU did not draw, which the CPU decodes first
         #[cfg(feature = "vulkan")]
@@ -7550,7 +7562,7 @@ mod tests {
                 let mut indices = vec![99];
                 assemble_into(topology, count, |i| 100 + i as u32, &mut indices);
                 let triangles: Vec<u32> =
-                    assemble(topology, count).into_iter().flat_map(|(a, b, c)| [a, b, c].map(|i| 100 + i as u32)).collect();
+                    assemble(topology, count).flat_map(|(a, b, c)| [a, b, c].map(|i| 100 + i as u32)).collect();
                 assert_eq!(indices, triangles, "topology {topology}, {count} vertices");
             }
         }
