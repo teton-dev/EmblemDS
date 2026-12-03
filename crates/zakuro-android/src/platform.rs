@@ -268,14 +268,26 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
 pub fn stats(app: &AndroidApp, text: &str) {
     java_text(app, "updateNativeStats", text);
 }
-/// ADPF hint session for the calling thread (must be the emulation thread).
+/// ADPF hint session for the calling thread (must be the emulation thread) and the rayon
+/// workers it hands vertex shading to: the emulation thread waits on them for the draws it
+/// reaches before they finish (about 5 ms a frame in Echoes' battle on the Retroid Pocket Duo,
+/// PLAN.MD), so they need the boost the session gives as much as it does. The session keeps the
+/// threads it is made with, so the pool must already have its workers (RAYON_NUM_THREADS is set
+/// at the start of runtime::run).
 pub fn start_performance_hints(app: &AndroidApp, target_nanos: i64) {
+    extern "C" {
+        fn gettid() -> i32;
+    }
+    // SAFETY: gettid has no preconditions, here and on each worker
+    let workers = rayon::broadcast(|_| unsafe { gettid() });
     let result = with_activity(app, |env, activity| {
         let tid = env
             .call_static_method("android/os/Process", "myTid", "()I", &[])?
             .i()?;
-        let tids = env.new_int_array(1)?;
-        env.set_int_array_region(&tids, 0, &[tid])?;
+        let tids: Vec<i32> = std::iter::once(tid).chain(workers.iter().copied().filter(|&worker| worker != tid)).collect();
+        let array = env.new_int_array(tids.len() as i32)?;
+        env.set_int_array_region(&array, 0, &tids)?;
+        let tids = array;
         env.call_method(
             activity,
             "startPerformanceHints",

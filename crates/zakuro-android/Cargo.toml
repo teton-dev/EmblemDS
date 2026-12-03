@@ -26,6 +26,8 @@ ash = { version = "0.38", default-features = false, features = ["loaded", "std"]
 libloading = "0.8"
 jni = "0.21"
 log = "0.4"
+# the vertex-shading workers, whose threads join the performance hint session
+rayon.workspace = true
 ndk = { version = "0.9", features = ["audio", "media", "rwh_06", "api-level-28"] }
 ndk-sys = "0.6"
 raw-window-handle = "0.6"
