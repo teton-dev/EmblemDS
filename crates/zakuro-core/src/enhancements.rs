@@ -222,6 +222,32 @@ mod tests {
         assert!(tones(id, "rev1").is_empty());
     }
 
+    /// Echoes USA's 16:9: three projection builders' division by the aspect each become a call
+    /// into its hook in the zeros after the text, written before the calls that reach it.
+    #[test]
+    fn echoes_usa_widescreen_hooks_each_projection_builder() {
+        let id = 0x0004_0000_001B_4000;
+        let wide = for_title(id, "rev0").into_iter().find(|code| code.name == "16:9").unwrap();
+        let words: Vec<(u32, u32)> = wide
+            .lines
+            .iter()
+            .map(|line| (u32::from_str_radix(&line[..8], 16).unwrap(), u32::from_str_radix(&line[9..], 16).unwrap()))
+            .collect();
+        let (cave, calls) = words.split_at(words.len() - 3);
+        assert!(cave.iter().all(|&(addr, _)| (0x0052_7400..0x0052_8000).contains(&addr)), "after the No glow and Combat 60 fps caves, inside the text's last page");
+        // bl from each builder's vdiv to its hook: 0x527400, 0x527430, 0x527460
+        let target = |(site, word): (u32, u32)| site.wrapping_add(8).wrapping_add((((word << 8) as i32) >> 6) as u32);
+        assert!(calls.iter().all(|&(_, word)| word >> 24 == 0xEB));
+        let reached: Vec<(u32, u32)> = calls.iter().map(|&call| (call.0, target(call))).collect();
+        assert_eq!(reached, [(0x0012_BC2C, 0x0052_7400), (0x003E_2B70, 0x0052_7430), (0x0019_1DDC, 0x0052_7460)]);
+        // the aspect window, 1.6 up to 1.75, and the widening, 16/15
+        assert!(cave.contains(&(0x0052_7490, 0x3FCC_CCCD)) && cave.contains(&(0x0052_7494, 0x0013_3333)));
+        assert_eq!(f32::from_bits(cave.iter().find(|&&(addr, _)| addr == 0x0052_7498).unwrap().1), 16.0 / 15.0);
+        // the window holds 5:3 and leaves out 4:3 and 16:9
+        let inside = |aspect: f32| aspect.to_bits().wrapping_sub(0x3FCC_CCCD) < 0x0013_3333;
+        assert!(inside(5.0 / 3.0) && !inside(4.0 / 3.0) && !inside(16.0 / 9.0));
+    }
+
     /// Echoes' glow pass branches into code of its own at the end of the text, which leaves
     /// the pass out on steady frames and copies the scene onto itself for the tone.
     #[test]
