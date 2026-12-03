@@ -459,6 +459,7 @@ impl Gpu {
             if let Err(error) = hardware.filled(address, filled) {
                 log::error!("the GPU could not clear a buffer, {error}");
             }
+            hardware.watch_filled(memory);
         }
         self.resources.fill = buffer;
     }

@@ -2345,6 +2345,9 @@ pub struct Hardware {
     pipeline_cache: vk::PipelineCache,
     /// the file they are kept in, none for nowhere.
     kept_pipelines: Option<Arc<std::path::Path>>,
+    /// surfaces a memory fill just covered whole, whose shadow holds what
+    /// memory does exactly, for watch_filled.
+    filled_whole: Vec<usize>,
 }
 
 impl Hardware {
@@ -2613,6 +2616,7 @@ impl Hardware {
                 draws: 0,
                 pipeline_cache,
                 kept_pipelines,
+                filled_whole: Vec::new(),
             };
             let ring_usage = vk::BufferUsageFlags::VERTEX_BUFFER
                 | vk::BufferUsageFlags::INDEX_BUFFER
@@ -4394,6 +4398,10 @@ impl Hardware {
                     self.clear_rows(index, rows, &pixel)?;
                     let surface = &mut self.surfaces[index];
                     surface.keep_rows(rows.0 as usize * row..rows.1 as usize * row, &pixel);
+                    if rows == (0, surface.height) {
+                        self.filled_whole.push(index);
+                    }
+                    let surface = &mut self.surfaces[index];
                     // memory holds those rows as the image does now, what
                     // the GPU drew that has not come down is the rest. a
                     // buffer of another shape drawn over the filled rows
@@ -4505,8 +4513,25 @@ impl Hardware {
             surface.stale = None;
             surface.checked = false;
             surface.replaced();
+            self.filled_whole.push(index);
         }
         Ok(())
+    }
+
+    /// watches the memory of the surfaces the last fill covered whole, once
+    /// it is written: memory holds what their shadows do, so the next draw
+    /// into one need not compare them. dropped, the watch had it compare a
+    /// whole cleared buffer with its pixel (Echoes' battle clears its buffers
+    /// every frame, 0.3 ms a frame at 3x on the Duo).
+    pub(crate) fn watch_filled<M: GpuMemory>(&mut self, memory: &mut M) {
+        for index in std::mem::take(&mut self.filled_whole) {
+            let surface = &self.surfaces[index];
+            let (addr, size) = (surface.addr, surface.size());
+            // nothing since the fill made it compare again
+            if surface.stale.is_none() && (surface.pixel.is_some() || !surface.shadow.is_empty()) {
+                self.surfaces[index].watch = memory.watch(addr, size);
+            }
+        }
     }
 
     /// makes sure guest memory holds what the GPU drew over a range, before
