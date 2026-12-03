@@ -685,7 +685,7 @@ fn process_vertices<'a>(
     }
     // each vertex made once, by the threads that shade it
     let plan = VertexPlan::new(&map, registers[REG_VS_OUTPUT_MASK]);
-    let vertices = shade_with(vertex_shader, inputs, |outputs| plan.vertex(&outputs));
+    let vertices = shade_with(vertex_shader, inputs, Spare::take(inputs.len()), |outputs| plan.vertex(&outputs));
     (vertices, order)
 }
 
@@ -744,6 +744,90 @@ struct Placement {
     triangles: usize,
     clipped_away: u32,
     culled: u32,
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        Spare::give(std::mem::take(&mut self.shaded));
+    }
+}
+
+impl Drop for Placement {
+    fn drop(&mut self) {
+        Spare::give(std::mem::take(&mut self.placed));
+        Spare::give(std::mem::take(&mut self.indices));
+    }
+}
+
+/// vectors of draws' vertex work kept for the next draws to fill once a
+/// draw is done with them. a draw of thousands of vertices makes vectors of
+/// hundreds of KiB, which the allocator maps for the thread that shades it
+/// and unmaps on the thread that draws it, its pages faulted in zeroed each
+/// time (Echoes' battle, about 90 such draws a frame).
+#[derive(Default)]
+struct Spares {
+    vertices: Vec<Vec<Vertex>>,
+    screens: Vec<Vec<Screen>>,
+    words: Vec<Vec<u32>>,
+}
+
+/// the most vectors of a kind kept, and the largest kept, so that at most a
+/// few MiB wait here.
+const SPARES: usize = 8;
+const SPARE_BYTES: usize = 1 << 20;
+
+static SPARE: Mutex<Spares> = Mutex::new(Spares { vertices: Vec::new(), screens: Vec::new(), words: Vec::new() });
+
+/// the kinds of vector kept in Spares.
+trait Spare: Sized {
+    fn kept(spares: &mut Spares) -> &mut Vec<Vec<Self>>;
+
+    /// an empty vector for at least capacity items: the smallest kept that
+    /// holds them, else the largest kept grown, else a new one.
+    fn take(capacity: usize) -> Vec<Self> {
+        let found = SPARE.lock().ok().and_then(|mut spares| {
+            let kept = Self::kept(&mut spares);
+            let fits = (0..kept.len()).filter(|&i| kept[i].capacity() >= capacity).min_by_key(|&i| kept[i].capacity());
+            let at = fits.or_else(|| (0..kept.len()).max_by_key(|&i| kept[i].capacity()))?;
+            Some(kept.swap_remove(at))
+        });
+        let mut vector = found.unwrap_or_default();
+        vector.reserve(capacity);
+        vector
+    }
+
+    /// keeps a vector done with, emptied, unless it is too big or there are
+    /// enough of its kind.
+    fn give(mut vector: Vec<Self>) {
+        if vector.capacity() == 0 || vector.capacity() * size_of::<Self>() > SPARE_BYTES {
+            return;
+        }
+        vector.clear();
+        if let Ok(mut spares) = SPARE.lock() {
+            let kept = Self::kept(&mut spares);
+            if kept.len() < SPARES {
+                kept.push(vector);
+            }
+        }
+    }
+}
+
+impl Spare for Vertex {
+    fn kept(spares: &mut Spares) -> &mut Vec<Vec<Self>> {
+        &mut spares.vertices
+    }
+}
+
+impl Spare for Screen {
+    fn kept(spares: &mut Spares) -> &mut Vec<Vec<Self>> {
+        &mut spares.screens
+    }
+}
+
+impl Spare for u32 {
+    fn kept(spares: &mut Spares) -> &mut Vec<Vec<Self>> {
+        &mut spares.words
+    }
 }
 
 /// what a draw's vertex work reads besides the vertices, as the walk ahead
@@ -929,9 +1013,23 @@ pub(crate) fn hand_out<M: GpuMemory>(
         fixed_attributes: *fixed_attributes,
     });
     let job = Arc::new(Job { state: Mutex::new(Work::Waiting(fetched)), done: Condvar::new() });
-    let (shared, work) = (seen.clone(), job.clone());
-    rayon::spawn(move || work.run(&shared));
     Some(Handed { seen, writes, job })
+}
+
+impl Handed {
+    /// about how long the work takes: its vertices, a geometry shader's
+    /// several times over for the primitives it makes of them (Echoes'
+    /// battle: about 980 primitives a frame making 15.9k vertices).
+    pub(crate) fn weight(&self) -> u64 {
+        let vertices = self.seen.registers[REG_VERTEX_COUNT] as u64;
+        if self.seen.geometry_shader.is_some() { vertices * 8 } else { vertices }
+    }
+
+    /// hands the work to the pool's threads.
+    pub(crate) fn start(&self) {
+        let (shared, work) = (self.seen.clone(), self.job.clone());
+        rayon::spawn(move || work.run(&shared));
+    }
 }
 
 /// what the walk ahead read of a draw's vertices: the shader inputs of
@@ -1053,18 +1151,16 @@ fn place(registers: &[u32], shaded: &[Vertex], order: Option<&[usize]>, viewport
     let mut clipped_away = 0u32;
     let mut culled = 0u32;
     const OUTSIDE: u32 = u32::MAX;
-    let mut placed: Vec<Screen> = Vec::with_capacity(shaded.len());
-    let slots: Vec<u32> = shaded
-        .iter()
-        .map(|vertex| match inside(vertex).then(|| to_window(vertex)).flatten() {
-            Some(screen) => {
-                placed.push(screen);
-                placed.len() as u32 - 1
-            }
-            None => OUTSIDE,
-        })
-        .collect();
-    let mut indices: Vec<u32> = Vec::with_capacity(triangles * 3);
+    let mut placed: Vec<Screen> = Spare::take(shaded.len());
+    let mut slots: Vec<u32> = Spare::take(shaded.len());
+    slots.extend(shaded.iter().map(|vertex| match inside(vertex).then(|| to_window(vertex)).flatten() {
+        Some(screen) => {
+            placed.push(screen);
+            placed.len() as u32 - 1
+        }
+        None => OUTSIDE,
+    }));
+    let mut indices: Vec<u32> = Spare::take(triangles * 3);
     let culls = |p: &Screen, q: &Screen, r: &Screen| {
         let counter_clockwise = (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x) > 0.0;
         cull_mode != 0 && (counter_clockwise != flip.is_some()) == (cull_mode == 1)
@@ -1098,6 +1194,7 @@ fn place(registers: &[u32], shaded: &[Vertex], order: Option<&[usize]>, viewport
             indices.extend([first, first + i, first + i + 1]);
         }
     }
+    Spare::give(slots);
     Placement { placed, indices, triangles, clipped_away, culled }
 }
 
@@ -1234,26 +1331,37 @@ const PARALLEL_VERTICES: usize = 512;
 /// shader's.
 const PARALLEL_CHUNK: usize = 64;
 
+/// whether this thread is one of the pool's, whose work it can share out.
+/// the emulation thread is not: what it shares out it waits for until the
+/// pool's threads come to it, which at the draws they are busy shading for
+/// it is later than it would have done the work itself.
+fn in_pool() -> bool {
+    rayon::current_thread_index().is_some()
+}
+
 fn shade(registers: &[u32], unit: &ShaderUnit, inputs: &[[Vec4; shader::INPUT_REGISTERS]]) -> Vec<[Vec4; 16]> {
     let mask = registers[REG_VS_OUTPUT_MASK];
-    shade_with(unit, inputs, |outputs| pack_outputs(&outputs, mask))
+    shade_with(unit, inputs, Vec::new(), |outputs| pack_outputs(&outputs, mask))
 }
 
 /// runs the vertex shader over inputs, over threads when there are enough
 /// of them, and what to do with each one's outputs on the thread that made
-/// them, in the inputs' order.
+/// them, in the inputs' order, onto the end of made.
 fn shade_with<T: Send>(
     unit: &ShaderUnit,
     inputs: &[[Vec4; shader::INPUT_REGISTERS]],
+    mut made: Vec<T>,
     then: impl Fn([Vec4; shader::OUTPUT_REGISTERS]) -> T + Sync,
 ) -> Vec<T> {
-    if inputs.len() < PARALLEL_VERTICES {
-        return shader::run_vertices(unit, inputs).into_iter().map(then).collect();
+    if inputs.len() < PARALLEL_VERTICES || !in_pool() {
+        made.extend(shader::run_vertices(unit, inputs).into_iter().map(then));
+        return made;
     }
     // a few chunks a thread, handing out many small ones costs more than
     // the threads waiting on the last
     let chunk = (inputs.len() / (rayon::current_num_threads() * 4)).next_multiple_of(8).max(PARALLEL_CHUNK);
-    inputs.par_chunks(chunk).flat_map_iter(|chunk| shader::run_vertices(unit, chunk).into_iter().map(&then)).collect()
+    made.par_extend(inputs.par_chunks(chunk).flat_map_iter(|chunk| shader::run_vertices(unit, chunk).into_iter().map(&then)));
+    made
 }
 
 fn geometry_stage(
@@ -1290,12 +1398,12 @@ fn geometry_stage(
     // triangles made vertices where they were shaded
     let plan = VertexPlan::new(map, output_mask);
     let shade = |chunk: &[[Vec4; shader::INPUT_REGISTERS]]| -> Vec<Vertex> {
-        let triangles = shader::run_geometry_many(unit, chunk);
-        let mut vertices = Vec::with_capacity(triangles.len() * 3);
-        vertices.extend(triangles.iter().flatten().map(|outputs| plan.vertex(outputs)));
+        // a quad or so a primitive, as most emit
+        let mut vertices: Vec<Vertex> = Spare::take(chunk.len() * 6);
+        shader::run_geometry_with(unit, chunk, |triangle| vertices.extend(triangle.iter().map(|outputs| plan.vertex(outputs))));
         vertices
     };
-    let vertices: Vec<Vertex> = if invocations.len() < PARALLEL_VERTICES / 4 {
+    let vertices: Vec<Vertex> = if invocations.len() < PARALLEL_VERTICES / 4 || !in_pool() {
         shade(&invocations)
     } else {
         invocations.par_chunks(PARALLEL_CHUNK / 4).flat_map_iter(shade).collect()

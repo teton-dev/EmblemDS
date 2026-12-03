@@ -839,6 +839,16 @@ impl Gpu {
         scout.run_command_list(memory, &mut SoftwareRenderer::default(), paddr, size);
         std::mem::swap(&mut self.ahead, &mut scout.ahead);
         self.scout = Some(scout);
+        // the heaviest work first, all of it at once once the list is read: the
+        // real walk waited on the threads for the few draws that take long, a
+        // geometry shader's above all, which in the list's order started just
+        // before it reached them; and the threads, woken once, take the rest
+        // in turn rather than each draw waking one
+        let mut handed: Vec<&raster::Handed> = self.ahead.iter().flatten().collect();
+        handed.sort_by_key(|handed| std::cmp::Reverse(handed.weight()));
+        for handed in handed {
+            handed.start();
+        }
     }
 
     /// draws on the host's GPU from now on, rather than in software, and

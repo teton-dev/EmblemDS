@@ -745,6 +745,36 @@ pub fn run(unit: &ShaderUnit, state: &mut ShaderState) {
 /// at a time, giving their triangles one primitive after another, what
 /// running it on each in turn would give.
 pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) -> Vec<batch::Triangle> {
+    // most primitives emit a quad or so
+    let mut triangles = Vec::with_capacity(inputs.len() * 2);
+    run_geometry_into(unit, inputs, &mut triangles);
+    triangles
+}
+
+/// runs the geometry shader over the primitives' inputs as run_geometry_many
+/// does, handing each triangle emitted to then in order. the triangles go
+/// through a list each thread keeps: at 768 bytes a triangle, a list made
+/// for each draw was mapped and unmapped by the allocator every time.
+pub fn run_geometry_with(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]], then: impl FnMut(&[[Vec4; OUTPUT_REGISTERS]; 3])) {
+    /// the most triangles a thread keeps room for, 3 MiB.
+    const KEPT: usize = 4096;
+    thread_local! {
+        static TRIANGLES: std::cell::RefCell<Vec<batch::Triangle>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    // taken rather than borrowed, so that a run on this thread inside then
+    // makes a list of its own instead of finding this one borrowed
+    let mut triangles = TRIANGLES.with_borrow_mut(std::mem::take);
+    triangles.clear();
+    run_geometry_into(unit, inputs, &mut triangles);
+    triangles.iter().for_each(then);
+    triangles.clear();
+    if triangles.capacity() <= KEPT {
+        TRIANGLES.with_borrow_mut(|kept| *kept = triangles);
+    }
+}
+
+/// run_geometry_many's work, its triangles onto the end of triangles.
+fn run_geometry_into(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]], triangles: &mut Vec<batch::Triangle>) {
     let decoded;
     let program = match &unit.decoded {
         Some(program) => program.as_ref(),
@@ -754,19 +784,17 @@ pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) 
         }
     };
     let trace_nan = log::log_enabled!(target: "zakuro_gpu::shader::nan", log::Level::Trace);
-    // most primitives emit a quad or so
-    let mut triangles = Vec::with_capacity(inputs.len() * 2);
     let (mut blocks, mut forks) = (Vec::with_capacity(16), Vec::new());
     #[cfg(feature = "jit")]
     if let Some(compiled) = unit.decoded.as_ref().filter(|_| !trace_nan).and_then(|program| jit::compiled(unit, program)) {
         let mut fallback: Option<(batch::Uniforms, batch::Emitters)> = None;
-        jit::run_geometry(&compiled, unit, program, inputs, &mut triangles, |inputs, triangles| {
+        jit::run_geometry(&compiled, unit, program, inputs, triangles, |inputs, triangles| {
             let (uniforms, emitters) = fallback.get_or_insert_with(|| (batch::Uniforms::new(unit), batch::Emitters::new()));
             emitters.reset();
             batch::run_geometry(unit, uniforms, program, inputs, emitters, &mut blocks, &mut forks);
             emitters.take(inputs.len(), triangles);
         });
-        return triangles;
+        return;
     }
     let uniforms = batch::Uniforms::new(unit);
     let mut emitters = batch::Emitters::new();
@@ -783,9 +811,8 @@ pub fn run_geometry_many(unit: &ShaderUnit, inputs: &[[Vec4; INPUT_REGISTERS]]) 
         }
         emitters.reset();
         batch::run_geometry(unit, &uniforms, program, inputs, &mut emitters, &mut blocks, &mut forks);
-        emitters.take(inputs.len(), &mut triangles);
+        emitters.take(inputs.len(), triangles);
     }
-    triangles
 }
 
 /// runs a geometry shader over one primitive's worth of input, collecting
