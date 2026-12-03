@@ -26,7 +26,6 @@ import java.util.*;
  */
 final class Sidebar {
     static final int PICK_MOD = 0x5100, PICK_DRIVER = 0x5101, PICK_CODE = 0x5102, PICK_ZIP = 0x5103, EXPORT_SAVES = 0x5104, IMPORT_SAVES = 0x5105, PICK_VIDEO = 0x5106;
-    private static final String[] COMBAT = {"30 fps (original)", "60 fps, original speed", "60 fps, faster"};
     private static final String[] PERF = {"Off", "FPS", "FPS + frame time", "FPS + frame time + temps"};
 
     private final Game game;
@@ -444,14 +443,21 @@ final class Sidebar {
         main.addView(divider());
 
         main.addView(label("Takes effect after Apply and restart"));
-        // EmblemDS's own Awakening options (its enhancements, overrides and layers are at Awakening's addresses)
+        // EmblemDS's Awakening-only options (overrides and layers at Awakening's addresses); 16:9, combat and HD movies
+        // are each game's own, shown where its entry has them
         boolean awakening = EmblemGames.isAwakening(id);
-        Button combat = row("", null);
-        combat.setText("Combat: " + COMBAT[Exalt.combat(s)] + "  ▾");
-        combat.setOnClickListener(v -> choose("Combat", COMBAT, Exalt.combat(s), i -> {
-            Exalt.setCombat(s, i); save(); combat.setText("Combat: " + COMBAT[i] + "  ▾");
-        }));
-        if (awakening) main.addView(combat);
+        EmblemGames.Entry entry = EmblemGames.entry(id);
+        if (entry != null && entry.combat.length > 0) {
+            String[] speeds = new String[entry.combat.length + 1];
+            speeds[0] = "30 fps (original)";
+            for (int i = 0; i < entry.combat.length; i++) speeds[i + 1] = entry.combat[i][0];
+            Button combat = row("", null);
+            combat.setText("Combat: " + speeds[Exalt.combat(s, entry)] + "  ▾");
+            combat.setOnClickListener(v -> choose("Combat", speeds, Exalt.combat(s, entry), i -> {
+                Exalt.setCombat(s, entry, i); save(); combat.setText("Combat: " + speeds[i] + "  ▾");
+            }));
+            main.addView(combat);
+        }
         String[] scales = {"1× (native)", "2×", "3×", "4×"};
         Button res = row("", null);
         res.setText("Resolution: " + scales[s.resolution - 1] + "  ▾");
@@ -459,7 +465,7 @@ final class Sidebar {
             s.resolution = i + 1; save(); res.setText("Resolution: " + scales[i] + "  ▾");
         }));
         main.addView(res);
-        if (awakening) main.addView(check("16:9 widescreen", Exalt.wide(s), on -> { Exalt.setWide(s, on); save(); }));
+        if (entry != null && entry.wide != null) main.addView(check("16:9 widescreen", Exalt.wide(s, entry), on -> { Exalt.setWide(s, entry, on); save(); }));
         Exalt.Layer feet = Exalt.feet(game, id);
         CheckBox feetBox = check("Feet on the ground (feet mod)", feet != null && feet.on, on -> {
             Exalt.Layer f = Exalt.feet(game, id);
@@ -558,8 +564,9 @@ final class Sidebar {
         mods.addView(rebuildRow);
         mods.addView(row("Remove a mod", v -> removeMod()));
         mods.addView(row("Remove texture pack", v -> removePack()));
-        // HD movies know Awakening's movies only
-        boolean movies = EmblemGames.isAwakening(id);
+        // HD movies know the movies of the games whose entry says so
+        EmblemGames.Entry title = EmblemGames.entry(id);
+        boolean movies = title != null && title.hdMovies;
         if (movies) mods.addView(row("HD movies from your video", v -> pickVideo()));
         if (movies) mods.addView(row("Remove HD movies", v -> removeMovies()));
         TextView note = text("Choose ZIPs or 7z archives as downloaded (several at once is fine) or an extracted folder. A mod holds a romfs folder (like the feet mod), code patches (ips) or modpacks; a texture pack holds PNG pictures and is added to the installed pack." + (movies ? " HD movies: choose your own video of the game's anime movies (a disc rip or a recording); EmblemDS finds each movie in it and plays it in place of the game's. That takes a while." : "") + " Changes apply after Apply and restart.", 12, Exalt.MUTED);

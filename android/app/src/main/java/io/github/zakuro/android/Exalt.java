@@ -30,8 +30,7 @@ final class Exalt {
     static final int GOLD = 0xFFE2B455, GOLD_SOFT = 0x66E2B455, BLUE = 0xFF3D63C8;
     static final int FOCUS = 0xFF223463, PRESS = 0xFF2D4482, INK = 0xFFFFFFFF, MUTED = 0xFFAFB9D6, DANGER = 0xFFFF8A94;
 
-    // ---- enhancement names (crates/zakuro-core/src/enhancements.txt) ----
-    static final String WIDE = "16:9", COMBAT_ORIGINAL = "Combat 60 fps (original speed)", COMBAT_FASTER = "Combat 60 fps (faster)";
+    // ---- the top screen's width with and without 16:9 (the names are per game, EmblemGames.Entry) ----
     static final float WIDE_TOP = 426.66666f, NARROW_TOP = 400f;
 
     static SharedPreferences prefs(Context c) {
@@ -421,29 +420,31 @@ final class Exalt {
 
     // ---- settings the sidebar changes (saved; they apply when the game restarts) ----
 
-    static void setWide(GameSettings s, boolean on) {
-        if (on) s.enhancements.add(WIDE); else s.enhancements.remove(WIDE);
+    static void setWide(GameSettings s, EmblemGames.Entry game, boolean on) {
+        if (on) s.enhancements.add(game.wide); else s.enhancements.remove(game.wide);
         s.values.put("top_width", on ? WIDE_TOP : NARROW_TOP);
     }
-    static boolean wide(GameSettings s) { return s.enhancements.contains(WIDE); }
+    static boolean wide(GameSettings s, EmblemGames.Entry game) { return game.wide != null && s.enhancements.contains(game.wide); }
 
-    /** 0 original 30 fps combat, 1 60 fps at the original speed, 2 60 fps and faster. */
-    static int combat(GameSettings s) { return s.enhancements.contains(COMBAT_ORIGINAL) ? 1 : s.enhancements.contains(COMBAT_FASTER) ? 2 : 0; }
-    static void setCombat(GameSettings s, int mode) {
-        s.enhancements.remove(COMBAT_ORIGINAL); s.enhancements.remove(COMBAT_FASTER);
+    /** The game's combat speed: 0 its own 30 fps, else 1 + the index of its entry's combat enhancement that is on. */
+    static int combat(GameSettings s, EmblemGames.Entry game) {
+        for (int i = 0; i < game.combat.length; i++) if (s.enhancements.contains(game.combat[i][1])) return i + 1;
+        return 0;
+    }
+    static void setCombat(GameSettings s, EmblemGames.Entry game, int mode) {
+        for (String[] speed : game.combat) s.enhancements.remove(speed[1]);
         // the test names an earlier build used
         s.enhancements.remove("Original combat 60 test"); s.enhancements.remove("Faster combat 60 test");
-        if (mode == 1) s.enhancements.add(COMBAT_ORIGINAL);
-        if (mode == 2) s.enhancements.add(COMBAT_FASTER);
+        if (mode > 0) s.enhancements.add(game.combat[mode - 1][1]);
     }
 
     /** ExaltDS's recommended settings, once, when the game is first set up: 16:9, no glow, 60 fps combat at its own speed. */
     static void firstSetup(Context c, String id) {
         if (prefs(c).getBoolean(id + ".defaults", false)) return;
         GameSettings s = GameSettings.load(c, id);
-        setWide(s, true);
+        setWide(s, EmblemGames.AWAKENING, true);
         s.enhancements.add("No glow");
-        setCombat(s, 1);
+        setCombat(s, EmblemGames.AWAKENING, 1);
         s.save(c);
         prefs(c).edit().putBoolean(id + ".defaults", true).commit();
     }
