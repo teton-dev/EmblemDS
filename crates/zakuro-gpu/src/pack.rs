@@ -617,9 +617,35 @@ fn etc1_colors(block: u64) -> [[[u8; 3]; 4]; 2] {
 
 /// a PNG as RGBA8 rows from the top, turned over when stored from the
 /// bottom, halved down to kept, with its smaller sizes after it.
+/// a PNG file's bytes with the metadata chunks some packs' pictures put
+/// before IHDR taken out (an iTXt or tIME in three of Fates' combined HD
+/// pack's), which the png crate refuses and Citra reads. any other chunk
+/// before IHDR is still an error. the file is far smaller than its picture.
+fn png_from_header(mut bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    const SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+    if !bytes.starts_with(&SIGNATURE) {
+        return Err("it is not a PNG".to_owned());
+    }
+    let mut at = SIGNATURE.len();
+    loop {
+        let Some(chunk) = bytes.get(at..at + 8) else { return Err("it ends before IHDR".to_owned()) };
+        if &chunk[4..] == b"IHDR" {
+            break;
+        }
+        // an ancillary chunk's name starts in lower case
+        if !chunk[4].is_ascii_lowercase() {
+            return Err(format!("its chunk {} comes before IHDR", String::from_utf8_lossy(&chunk[4..])));
+        }
+        let size = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+        at = at.saturating_add(size).saturating_add(12);
+    }
+    bytes.drain(SIGNATURE.len()..at);
+    Ok(bytes)
+}
+
 fn read_png(path: &Path, flipped: bool, kept: u32) -> Result<Picture, String> {
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-    let mut decoder = png::Decoder::new_with_limits(std::io::BufReader::new(file), png::Limits { bytes: 1 << 30 });
+    let bytes = png_from_header(std::fs::read(path).map_err(|error| error.to_string())?)?;
+    let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(bytes), png::Limits { bytes: 1 << 30 });
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().map_err(|error| error.to_string())?;
     // the size first, before memory for the picture is taken
@@ -923,6 +949,33 @@ mod tests {
         assert!(pack.materials[&0xAA].path.ends_with("UI/PAL/tex1_8x8_00000000000000AA_13.png"));
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(Pack::open(&dir).is_none());
+    }
+
+    /// a picture with metadata before its IHDR (tIME, as some Fates pack
+    /// files have) is read; one with a critical chunk there is not.
+    #[test]
+    fn a_picture_with_metadata_before_its_header_is_read() {
+        let dir = std::env::temp_dir().join(format!("zakuro-pack-early-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("plain.png");
+        write_png(&plain, 1, 1, &[9, 8, 7, 255]);
+        let bytes = std::fs::read(&plain).unwrap();
+        let with = |kind: &[u8; 4]| {
+            let mut early = bytes[..8].to_vec();
+            early.extend_from_slice(&[0, 0, 0, 7]);
+            early.extend_from_slice(kind);
+            // seven bytes of date, then a CRC nothing checks
+            early.extend_from_slice(&[0x07, 0xE5, 3, 29, 12, 0, 0, 0, 0, 0, 0]);
+            early.extend_from_slice(&bytes[8..]);
+            early
+        };
+        let (early, critical) = (dir.join("early.png"), dir.join("critical.png"));
+        std::fs::write(&early, with(b"tIME")).unwrap();
+        std::fs::write(&critical, with(b"PLTE")).unwrap();
+        assert_eq!(read_png(&early, false, 4096).unwrap().texels, read_png(&plain, false, 4096).unwrap().texels);
+        assert!(read_png(&critical, false, 4096).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// a pack put in with its title id's folder around it, as packs come,

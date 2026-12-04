@@ -323,6 +323,19 @@ public final class ImportPlanCheck {
             reportedSize(tree, "texture-sub", "texture", trailing.length);
             check(ImportPlan.texturePack(tree, "textures", TITLE).files.size() == 2, "PNG with bytes after IEND rejected");
         }
+        for (String kind : new String[]{"tIME", "PLTE"}) {
+            // metadata before IHDR (three pictures of Fates' combined HD pack): taken; a critical chunk there: refused
+            java.io.ByteArrayOutputStream early = new java.io.ByteArrayOutputStream();
+            early.write(PNG, 0, 8);
+            NativeFixture.chunk(new java.io.DataOutputStream(early), kind, new byte[]{7, (byte)229, 3, 29, 12, 0, 0});
+            early.write(PNG, 8, PNG.length - 8);
+            byte[] earlyBytes = early.toByteArray();
+            if (kind.equals("PLTE")) { rejectedPng(earlyBytes, "critical chunk before IHDR"); continue; }
+            Tree tree = valid(); Blob blob = tree.blobs.get("texture");
+            blob.prefix = earlyBytes; blob.length = earlyBytes.length;
+            reportedSize(tree, "texture-sub", "texture", earlyBytes.length);
+            check(ImportPlan.texturePack(tree, "textures", TITLE).files.size() == 2, "PNG with metadata before IHDR rejected");
+        }
         java.io.ByteArrayOutputStream raw = new java.io.ByteArrayOutputStream();
         raw.write(PNG, 0, 33);
         NativeFixture.chunk(new java.io.DataOutputStream(raw), "vpAg", new byte[140000]);
