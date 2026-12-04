@@ -48,22 +48,73 @@ impl Pages {
     }
 }
 
+/// a checkpoint's console but its memories (System::save_core) and its memories (whole, or the
+/// pages that changed since the checkpoint before it), both LZ4. An action's are compressed on a
+/// thread of their own after the emulation thread copied them, while the battle's animation goes
+/// on (they took ~100 ms of one frame on the Duo before, 2026-12-04); a restore waits for it.
+pub enum Packed {
+    Ready { state: Vec<u8>, pages: Pages },
+    Packing(std::thread::JoinHandle<(Vec<u8>, Pages)>),
+    /// the compressing thread died: the checkpoint cannot be gone back to
+    Failed,
+}
+
+impl Packed {
+    /// the bytes kept, none counted while still compressing
+    pub fn bytes(&self) -> usize {
+        match self {
+            Packed::Ready { state, pages } => state.len() + pages.bytes(),
+            Packed::Packing(_) | Packed::Failed => 0,
+        }
+    }
+
+    pub fn is_key(&self) -> bool {
+        matches!(self, Packed::Ready { pages, .. } if pages.is_key())
+    }
+
+    /// waits for the compressing thread, if it still runs; an error when it died, which leaves
+    /// the checkpoint lost
+    pub fn settle(&mut self) -> Result<(), String> {
+        if !matches!(self, Packed::Packing(_)) {
+            return Ok(());
+        }
+        let Packed::Packing(thread) = std::mem::replace(self, Packed::Failed) else { unreachable!("packing") };
+        let (state, pages) = thread.join().map_err(|_| "the thread compressing it died".to_string())?;
+        *self = Packed::Ready { state, pages };
+        Ok(())
+    }
+
+    pub fn ready(&self) -> Result<(&[u8], &Pages), String> {
+        match self {
+            Packed::Ready { state, pages } => Ok((state, pages)),
+            Packed::Packing(_) => Err("A checkpoint is still being kept".into()),
+            Packed::Failed => Err("A checkpoint was lost".into()),
+        }
+    }
+}
+
 /// a page's hash (word-wise multiply-rotate; a collision would keep a stale page, at odds of about
-/// one in 2^64 per page)
+/// one in 2^64 per page). four running hashes side by side, which the CPU works on at once, as
+/// hashing all of memory is most of what a checkpoint does on the emulation thread. hashes are
+/// only ever compared with others this build made (never saved).
 fn hash(page: &[u8]) -> u64 {
-    let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ page.len() as u64;
-    let mut words = page.chunks_exact(8);
-    for word in &mut words {
-        h = (h.rotate_left(23) ^ u64::from_le_bytes(word.try_into().unwrap())).wrapping_mul(0xA076_1D64_78BD_642F);
+    const K: u64 = 0xA076_1D64_78BD_642F;
+    let step = |h: u64, word: u64| (h.rotate_left(23) ^ word).wrapping_mul(K);
+    let mut lanes = [0x9E37_79B9_7F4A_7C15u64 ^ page.len() as u64, 1, 2, 3];
+    let (blocks, rest) = page.as_chunks::<32>();
+    for block in blocks {
+        for (lane, word) in lanes.iter_mut().zip(block.as_chunks::<8>().0) {
+            *lane = step(*lane, u64::from_le_bytes(*word));
+        }
     }
-    for &b in words.remainder() {
-        h = (h.rotate_left(23) ^ b as u64).wrapping_mul(0xA076_1D64_78BD_642F);
-    }
+    let h = rest.iter().fold(lanes.into_iter().fold(0, step), |h, &b| step(h, b as u64));
     h ^ (h >> 29)
 }
 
+/// each page's hash, on the pool's threads
 pub fn hashes(memory: &[u8]) -> Vec<u64> {
-    memory.chunks(PAGE).map(hash).collect()
+    use rayon::prelude::*;
+    memory.par_chunks(PAGE).map(hash).collect()
 }
 
 /// a key of the memories, and their hashes
@@ -71,25 +122,43 @@ pub fn key(memories: [&[u8]; MEMORIES]) -> (Pages, Hashes) {
     (Pages::Key(memories.map(lz4_flex::compress_prepend_size)), memories.map(hashes))
 }
 
+/// the pages that changed since a checkpoint, copied out of memory but not yet compressed, which
+/// can wait for another thread: the copy is what has to be taken at the moment itself
+pub struct Changed {
+    pages: Vec<(u8, u32)>,
+    raw: Vec<u8>,
+}
+
+impl Changed {
+    /// the bytes copied
+    pub fn bytes(&self) -> usize {
+        self.raw.len()
+    }
+
+    pub fn compress(self) -> Pages {
+        Pages::Delta { pages: self.pages, data: lz4_flex::compress_prepend_size(&self.raw) }
+    }
+}
+
 /// the pages that changed since `last` (the newest checkpoint's hashes, which become these
 /// memories' own)
-pub fn delta(memories: [&[u8]; MEMORIES], last: &mut Hashes) -> Pages {
+pub fn delta(memories: [&[u8]; MEMORIES], last: &mut Hashes) -> Changed {
     let mut pages = Vec::new();
     let mut raw = Vec::new();
     for (m, memory) in memories.iter().enumerate() {
-        if last[m].len() != memory.len().div_ceil(PAGE) {
-            last[m] = vec![!0; memory.len().div_ceil(PAGE)];
+        let now = hashes(memory);
+        if last[m].len() != now.len() {
+            last[m] = vec![!0; now.len()];
         }
-        for (p, page) in memory.chunks(PAGE).enumerate() {
-            let h = hash(page);
-            if last[m][p] != h {
+        for (p, (h, page)) in now.iter().zip(memory.chunks(PAGE)).enumerate() {
+            if last[m][p] != *h {
                 pages.push((m as u8, p as u32));
                 raw.extend_from_slice(page);
-                last[m][p] = h;
             }
         }
+        last[m] = now;
     }
-    Pages::Delta { pages, data: lz4_flex::compress_prepend_size(&raw) }
+    Changed { pages, raw }
 }
 
 /// the memories at the end of a chain: a key, then the deltas after it, oldest first
@@ -131,13 +200,13 @@ mod tests {
         now[0][5 * PAGE + 3] = 9;
         now[1][3 * PAGE + 99] = 4; // the short last page
         let second = now.clone();
-        let d1 = delta(refs(&now), &mut last);
+        let d1 = delta(refs(&now), &mut last).compress();
         assert_eq!(d1.changed(), [1, 1, 0, 0]);
         now[0][5 * PAGE + 3] = 0; // back as it was in the key
         now[3][10] = 8;
-        let d2 = delta(refs(&now), &mut last);
+        let d2 = delta(refs(&now), &mut last).compress();
         assert_eq!(d2.changed(), [1, 0, 0, 1]);
-        let d3 = delta(refs(&now), &mut last);
+        let d3 = delta(refs(&now), &mut last).compress();
         assert_eq!(d3.changed(), [0; MEMORIES]);
         assert_eq!(rebuild(&[&k]).unwrap(), first);
         assert_eq!(rebuild(&[&k, &d1]).unwrap(), second);
@@ -145,4 +214,63 @@ mod tests {
         assert!(rebuild(&[&d1]).is_err());
         assert!(k.bytes() < now.iter().map(Vec::len).sum::<usize>());
     }
+
+    /// the pool's hashes are each page's own, the short last page's too, and differ where one
+    /// byte does, in each lane and the tail
+    #[test]
+    fn hashes_are_each_pages_own() {
+        let memory: Vec<u8> = (0..3 * PAGE + 100).map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3]).collect();
+        let pooled = hashes(&memory);
+        let own: Vec<u64> = memory.chunks(PAGE).map(hash).collect();
+        assert_eq!(pooled, own);
+        assert_eq!(pooled.len(), 4);
+        for at in [0, 8, 16, 24, 33, PAGE - 1] {
+            let mut changed = memory[..PAGE].to_vec();
+            changed[at] ^= 1;
+            assert_ne!(hash(&changed), own[0], "byte {at}");
+        }
+        let mut tail = memory[3 * PAGE..].to_vec();
+        tail[99] ^= 1;
+        assert_ne!(hash(&tail), own[3], "the short page's last byte");
+    }
+
+    fn packed(memories: &Memories, last: &mut Hashes) -> Packed {
+        let changed = delta(refs(memories), last);
+        Packed::Packing(std::thread::spawn(move || (vec![1, 2, 3], changed.compress())))
+    }
+
+    /// an action's pages compressed on their own thread are ready once settled, the same as
+    /// compressed at once; while compressing they count no bytes and cannot be read; a thread
+    /// that died leaves the checkpoint lost, which a restore reports
+    #[test]
+    fn checkpoints_compressed_on_a_thread_settle() {
+        let mut now: Memories = [vec![0u8; 10 * PAGE], vec![7u8; 3 * PAGE + 100], vec![1u8; PAGE], vec![2u8; 50]];
+        let (k, mut last) = key(refs(&now));
+        now[0][2 * PAGE] = 5;
+        let mut later = packed(&now, &mut last);
+        assert!(!later.is_key());
+        later.settle().unwrap();
+        let (state, pages) = later.ready().expect("settled");
+        assert_eq!(state, &[1, 2, 3]);
+        assert_eq!(pages.changed(), [1, 0, 0, 0]);
+        assert_eq!(rebuild(&[&k, pages]).unwrap(), now);
+        assert!(later.bytes() > 3);
+        // still compressing: nothing counted, nothing read
+        let (gate, wait) = std::sync::mpsc::channel::<()>();
+        let mut pending = Packed::Packing(std::thread::spawn(move || {
+            wait.recv().unwrap();
+            (Vec::new(), Pages::Delta { pages: Vec::new(), data: Vec::new() })
+        }));
+        assert_eq!(pending.bytes(), 0);
+        assert!(pending.ready().is_err());
+        gate.send(()).unwrap();
+        pending.settle().unwrap();
+        assert!(pending.ready().is_ok());
+        // a thread that died
+        let mut lost = Packed::Packing(std::thread::spawn(|| -> (Vec<u8>, Pages) { panic!("compressing failed") }));
+        assert!(lost.settle().is_err());
+        assert!(matches!(lost, Packed::Failed));
+        assert!(lost.ready().is_err());
+    }
 }
+

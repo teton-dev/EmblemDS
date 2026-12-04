@@ -15,6 +15,9 @@ serde_json = "1"
 sevenz-rust2 = { version = "0.27", default-features = false }
 # Recall Fate's checkpoints (the same LZ4 as zakuro-core's save states)
 lz4_flex = "0.14.0"
+# the vertex-shading workers, whose threads join the performance hint session; Recall Fate's
+# checkpoints hash memory and compress on them
+rayon.workspace = true
 
 [dev-dependencies]
 zakuro-gpu = { path = "../zakuro-gpu", default-features = false }
@@ -29,8 +32,6 @@ ash = { version = "0.38", default-features = false, features = ["loaded", "std"]
 libloading = "0.8"
 jni = "0.21"
 log = "0.4"
-# the vertex-shading workers, whose threads join the performance hint session
-rayon.workspace = true
 ndk = { version = "0.9", features = ["audio", "media", "rwh_06", "api-level-28"] }
 ndk-sys = "0.6"
 raw-window-handle = "0.6"
