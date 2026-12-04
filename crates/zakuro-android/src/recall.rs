@@ -230,7 +230,11 @@ pub struct Recall {
     /// MAX_TURNS, or debug.zakuro.recall_turns (1-20) for testing
     max_turns: usize,
     /// the page hashes of the newest checkpoint's memories, which the next delta is taken against
+    /// (a key's once its thread is done)
     hashes: Option<pages::Hashes>,
+    /// the copy of memory the last key was made from, kept for the next key's copy (~135 MB, so
+    /// a turn's start need not touch new memory)
+    snapshot: Option<pages::Memories>,
     /// actions, oldest first: (entry, the checkpoint id before it)
     actions: Vec<Entry>,
     next_id: u32,
@@ -258,6 +262,7 @@ impl Recall {
             checkpoints: Vec::new(),
             actions: Vec::new(),
             hashes: None,
+            snapshot: None,
             max_turns: crate::platform::system_property(c"debug.zakuro.recall_turns")
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .filter(|n| (1..=20).contains(n))
@@ -401,42 +406,50 @@ impl Recall {
         let same_turn = self.checkpoints.last().is_some_and(|c| c.turn == turn);
         let id = self.next_id;
         self.next_id += 1;
-        let (packed, what) = match (&mut self.hashes, same_turn) {
+        let (work, what): (Box<dyn FnOnce() -> pages::Packing + Send>, String) = match (&mut self.hashes, same_turn) {
             (Some(hashes), true) => {
                 let changed = pages::delta(memories, hashes);
-                let what = format!("delta of {:.2} MB copied, compressing", changed.bytes() as f64 / 1048576.0);
-                let thread = std::thread::Builder::new().name("recall pack".into()).spawn(move || {
-                    let start = std::time::Instant::now();
-                    let (state, pages) = (lz4_flex::compress_prepend_size(&core), changed.compress());
-                    log::info!(
-                        "Recall Fate: checkpoint {id} compressed to {:.2} MB (pages changed in FCRAM/VRAM/DSP/AXI {:?}) in {:.0} ms",
-                        (state.len() + pages.bytes()) as f64 / 1048576.0,
-                        pages.changed(),
-                        start.elapsed().as_secs_f64() * 1000.0
-                    );
-                    (state, pages)
-                });
-                match thread {
-                    Ok(thread) => (pages::Packed::Packing(thread), what),
-                    Err(error) => {
-                        log::warn!("Recall Fate: turn {turn} {why} not saved: no thread to compress it, {error}");
-                        return;
-                    }
-                }
+                let what = format!("delta of {:.2} MB copied", changed.bytes() as f64 / 1048576.0);
+                (Box::new(move || pages::Packing { state: lz4_flex::compress_prepend_size(&core), pages: changed.compress(), key: None }), what)
             }
             _ => {
-                let (key, hashes) = pages::key(memories);
-                self.hashes = Some(hashes);
-                let state = lz4_flex::compress_prepend_size(&core);
-                let what = format!("key {:.2} MB", (state.len() + key.bytes()) as f64 / 1048576.0);
-                (pages::Packed::Ready { state, pages: key }, what)
+                // the next delta goes by the key's hashes, which its thread works out
+                self.hashes = None;
+                let mut snapshot = self.snapshot.take().unwrap_or_default();
+                pages::copy(memories, &mut snapshot);
+                let what = format!("key, {:.2} MB of memory copied", snapshot.iter().map(Vec::len).sum::<usize>() as f64 / 1048576.0);
+                (
+                    Box::new(move || {
+                        let (pages, hashes) = pages::key(pages::refs(&snapshot));
+                        pages::Packing { state: lz4_flex::compress_prepend_size(&core), pages, key: Some((hashes, snapshot)) }
+                    }),
+                    what,
+                )
+            }
+        };
+        let thread = std::thread::Builder::new().name("recall pack".into()).spawn(move || {
+            let start = std::time::Instant::now();
+            let packing = work();
+            log::info!(
+                "Recall Fate: checkpoint {id} compressed to {:.2} MB (pages changed in FCRAM/VRAM/DSP/AXI {:?}) in {:.0} ms",
+                (packing.state.len() + packing.pages.bytes()) as f64 / 1048576.0,
+                packing.pages.changed(),
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+            packing
+        });
+        let packed = match thread {
+            Ok(thread) => pages::Packed::Packing(thread),
+            Err(error) => {
+                log::warn!("Recall Fate: turn {turn} {why} not saved: no thread to compress it, {error}");
+                return;
             }
         };
         self.checkpoints.push(Checkpoint { id, turn, packed, units: self.units.clone() });
         self.trim();
         self.publish();
         log::info!(
-            "Recall Fate: checkpoint {id} ({why}, turn {turn}): {what}, {:.0} ms on the emulation thread (save_core {:.0} ms), {} kept over {} turns ({:.1} MB)",
+            "Recall Fate: checkpoint {id} ({why}, turn {turn}): {what}, compressing; {:.0} ms on the emulation thread (save_core {:.0} ms), {} kept over {} turns ({:.1} MB)",
             start.elapsed().as_secs_f64() * 1000.0,
             saved.as_secs_f64() * 1000.0,
             self.checkpoints.len(),
@@ -445,11 +458,18 @@ impl Recall {
         );
     }
 
-    /// waits for the checkpoints in the range still compressing
+    /// waits for the checkpoints in the range still compressing. a key's hashes become the ones
+    /// the next delta goes by: only the newest checkpoint can still be compressing, as each
+    /// checkpoint settles those before it first
     fn settle(&mut self, range: std::ops::Range<usize>) {
         for checkpoint in &mut self.checkpoints[range] {
-            if let Err(error) = checkpoint.packed.settle() {
-                log::error!("Recall Fate: checkpoint {} is lost, it cannot be gone back to: {error}", checkpoint.id);
+            match checkpoint.packed.settle() {
+                Ok(Some((hashes, snapshot))) => {
+                    self.hashes = Some(hashes);
+                    self.snapshot = Some(snapshot);
+                }
+                Ok(None) => {}
+                Err(error) => log::error!("Recall Fate: checkpoint {} is lost, it cannot be gone back to: {error}", checkpoint.id),
             }
         }
     }
@@ -520,8 +540,9 @@ impl Recall {
     fn restore(&mut self, system: &mut System, id: u32) -> Result<(), String> {
         let at = self.checkpoints.iter().position(|c| c.id == id).ok_or("That moment cannot be recalled")?;
         let start = std::time::Instant::now();
+        // a key still compressing is not known for one until it is done
+        self.settle(0..at + 1);
         let key = (0..=at).rev().find(|&i| self.checkpoints[i].packed.is_key()).ok_or("That moment's turn cannot be recalled")?;
-        self.settle(key..at + 1);
         let chain = self.checkpoints[key..=at].iter().map(|c| c.packed.ready().map(|(_, pages)| pages)).collect::<Result<Vec<_>, _>>()?;
         let memories = pages::rebuild(&chain)?;
         let (state, _) = self.checkpoints[at].packed.ready()?;
