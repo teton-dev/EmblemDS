@@ -447,6 +447,8 @@ fn main() {
     let parts: Vec<String> =
         zakuro_gpu::FRAME_PARTS.iter().zip(&frame_parts).map(|(name, ns)| format!("{name} {:.2}", *ns as f64 / ran / 1e6)).collect();
     println!("gpu work:      ms a frame, {}", parts.join(", "));
+    let ahead = zakuro_gpu::TEXTURES_AHEAD.each_ref().map(|count| count.load(std::sync::atomic::Ordering::Relaxed));
+    println!("textures read ahead: {}, drawn {}, written over {}, waited for {}", ahead[0], ahead[1], ahead[2], ahead[3]);
     // the emulation thread blocked on the GPU: fence waits, readbacks (which hold fence waits of
     // their own), and the write-backs by what asked for them
     let (waits, wait_time, reads, read_time) = zakuro_gpu::take_wait_stats();

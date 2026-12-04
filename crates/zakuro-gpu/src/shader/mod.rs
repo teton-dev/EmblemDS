@@ -7,7 +7,7 @@ pub(crate) mod glsl;
 #[cfg(feature = "jit")]
 pub(crate) mod jit;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use isa::{Instruction, OpCode, OperandDescriptor};
 
@@ -59,8 +59,11 @@ pub struct ShaderUnit {
     /// the program decoded, none since it or its descriptors changed.
     decoded: Option<Arc<Program>>,
     /// programs decoded before, by fingerprint. titles upload the program
-    /// again each time they switch shaders, often the same few.
-    decoded_before: zakuro_common::hash::IntMap<u64, Arc<Program>>,
+    /// again each time they switch shaders, often the same few. shared with
+    /// the unit's clones, the walk ahead of a command list's among them
+    /// (Gpu::scout), so a program either decodes is decoded once; a
+    /// fingerprint names the same program for each.
+    decoded_before: Arc<Mutex<zakuro_common::hash::IntMap<u64, Arc<Program>>>>,
     /// the runs of words the unit's fingerprint last went over, and their
     /// hashes.
     hashed: Option<Box<Hashed>>,
@@ -225,14 +228,16 @@ impl ShaderUnit {
             return;
         }
         let fingerprint = self.fingerprint_again();
-        let program = match self.decoded_before.get(&fingerprint) {
-            Some(program) => program.clone(),
+        let kept = self.decoded_before.lock().unwrap().get(&fingerprint).cloned();
+        let program = match kept {
+            Some(program) => program,
             None => {
                 let program = Arc::new(Program::decode_as(self, fingerprint));
-                if self.decoded_before.len() >= DECODED_KEPT {
-                    self.decoded_before.clear();
+                let mut decoded_before = self.decoded_before.lock().unwrap();
+                if decoded_before.len() >= DECODED_KEPT {
+                    decoded_before.clear();
                 }
-                self.decoded_before.insert(fingerprint, program.clone());
+                decoded_before.insert(fingerprint, program.clone());
                 program
             }
         };
@@ -410,7 +415,7 @@ impl ShaderUnit {
     /// tell two units apart in tests.
     #[cfg(test)]
     pub(crate) fn cursors(&self) -> (usize, usize, bool, [u32; 4], Option<u64>, Vec<u64>) {
-        let mut decoded_before: Vec<u64> = self.decoded_before.keys().copied().collect();
+        let mut decoded_before: Vec<u64> = self.decoded_before.lock().unwrap().keys().copied().collect();
         decoded_before.sort_unstable();
         (
             self.float_uniform_index,

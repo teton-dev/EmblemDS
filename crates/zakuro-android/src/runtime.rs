@@ -598,6 +598,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
         (load(&zakuro_gpu::PIPELINES_COMPILED), load(&zakuro_gpu::PROGRAMS_COMPILED))
     };
     let (mut hitch_compiles, mut hud_compiles) = (compiles(), compiles());
+    // Textures read ahead of their draws at the last hitch line: read, drawn, written over, waited for.
+    let textures_ahead = || zakuro_gpu::TEXTURES_AHEAD.each_ref().map(|counter| counter.load(std::sync::atomic::Ordering::Relaxed));
+    let mut hitch_ahead = textures_ahead();
     let mut hud_game = zakuro_core::GAME_FRAMES.load(std::sync::atomic::Ordering::Relaxed);
     // the performance overlay's frame times: the time between the game's own pictures
     let (mut overlay_game, mut overlay_at) = (hud_game, Instant::now());
@@ -1247,7 +1250,10 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
             // where this frame's emulation time went (nested: gpu holds decode/vertices/upload/submit)
             let parts: Vec<String> = zakuro_gpu::FRAME_PARTS.iter().zip(&zakuro_gpu::FRAME_NS)
                 .map(|(name, ns)| format!("{name}_ms={:.2}", ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6)).collect();
-            log::info!("frame hitch parts {}", parts.join(" "));
+            let ahead = textures_ahead();
+            let since: Vec<String> = ahead.iter().zip(hitch_ahead).map(|(now, then)| now.wrapping_sub(then).to_string()).collect();
+            hitch_ahead = ahead;
+            log::info!("frame hitch parts {} textures_ahead={}", parts.join(" "), since.join("/"));
             // the emulation thread's own CPU time against the frame's: far less means it waited,
             // was preempted (involuntary switches) or paged in (major faults) rather than worked
             log::info!("frame hitch thread cpu_ms={:.2} voluntary_switches={} involuntary_switches={} minor_faults={} major_faults={}",

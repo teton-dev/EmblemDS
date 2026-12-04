@@ -42,6 +42,10 @@ pub use raster::hardware::{take_caller_stats, take_wait_stats};
 /// the hitch line and the HUD each report the change since they last looked.
 pub static PIPELINES_COMPILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub static PROGRAMS_COMPILED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// textures the walk ahead of a command list read and handed to the pool to
+/// decode, those draws took, those memory had written over by the draw, and
+/// takes that waited for a thread still decoding, see raster::prefetch_textures.
+pub static TEXTURES_AHEAD: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
 
 /// launch warm-up still to do and how much was queued, for CPU vertex programs [0]
 /// and GPU pipelines [1]. a program's left count is 1 while its file is still read.
@@ -845,6 +849,7 @@ impl Gpu {
         // work the real walk did not take is left undone, or finishes on
         // its own where a thread started on it
         self.ahead.clear();
+        self.resources.textures.drop_prefetched();
         self.busy += start.elapsed();
     }
 
@@ -867,7 +872,12 @@ impl Gpu {
         scout.immediate.attributes = self.immediate.attributes;
         scout.immediate.next_attribute = self.immediate.next_attribute;
         scout.immediate.vertices.clear();
+        // the walk ahead reads textures for the real walk's cache, see
+        // raster::prefetch_textures; it draws nothing, so nothing else of
+        // the cache changes
+        std::mem::swap(&mut scout.resources.textures, &mut self.resources.textures);
         scout.run_command_list(memory, &mut SoftwareRenderer::default(), paddr, size);
+        std::mem::swap(&mut scout.resources.textures, &mut self.resources.textures);
         std::mem::swap(&mut self.ahead, &mut scout.ahead);
         self.scout = Some(scout);
     }
@@ -1371,6 +1381,7 @@ impl Gpu {
     #[inline(never)]
     fn draw<M: GpuMemory>(&mut self, memory: &mut M, renderer: &mut dyn Renderer, indexed: bool) {
         if self.scouting {
+            raster::prefetch_textures(&self.internal, memory, &mut self.resources.textures);
             self.prepare_shaders();
             let handed = raster::hand_out(
                 &self.internal,

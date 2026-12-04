@@ -2010,6 +2010,10 @@ pub struct TextureCache {
     fast: Option<bool>,
     /// async_pack_lookup, read on the first decode.
     threaded_lookup: Option<bool>,
+    /// textures the walk ahead of this command list read and handed to the
+    /// pool to decode, which a draw takes when memory still holds what was
+    /// read, see prefetch_textures.
+    prefetched: zakuro_common::hash::IntMap<TextureKey, Prefetched>,
 }
 
 /// address, format, width, height and how many sizes.
@@ -2154,35 +2158,27 @@ impl TextureCache {
                 return (decoded.texels.clone(), found(&decoded.replacement));
             }
         }
-        let fast = *self.fast.get_or_insert_with(|| crate::backend::renderer_options().is_none_or(|options| options.fast_texture_decode));
-        // each size on its own, those not made of 8x8 tiles texel by texel
-        let mut texels: Vec<[u8; 4]> = Vec::new();
-        for level in texture_levels(format, width, height, levels) {
-            let data = &data[level.bytes..];
-            let blocks = if fast && matches!(format, TextureFormat::Etc1 | TextureFormat::Etc1A4) {
-                crate::texture::decode_etc1_texture(data, format, level.width, level.height)
-            } else if fast {
-                crate::texture::decode_texture(data, format, level.width, level.height)
-            } else {
-                None
-            };
-            match blocks {
-                Some(blocks) => texels.extend_from_slice(&blocks),
-                None => texels.extend(
-                    (0..level.height)
-                        .flat_map(|y| (0..level.width).map(move |x| (x, y)))
-                        .map(|(x, y)| crate::texture::sample_texel(data, format, level.width, x, y)),
-                ),
-            }
-        }
-        let texels: Arc<[[u8; 4]]> = texels.into();
+        let texels = decode_whole(data, key, self.fast());
+        self.insert(key, hash, data.to_vec(), texels)
+    }
+
+    /// fast_texture_decode, read once.
+    fn fast(&mut self) -> bool {
+        *self.fast.get_or_insert_with(|| crate::backend::renderer_options().is_none_or(|options| options.fast_texture_decode))
+    }
+
+    /// keeps a texture decoded whole from bytes of the hash given, as
+    /// checked in this list, and looks it up in the pack.
+    fn insert(&mut self, key: TextureKey, hash: u64, bytes: Vec<u8>, texels: Arc<[[u8; 4]]>) -> Found {
+        let threaded = *self.threaded_lookup.get_or_insert_with(|| crate::backend::renderer_options().is_none_or(|options| options.async_pack_lookup));
         let count = texels.len();
         if self.texels + count > CACHED_TEXELS {
             self.entries.clear();
             self.texels = 0;
         }
-        let replacement = lookup(&self.pack, threaded, &mut self.rows, data, &texels, key);
-        let decoded = Decoded { hash, bytes: data.to_vec(), texels: texels.clone(), checked, replacement: replacement.clone(), watch: None };
+        let replacement = lookup(&self.pack, threaded, &mut self.rows, &bytes, &texels, key);
+        let checked = (self.list, self.writes);
+        let decoded = Decoded { hash, bytes, texels: texels.clone(), checked, replacement: replacement.clone(), watch: None };
         let replacement = found(&replacement);
         if let Some(old) = self.entries.insert(key, decoded) {
             self.texels -= old.texels.len();
@@ -2190,6 +2186,196 @@ impl TextureCache {
         self.texels += count;
         (texels, replacement)
     }
+
+    /// the texture the walk ahead read and the pool decoded, when memory
+    /// still holds the bytes it read; waits for the pool's thread if one
+    /// is on it, or decodes it here if none started. none when nothing was
+    /// read ahead for it, or memory was written since.
+    fn take_prefetched<M: GpuMemory>(&mut self, key: TextureKey, size: u32, memory: &mut M) -> Option<Found> {
+        let prefetched = self.prefetched.remove(&key)?;
+        if !memory.unchanged(key.0, size, prefetched.watch) {
+            count(&crate::TEXTURES_AHEAD[2]);
+            return None;
+        }
+        let (hash, bytes, texels) = {
+            let _timed = crate::timed(1);
+            prefetched.job.take()?
+        };
+        count(&crate::TEXTURES_AHEAD[1]);
+        Some(self.insert(key, hash, bytes, texels))
+    }
+
+    /// lets go of what was read ahead for a command list and not drawn.
+    pub fn drop_prefetched(&mut self) {
+        self.prefetched.clear();
+    }
+}
+
+fn count(counter: &std::sync::atomic::AtomicU32) {
+    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// a texture's bytes decoded to RGBA, every size, the way a draw and the
+/// pool's threads both do it: each size on its own, those not made of 8x8
+/// tiles texel by texel.
+fn decode_whole(data: &[u8], key: TextureKey, fast: bool) -> Arc<[[u8; 4]]> {
+    let (_, format, width, height, levels) = key;
+    let mut texels: Vec<[u8; 4]> = Vec::new();
+    for level in texture_levels(format, width, height, levels) {
+        let data = &data[level.bytes..];
+        let blocks = if fast && matches!(format, TextureFormat::Etc1 | TextureFormat::Etc1A4) {
+            crate::texture::decode_etc1_texture(data, format, level.width, level.height)
+        } else if fast {
+            crate::texture::decode_texture(data, format, level.width, level.height)
+        } else {
+            None
+        };
+        match blocks {
+            Some(blocks) => texels.extend_from_slice(&blocks),
+            None => texels.extend(
+                (0..level.height)
+                    .flat_map(|y| (0..level.width).map(move |x| (x, y)))
+                    .map(|(x, y)| crate::texture::sample_texel(data, format, level.width, x, y)),
+            ),
+        }
+    }
+    texels.into()
+}
+
+/// a texture read ahead of its draw: what memory gave at the read, see
+/// GpuMemory::watch, and its decode.
+struct Prefetched {
+    watch: u64,
+    job: Arc<TextureJob>,
+}
+
+/// a texture's decode, which whichever thread gets to it first does: a
+/// thread of the pool, or the draw when it comes before any did.
+struct TextureJob {
+    state: Mutex<TextureWork>,
+    done: Condvar,
+}
+
+enum TextureWork {
+    /// the bytes, the texture, and fast_texture_decode.
+    Waiting(Vec<u8>, TextureKey, bool),
+    Running,
+    /// the bytes' hash, the bytes and the texels.
+    Done(u64, Vec<u8>, Arc<[[u8; 4]]>),
+    /// taken, or not wanted any more.
+    Gone,
+}
+
+impl TextureJob {
+    fn decode(bytes: Vec<u8>, key: TextureKey, fast: bool) -> (u64, Vec<u8>, Arc<[[u8; 4]]>) {
+        let texels = decode_whole(&bytes, key, fast);
+        (fingerprint(&bytes), bytes, texels)
+    }
+
+    /// on a thread of the pool: decodes, unless the draw took it first.
+    fn run(&self) {
+        let mut state = self.state.lock().unwrap();
+        let (bytes, key, fast) = match std::mem::replace(&mut *state, TextureWork::Running) {
+            TextureWork::Waiting(bytes, key, fast) => (bytes, key, fast),
+            // taken by the draw, or not wanted
+            other => {
+                *state = other;
+                return;
+            }
+        };
+        drop(state);
+        let (hash, bytes, texels) = TextureJob::decode(bytes, key, fast);
+        *self.state.lock().unwrap() = TextureWork::Done(hash, bytes, texels);
+        self.done.notify_all();
+    }
+
+    /// the decode, here if no thread started on it, else once the thread
+    /// doing it finishes. none when the thread doing it died.
+    fn take(&self) -> Option<(u64, Vec<u8>, Arc<[[u8; 4]]>)> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            match std::mem::replace(&mut *state, TextureWork::Gone) {
+                TextureWork::Waiting(bytes, key, fast) => {
+                    drop(state);
+                    return Some(TextureJob::decode(bytes, key, fast));
+                }
+                TextureWork::Running => {
+                    *state = TextureWork::Running;
+                    count(&crate::TEXTURES_AHEAD[3]);
+                    state = self.done.wait(state).unwrap();
+                }
+                TextureWork::Done(hash, bytes, texels) => return Some((hash, bytes, texels)),
+                TextureWork::Gone => return None,
+            }
+        }
+    }
+}
+
+impl Drop for Prefetched {
+    /// a decode no draw took is left undone.
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.job.state.lock() {
+            if matches!(*state, TextureWork::Waiting(..)) {
+                *state = TextureWork::Gone;
+            }
+        }
+    }
+}
+
+/// whether the walk ahead of a command list reads textures and has the
+/// pool decode them, see prefetch_textures, unless ZAKURO_TEXTURES_AHEAD is 0.
+fn textures_ahead() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("ZAKURO_TEXTURES_AHEAD").map_or(true, |value| value != "0"))
+}
+
+/// the walk ahead of a command list's half of bind_texture: reads each
+/// texture a draw's units use that the cache has nothing at, and hands it
+/// to the pool to decode, so the draw finds it decoded. Only formats a
+/// color buffer cannot have: one the GPU drew into is the GPU's to copy
+/// and may be written back from it before the draw (see raster::draw),
+/// which a read this early would not see. memory's watch tells the draw
+/// whether anything wrote the bytes since, a draw before it in the list
+/// among them.
+pub(crate) fn prefetch_textures<M: GpuMemory>(registers: &[u32], memory: &mut M, cache: &mut TextureCache) {
+    if !textures_ahead() {
+        return;
+    }
+    for unit in 0..3 {
+        if registers[REG_TEXTURE_CONFIG] & (1 << unit) == 0 {
+            continue;
+        }
+        let Some((addr, format, width, height)) = unit_texture(registers, memory, unit) else { continue };
+        if drawable(format) {
+            continue;
+        }
+        let levels = level_count(registers, TEXTURE_UNIT_BASES[unit], width, height);
+        let size = texture_bytes(format, width, height, levels);
+        let key = (addr, format, width, height, levels);
+        if cache.entries.contains_key(&key) || cache.prefetched.contains_key(&key) {
+            continue;
+        }
+        let Some(watch) = memory.watch(addr, size as u32) else { continue };
+        let bytes = match memory.slice(addr, size) {
+            Some(data) => data.to_vec(),
+            None => {
+                let mut data = vec![0u8; size];
+                memory.read(addr, &mut data);
+                data
+            }
+        };
+        let job = Arc::new(TextureJob { state: Mutex::new(TextureWork::Waiting(bytes, key, cache.fast())), done: Condvar::new() });
+        let running = job.clone();
+        rayon::spawn(move || running.run());
+        count(&crate::TEXTURES_AHEAD[0]);
+        cache.prefetched.insert(key, Prefetched { watch, job });
+    }
+}
+
+/// whether a color buffer can have the format, and a texture of it may be
+/// one the GPU drew, see drawn_texture.
+fn drawable(format: TextureFormat) -> bool {
+    matches!(format, TextureFormat::Rgba8 | TextureFormat::Rgb8 | TextureFormat::Rgba5551 | TextureFormat::Rgb565 | TextureFormat::Rgba4)
 }
 
 /// looks a texture up in the pack, on the lookup thread when threaded (the
@@ -2388,6 +2574,18 @@ fn empty_texture() -> BoundTexture {
 
 /// reads the configuration of one texture unit and copies its image out of
 /// guest memory, or None when the unit is disabled or unusable.
+/// the texture a unit reads, at its address in memory, with its format,
+/// width and height: none when it has no size or points at nothing.
+fn unit_texture<M: GpuMemory>(registers: &[u32], memory: &M, unit: usize) -> Option<(u32, TextureFormat, u32, u32)> {
+    let base = TEXTURE_UNIT_BASES[unit];
+    let dimensions = registers[base + 1];
+    let (height, width) = (dimensions & 0x7FF, (dimensions >> 16) & 0x7FF);
+    let format_register = if unit == 0 { base + 13 } else { base + 5 };
+    let format = TextureFormat::from_raw(registers[format_register]);
+    let address = loc_register(registers, base + 4);
+    (width != 0 && height != 0 && address != 0).then(|| (memory.translate(address), format, width, height))
+}
+
 fn bind_texture<M: GpuMemory>(
     registers: &[u32],
     memory: &mut M,
@@ -2402,22 +2600,10 @@ fn bind_texture<M: GpuMemory>(
     }
 
     let base = TEXTURE_UNIT_BASES[unit];
-    let dimensions = registers[base + 1];
-    let height = dimensions & 0x7FF;
-    let width = (dimensions >> 16) & 0x7FF;
-    if width == 0 || height == 0 {
+    let Some((addr, format, width, height)) = unit_texture(registers, memory, unit) else {
         return Some(empty_texture());
-    }
-
-    let format_register = if unit == 0 { base + 13 } else { base + 5 };
-    let format = crate::texture::TextureFormat::from_raw(registers[format_register]);
+    };
     let address = loc_register(registers, base + 4);
-    if address == 0 {
-        // a unit pointed at nothing.
-        return Some(empty_texture());
-    }
-
-    let addr = memory.translate(address);
     log::trace!("texture unit {unit}: 0x{address:08X} -> 0x{addr:08X}, {width}x{height} {format:?}");
     // a buffer drawn into has the one size
     let levels = if drawn.is_some() { 1 } else { level_count(registers, base, width, height) };
@@ -2430,13 +2616,16 @@ fn bind_texture<M: GpuMemory>(
         (_, None) => match cache.unchanged(key, size as u32, memory) {
             Some(found) => found,
             None => {
-                let found = match memory.slice(addr, size) {
-                    Some(data) => cache.decoded(key, data),
-                    None => {
-                        let mut data = vec![0u8; size];
-                        memory.read(addr, &mut data);
-                        cache.decoded(key, &data)
-                    }
+                let found = match cache.take_prefetched(key, size as u32, memory) {
+                    Some(found) => found,
+                    None => match memory.slice(addr, size) {
+                        Some(data) => cache.decoded(key, data),
+                        None => {
+                            let mut data = vec![0u8; size];
+                            memory.read(addr, &mut data);
+                            cache.decoded(key, &data)
+                        }
+                    },
                 };
                 cache.watch(key, size as u32, memory);
                 found
@@ -8008,5 +8197,161 @@ mod tests {
         assert!(own == plain, "the title's own picture");
         assert!(between == halfway, "the picture in between");
         assert!(own != between);
+    }
+
+    /// flat memory from address 0 that counts its writes and the one each
+    /// 256 bytes last had, for watches.
+    struct Watched {
+        bytes: Vec<u8>,
+        writes: u64,
+        written: Vec<u64>,
+    }
+
+    impl Watched {
+        fn new(len: usize) -> Watched {
+            // bytes that decode to something other than one color
+            let bytes = (0..len).map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3]).collect();
+            Watched { bytes, writes: 0, written: vec![0; len.div_ceil(0x100)] }
+        }
+    }
+
+    impl GpuMemory for Watched {
+        fn read(&mut self, addr: u32, out: &mut [u8]) {
+            out.copy_from_slice(&self.bytes[addr as usize..addr as usize + out.len()]);
+        }
+
+        fn write(&mut self, addr: u32, data: &[u8]) {
+            self.writes += 1;
+            let at = addr as usize;
+            self.bytes[at..at + data.len()].copy_from_slice(data);
+            for page in at >> 8..(at + data.len()).div_ceil(0x100) {
+                self.written[page] = self.writes;
+            }
+        }
+
+        fn slice(&mut self, addr: u32, len: usize) -> Option<&[u8]> {
+            self.bytes.get(addr as usize..addr as usize + len)
+        }
+
+        fn watch(&mut self, _addr: u32, _len: u32) -> Option<u64> {
+            Some(self.writes)
+        }
+
+        fn unchanged(&mut self, addr: u32, len: u32, watch: u64) -> bool {
+            let at = addr as usize;
+            self.written[at >> 8..(at + len as usize).div_ceil(0x100)].iter().all(|&write| write <= watch)
+        }
+    }
+
+    /// registers with texture unit 0 on, reading a texture of the format
+    /// at addr, 64x64 with three sizes.
+    fn texture_registers(addr: u32, format: u32) -> Vec<u32> {
+        let mut registers = vec![0u32; 0x300];
+        let base = TEXTURE_UNIT_BASES[0];
+        registers[REG_TEXTURE_CONFIG] = 1;
+        registers[base + 1] = 64 << 16 | 64;
+        registers[base + 3] = 2 << 16;
+        registers[base + 4] = addr >> 3;
+        registers[base + 13] = format;
+        registers
+    }
+
+    fn texels_of(texture: Option<BoundTexture>) -> Arc<[[u8; 4]]> {
+        texture.expect("unit 0 is on").texels
+    }
+
+    /// a texture the walk ahead read and the pool decoded draws as the one
+    /// a draw decodes itself, for the formats read ahead, and the draw
+    /// takes it rather than decoding again.
+    #[test]
+    fn textures_read_ahead_draw_as_they_would() {
+        const ADDR: u32 = 0x1000;
+        for format in [12, 13, 7, 11] {
+            let registers = texture_registers(ADDR, format);
+            let mut memory = Watched::new(0x1_0000);
+            let mut own = TextureCache::default();
+            let expected = texels_of(bind_texture(&registers, &mut memory, &mut own, 0, None, false));
+            let mut ahead = TextureCache::default();
+            prefetch_textures(&registers, &mut memory, &mut ahead);
+            assert_eq!(ahead.prefetched.len(), 1, "format {format} read ahead");
+            let texels = texels_of(bind_texture(&registers, &mut memory, &mut ahead, 0, None, false));
+            assert!(ahead.prefetched.is_empty(), "format {format}: the draw took it");
+            assert!(*texels == *expected, "format {format}: the same texels");
+            // and the cache keeps it as one it decoded: a second draw finds it
+            let again = texels_of(bind_texture(&registers, &mut memory, &mut ahead, 0, None, false));
+            assert!(Arc::ptr_eq(&again, &texels), "format {format}: kept");
+        }
+    }
+
+    /// bytes written between the walk ahead's read and the draw are drawn
+    /// as memory has them, not as they were read.
+    #[test]
+    fn textures_written_after_the_read_ahead_draw_as_written() {
+        const ADDR: u32 = 0x1000;
+        let registers = texture_registers(ADDR, 12);
+        let mut memory = Watched::new(0x1_0000);
+        let mut ahead = TextureCache::default();
+        prefetch_textures(&registers, &mut memory, &mut ahead);
+        memory.write(ADDR + 0x200, &[0x5A; 0x100]);
+        let texels = texels_of(bind_texture(&registers, &mut memory, &mut ahead, 0, None, false));
+        let expected = texels_of(bind_texture(&registers, &mut memory, &mut TextureCache::default(), 0, None, false));
+        assert!(*texels == *expected, "drawn as written");
+        assert!(ahead.prefetched.is_empty(), "the stale read is let go");
+    }
+
+    /// formats a color buffer can have are left to the draw, and a texture
+    /// the cache holds is not read again.
+    #[test]
+    fn textures_not_read_ahead() {
+        const ADDR: u32 = 0x1000;
+        let mut memory = Watched::new(0x1_0000);
+        for format in 0..=4 {
+            let mut cache = TextureCache::default();
+            prefetch_textures(&texture_registers(ADDR, format), &mut memory, &mut cache);
+            assert!(cache.prefetched.is_empty(), "format {format} may be a buffer the GPU drew");
+        }
+        let registers = texture_registers(ADDR, 12);
+        let mut cache = TextureCache::default();
+        bind_texture(&registers, &mut memory, &mut cache, 0, None, false);
+        prefetch_textures(&registers, &mut memory, &mut cache);
+        assert!(cache.prefetched.is_empty(), "already decoded");
+    }
+
+    /// a decode is done once, by whichever comes first: the draw takes what
+    /// a thread finished, decodes it itself when none started, and a decode
+    /// no draw wants is not done.
+    #[test]
+    fn texture_decodes_run_once() {
+        let key = (0, TextureFormat::Etc1, 64, 64, 1);
+        let bytes = Watched::new(texture_bytes(TextureFormat::Etc1, 64, 64, 1)).bytes;
+        let expected = decode_whole(&bytes, key, true);
+        let job = || Arc::new(TextureJob { state: Mutex::new(TextureWork::Waiting(bytes.clone(), key, true)), done: Condvar::new() });
+        // a thread finished it
+        let done = job();
+        let running = done.clone();
+        std::thread::spawn(move || running.run()).join().unwrap();
+        let (hash, kept, texels) = done.take().expect("decoded");
+        assert!(*texels == *expected && kept == bytes && hash == fingerprint(&bytes));
+        // a thread still on it: the take waits for it
+        let busy = job();
+        *busy.state.lock().unwrap() = TextureWork::Running;
+        let finisher = busy.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            *finisher.state.lock().unwrap() = TextureWork::Done(1, Vec::new(), expected.clone());
+            finisher.done.notify_all();
+        });
+        assert!(busy.take().is_some_and(|(hash, _, _)| hash == 1), "waited for the thread");
+        thread.join().unwrap();
+        // none started: the take decodes it, and a thread after finds it gone
+        let waiting = job();
+        assert!(waiting.take().is_some_and(|(_, _, texels)| *texels == *decode_whole(&bytes, key, true)));
+        waiting.run();
+        assert!(matches!(*waiting.state.lock().unwrap(), TextureWork::Gone));
+        // dropped before any thread started: not decoded
+        let dropped = job();
+        drop(Prefetched { watch: 0, job: dropped.clone() });
+        dropped.run();
+        assert!(matches!(*dropped.state.lock().unwrap(), TextureWork::Gone));
     }
 }
