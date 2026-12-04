@@ -615,3 +615,57 @@ Combat 60 fps | rev0 | Awakening-Port | Battles run at 60 fps. A battle asks for
 006102AC EE300A41
 006102B0 E49DF004
 006102B4 006DCA84
+16:9 | rev0 | Awakening-Port | Draws the top screen's 3D wider for 16:9: set the top screen shape to 16:9 too. The cameras' projections with the top screen's 5:3 aspect are drawn 16/15 as wide, so the map, battles and the scenes keep their shapes and show more at the sides; the cameras move as they always did. The 2D on the top screen, menus, portraits and text boxes, is stretched a little, as with Awakening's and Echoes'
+# the code at 0x610400 (the text segment's zero padding, after Combat 60 fps's caves at 0x610200;
+# 0x610300 is left for another), its source; assembled with the NDK's clang
+# (--target=armv6k-none-eabi -mfloat-abi=hard -mfpu=vfpv2) and ld.lld -Ttext=0x610400:
+#   draw:                         @ for add r0, sp, #0x50 at 0x4DB490, by a bl in its place
+#       ldr r12, [sp, #0x4C]
+#       cmp r12, #0               @ a perspective (its last element 0), not an ortho
+#       bne 1f
+#       vldr s0, [sp, #0x10]
+#       vldr s1, [sp, #0x24]
+#       vdiv.f32 s1, s1, s0       @ its aspect, m[1][1] / m[0][0]
+#       vmov r12, s1
+#       ldr r3, low
+#       sub r12, r12, r3
+#       ldr r3, span
+#       cmp r12, r3               @ between 1.6 and 1.75: the top screen's 5:3
+#       vldrlo s1, narrow
+#       vmullo.f32 s0, s0, s1     @ m[0][0] 15/16 as large: 16/15 as wide, 16:9
+#       vstrlo s0, [sp, #0x10]
+#   1:  add r0, sp, #0x50
+#       bx lr
+#   low:    .word 0x3FCCCCCD
+#   span:   .word 0x00133333
+#   narrow: .float 0.9375
+# every 3D scene seen is drawn by one camera class (vtables 0x68C954, 0x68DDE0 and others): its
+# projection at +0xC8 (built by nn::math's perspective 0x12EA7C from 0x4DAF40, or inlined at
+# 0x196700 in a subclass), its frustum (0x4DB750) and its draw (0x4DB474), which copies the
+# projection to the stack (0x4DB48C) before drawing with it. only that copy is widened: the
+# battle camera aims by the projection and the frustum (widening either one in the class
+# turned its shots), so they stay 5:3. the game culls nothing at the new sides (a picture
+# 1/0.6 as wide showed the bridge, soldiers and grass there). nn::math's perspective from the
+# setter 0x126960, and the projections at 0x1A3914 and 0x1E6E78, were not reached in the
+# prologue (menus, the opening, its scenes, the map and battles) and are left as they are.
+# r3, r12, s0 and s1 are not read again before they are written.
+00610400 E59DC04C
+00610404 E35C0000
+00610408 1A00000A
+0061040C ED9D0A04
+00610410 EDDD0A09
+00610414 EEC00A80
+00610418 EE10CA90
+0061041C E59F301C
+00610420 E04CC003
+00610424 E59F3018
+00610428 E15C0003
+0061042C 3DDF0A05
+00610430 3E200A20
+00610434 3D8D0A04
+00610438 E28D0050
+0061043C E12FFF1E
+00610440 3FCCCCCD
+00610444 00133333
+00610448 3F700000
+004DB490 EB04D3DA

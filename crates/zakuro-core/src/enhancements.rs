@@ -322,6 +322,34 @@ mod tests {
         assert!(for_title(0x0004_0000_0017_9800, "rev1").is_empty());
     }
 
+    /// Fates Special Edition's 16:9: the camera's draw (0x4DB474) calls, in place of one
+    /// instruction after copying its projection, a hook in the zeros after the text, past Combat
+    /// 60 fps's caves, written before the call that reaches it. The camera's own projection and
+    /// frustum, which its aiming reads, are left as they are.
+    #[test]
+    fn fates_special_rev0_widescreen_widens_only_the_cameras_drawn_projection() {
+        let wide = for_title(0x0004_0000_0017_9800, "rev0").into_iter().find(|code| code.name == "16:9").unwrap();
+        let words: Vec<(u32, u32)> = wide
+            .lines
+            .iter()
+            .map(|line| (u32::from_str_radix(&line[..8], 16).unwrap(), u32::from_str_radix(&line[9..], 16).unwrap()))
+            .collect();
+        let (&call, cave) = words.split_last().unwrap();
+        assert!(cave.iter().enumerate().all(|(i, &(address, _))| address == 0x0061_0400 + 4 * i as u32), "one run from 0x610400");
+        assert!(cave.last().unwrap().0 < 0x0061_0500, "inside the text's zero padding, clear of 0x610300's and the data");
+        // bl from the draw's add r0, sp, #0x50 to the hook, which ends with that add and returns
+        let target = |(site, word): (u32, u32)| site.wrapping_add(8).wrapping_add((((word << 8) as i32) >> 6) as u32);
+        assert_eq!(call.1 >> 24, 0xEB);
+        assert_eq!((call.0, target(call)), (0x004D_B490, 0x0061_0400));
+        assert!(cave.contains(&(0x0061_0438, 0xE28D_0050)) && cave.contains(&(0x0061_043C, 0xE12F_FF1E)));
+        // the aspect window, 1.6 up to 1.75, and m[0][0] 15/16 as large: 16/15 as wide
+        assert!(cave.contains(&(0x0061_0440, 0x3FCC_CCCD)) && cave.contains(&(0x0061_0444, 0x0013_3333)));
+        assert_eq!(f32::from_bits(cave.iter().find(|&&(addr, _)| addr == 0x0061_0448).unwrap().1), 15.0 / 16.0);
+        // the window holds 5:3 and leaves out 4:3 and 16:9
+        let inside = |aspect: f32| aspect.to_bits().wrapping_sub(0x3FCC_CCCD) < 0x0013_3333;
+        assert!(inside(5.0 / 3.0) && !inside(4.0 / 3.0) && !inside(16.0 / 9.0));
+    }
+
     #[test]
     fn echoes_and_fates_rev0_keep_their_glow_buffers_on_the_gpu() {
         assert_eq!(held(0x0004_0000_001B_4000, "rev0"), vec![(0x1F10_8D00, 0x2_0000, 128)]);
