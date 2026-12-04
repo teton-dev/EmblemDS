@@ -49,10 +49,10 @@ final class EmblemGames {
     static final Entry AWAKENING = new Entry("00040000000A0500", "Fire Emblem Awakening", "US release", "CTR-P-AFEE", true,
             "16:9", new String[][]{{"60 fps, original speed", "Combat 60 fps (original speed)"}, {"60 fps, faster", "Combat 60 fps (faster)"}}, true, true);
     static final Entry ECHOES = new Entry("00040000001B4000", "Fire Emblem Echoes: Shadows of Valentia", "US release", "CTR-P-AJJE", false,
-            "16:9", new String[][]{{"60 fps", "Combat 60 fps"}}, false, true);
-    // Fates Special Edition: HD movies and a "No glow" are still to be made for its own code and movies (PLAN.MD)
+            "16:9", new String[][]{{"60 fps", "Combat 60 fps"}}, true, true);
+    // Fates Special Edition: a "No glow" is still to be made for its own code (PLAN.MD)
     static final Entry FATES = new Entry("0004000000179800", "Fire Emblem Fates", "Special Edition (US): all three paths", "CTR-P-BFZE", false,
-            "16:9", new String[][]{{"60 fps", "Combat 60 fps"}}, false, false);
+            "16:9", new String[][]{{"60 fps", "Combat 60 fps"}}, true, false);
     static final Entry[] ALL = {AWAKENING, ECHOES, FATES};
 
     /** The game's name without "Fire Emblem" and its subtitle, for where there is little room: "Awakening", "Echoes", "Fates". */
