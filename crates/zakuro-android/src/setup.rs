@@ -90,8 +90,8 @@ fn inspect(rom: &Path, dlc: Option<&Path>) -> Result<String, String> {
     let program_id = title.program_id();
     if let Some(dlc) = dlc {
         let dlc = zakuro_fs::Dlc::load(dlc).map_err(|e| format!("The DLC file can't be used: {e}. It must be the decrypted DLC .cia."))?;
-        // DLC shares the game's unique ID (the low half); its high half says it is DLC
-        if dlc.title_id & 0xFFFF_FFFF != program_id & 0xFFFF_FFFF {
+        // DLC is under the game's unique ID (the low half), or the one the game asks for (Fates)
+        if !zakuro_core::loader::is_dlc_of(dlc.title_id, program_id) {
             return Err(format!("The DLC file is DLC for another game ({:016X}).", dlc.title_id));
         }
     }

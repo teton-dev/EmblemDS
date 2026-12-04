@@ -17,8 +17,8 @@ pub enum LoadError {
     NativeLibrary(String),
 }
 
-/// whether a title id is the same game's, its update's or its DLC's, which
-/// share the low half.
+/// whether a title id is the same game's or its update's, which share the
+/// low half.
 fn same_game(title_id: u64, program_id: u64) -> bool {
     title_id & 0xFFFF_FFFF == program_id & 0xFFFF_FFFF
 }
@@ -43,12 +43,25 @@ pub fn attach_update(title: &mut Title, path: &std::path::Path) -> bool {
     }
 }
 
+/// games whose DLC is under another title's unique ID, (program id, the
+/// low half of the DLC's title id). Fire Emblem Fates Special Edition USA
+/// asks for its DLC as Birthright's (0x1794): a getter at 0x1ACBD8 gives
+/// the DLC module at 0x1CD22C the ID it mounts with.
+const SHARED_DLC: &[(u64, u32)] = &[(0x0004_0000_0017_9800, 0x0017_9400)];
+
+/// whether title_id is DLC the game program_id asks for: its own unique ID,
+/// or the one SHARED_DLC names for it.
+pub fn is_dlc_of(title_id: u64, program_id: u64) -> bool {
+    let unique = SHARED_DLC.iter().find(|(game, _)| *game == program_id).map_or(program_id as u32, |&(_, low)| low);
+    title_id as u32 == unique
+}
+
 /// the DLC at paths that is the title's.
 fn load_dlc(title: &Title, paths: &[std::path::PathBuf]) -> Vec<zakuro_fs::Dlc> {
     let mut found = Vec::new();
     for path in paths {
         match zakuro_fs::Dlc::load(path) {
-            Ok(dlc) if same_game(dlc.title_id, title.program_id()) => {
+            Ok(dlc) if is_dlc_of(dlc.title_id, title.program_id()) => {
                 let held = dlc.contents.iter().filter(|content| content.offset.is_some()).count();
                 log::info!("DLC v{} from {}, {held} of its {} contents", zakuro_fs::version_name(dlc.version), path.display(), dlc.contents.len());
                 found.push(dlc);
@@ -614,6 +627,18 @@ mod tests {
         for path in [game, update, dlc, other] {
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    /// Fates Special Edition's DLC is Birthright's title; its own unique ID
+    /// is not, and other games keep their own.
+    #[test]
+    fn fates_special_takes_birthrights_dlc() {
+        const FATES_SPECIAL: u64 = 0x0004_0000_0017_9800;
+        assert!(is_dlc_of(0x0004_008C_0017_9400, FATES_SPECIAL));
+        assert!(!is_dlc_of(0x0004_008C_0017_9800, FATES_SPECIAL));
+        assert!(is_dlc_of(0x0004_008C_000A_0500, 0x0004_0000_000A_0500));
+        assert!(is_dlc_of(0x0004_008C_001B_4000, 0x0004_0000_001B_4000));
+        assert!(!is_dlc_of(0x0004_008C_0017_9400, 0x0004_0000_001B_4000));
     }
 
     /// a game with an enhancement for its build has it among its cheats,

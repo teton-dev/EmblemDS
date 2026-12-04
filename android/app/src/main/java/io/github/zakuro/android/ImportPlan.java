@@ -308,8 +308,22 @@ final class ImportPlan {
                 && h[4] == 2 && h[5] == 1 && h[16] == 3 && h[17] == 0 && (h[18] & 255) == 183 && h[19] == 0;
     }
     static byte[] png(SeekableByteChannel file, String name) throws IOException {
-        byte[] header = read(file, 0, 33), signature = {(byte)137, 80, 78, 71, 13, 10, 26, 10};
-        for (int i = 0; i < signature.length; i++) if (header[i] != signature[i]) throw new IOException("Invalid PNG: " + name);
+        byte[] first = read(file, 0, 33), signature = {(byte)137, 80, 78, 71, 13, 10, 26, 10};
+        for (int i = 0; i < signature.length; i++) if (first[i] != signature[i]) throw new IOException("Invalid PNG: " + name);
+        // Metadata chunks before IHDR (an iTXt or tIME in three of Fates' combined HD pack's pictures) are passed over,
+        // as Citra and the runtime (pack.rs png_from_header) read them; any other chunk before IHDR is refused.
+        long ihdr = 8, length = file.size();
+        while (true) {
+            byte[] chunk = read(file, ihdr, 8);
+            if (ByteBuffer.wrap(chunk).getInt(4) == 0x49484452) break;
+            long size = Integer.toUnsignedLong(ByteBuffer.wrap(chunk).getInt());
+            for (int i = 4; i < 8; i++) if (!((chunk[i] >= 'A' && chunk[i] <= 'Z') || (chunk[i] >= 'a' && chunk[i] <= 'z')))
+                throw new IOException("Invalid PNG header: " + name);
+            if (chunk[4] < 'a' || !fits(ihdr + 8, size + 4 + 25, length)) throw new IOException("Invalid PNG header: " + name);
+            ihdr += size + 12;
+        }
+        byte[] header = new byte[33];
+        System.arraycopy(signature, 0, header, 0, 8); System.arraycopy(read(file, ihdr, 25), 0, header, 8, 25);
         ByteBuffer bytes = ByteBuffer.wrap(header);
         CRC32 crc = new CRC32(); crc.update(header, 12, 17);
         if (bytes.getInt(8) != 13 || bytes.getInt(12) != 0x49484452 || bytes.getInt(16) <= 0 || bytes.getInt(20) <= 0
@@ -320,7 +334,7 @@ final class ImportPlan {
                 : (color == 2 || color == 4 || color == 6) && (depth == 8 || depth == 16);
         if (!validDepth || header[26] != 0 || header[27] != 0 || (header[28] != 0 && header[28] != 1))
             throw new IOException("Unsupported PNG header: " + name);
-        long at = 33, length = file.size(); int chunks = 0;
+        long at = ihdr + 25; int chunks = 0;
         boolean data = false, seenIdat = false, dataEnded = false, palette = false;
         ByteBuffer buffer = ByteBuffer.allocate(65536);
         while (at < length && ++chunks <= 100000) {
@@ -360,7 +374,8 @@ final class ImportPlan {
                 // Bytes after IEND are left alone, as PNG readers do (the runtime's included): some packs ship files
                 // whose IEND is written twice (Awakening HD on GameBanana), and they draw correctly.
                 if (!data || size != 0) throw new IOException("Incomplete PNG image: " + name);
-                return header;
+                // the file's own first bytes, which checkHeader compares to see that the source did not change
+                return first;
             }
         }
         throw new IOException("PNG has no complete image data/end: " + name);
