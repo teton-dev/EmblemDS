@@ -1,16 +1,23 @@
-//! ExaltDS's HD movie import, on the device: from the player's own video of the game's anime movies (a disc rip or
-//! an upload, any size, rate or framing) and the game's own movies in their ROM, it makes the HD movies
+//! EmblemDS's HD movie import, on the device: from the player's own video of a game's anime movies (a Blu-ray clip,
+//! a disc rip or an upload, any size, rate or framing) and the game's own movies in its ROM, it makes the HD movies
 //! zakuro_gpu::movie draws in place of the game's (`<name>.thumbs`, `<name>.h264`, `<name>.units`, `movies.json`).
 //! The same steps as tools/hd-movies/import_hd.py:
 //!
-//! 1. the game's movies, decoded from the ROM, as a 20x12 thumbnail of every frame;
+//! 1. the game's movies (every .moflex under its romfs movie/ folder, movie/A/s07.moflex named A_s07), decoded
+//!    from the ROM, as a 20x12 thumbnail of every frame;
 //! 2. one pass over the whole video at 6 pictures a second finds the black bars, how the game's 5:3 picture sits
-//!    in the video and where each movie starts, by the game's own frames (a movie not in it is left out);
+//!    in the video and every place each movie may start, by the game's own frames; each place is scored against
+//!    all of the movie's frames and the best are claimed first, one movie to a stretch of video, so versions of a
+//!    movie that differ in a few scenes (Fates' s04 and s04_F) each get their own (hd_locate.rs); a movie not in
+//!    the video is left out;
 //! 3. per movie, its stretch of the video at full rate is matched picture by picture (a path through how far each
 //!    pair of game frames is from each picture near where it should be, never backwards), brightness fitted, and
 //!    pairs where the video shows something else keep the game's own picture;
 //! 4. the pictures, cropped and scaled to 1600x960, are encoded with the device's H.264 encoder (MediaCodec),
 //!    one access unit a pair, then decoded back and checked against the game.
+//!
+//! Video flagged as interlaced is checked with FFmpeg's idet: the Blu-ray is progressive 29.97 fps stored as
+//! interlaced (PsF), which is used as it is; only video that is really interlaced is deinterlaced to fields.
 //!
 //! Decoding goes through FFmpeg (LGPL), shipped as libraries beside the app's own and reached through
 //! libexalt_ffmpeg.so (crates/zakuro-android/ffmpeg/hdmovies.c), loaded only when an import runs. Nothing of the
@@ -29,23 +36,17 @@ use jni::JNIEnv;
 use ndk::media::media_codec::{DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection};
 use ndk::media::media_format::MediaFormat;
 
-const NAMES: [&str; 14] = [
-    "MovieOP", "Movie01", "Movie02", "Movie03", "Movie04", "Movie05", "Movie06", "Movie07", "Movie08", "Movie09", "Movie10", "Movie11",
-    "Movie12", "Movie13",
-];
+use crate::hd_locate::{distance, mean, normalized, spread, Candidate, Thumb, COARSE_FPS, THUMB, TH, TW};
+
 const PICTURE: (usize, usize) = (1600, 960);
 const CANVAS: (usize, usize) = (2048, 1024);
-const TW: usize = 20;
-const TH: usize = 12;
-const THUMB: usize = TW * TH;
-const COARSE_FPS: f64 = 6.0;
 const COARSE_WIDTH: usize = 160;
 /// seconds searched either side of where a movie's picture should be
 const WINDOW: f64 = 1.5;
 /// game frames a movie is located by
 const SAMPLES: usize = 30;
-
-type Thumb = [f32; THUMB];
+/// pictures from the video's middle that idet looks at, when it is flagged interlaced
+const IDET_PICTURES: c_int = 300;
 
 static STATUS: Mutex<String> = Mutex::new(String::new());
 static CANCEL: AtomicBool = AtomicBool::new(false);
@@ -69,6 +70,7 @@ type InfoFn = unsafe extern "C" fn(*const c_char, *mut c_int, *mut c_int, *mut c
 type OpenFn = unsafe extern "C" fn(*const c_char, c_double, *const c_char, c_int, c_int, c_int, *mut c_char, c_int) -> *mut c_void;
 type NextFn = unsafe extern "C" fn(*mut c_void, *mut u8, *mut c_double) -> c_int;
 type CloseFn = unsafe extern "C" fn(*mut c_void);
+type IdetFn = unsafe extern "C" fn(*const c_char, c_double, c_int, *mut c_double, *mut c_double, *mut c_int, *mut c_double, *mut c_char, c_int) -> c_int;
 
 struct Ffmpeg {
     _library: libloading::Library,
@@ -76,6 +78,7 @@ struct Ffmpeg {
     open: OpenFn,
     next: NextFn,
     close: CloseFn,
+    idet: IdetFn,
 }
 
 fn ffmpeg() -> Result<&'static Ffmpeg, String> {
@@ -89,7 +92,8 @@ fn ffmpeg() -> Result<&'static Ffmpeg, String> {
                 let open = *library.get::<OpenFn>(b"hd_open\0").map_err(|e| e.to_string())?;
                 let next = *library.get::<NextFn>(b"hd_next\0").map_err(|e| e.to_string())?;
                 let close = *library.get::<CloseFn>(b"hd_close\0").map_err(|e| e.to_string())?;
-                Ok(Ffmpeg { _library: library, info, open, next, close })
+                let idet = *library.get::<IdetFn>(b"hd_idet\0").map_err(|e| e.to_string())?;
+                Ok(Ffmpeg { _library: library, info, open, next, close, idet })
             }
         })
         .as_ref()
@@ -108,11 +112,13 @@ fn error_text(buffer: &[u8]) -> String {
 struct Info {
     width: usize,
     height: usize,
+    /// pictures a second: fields, for interlaced video, which is deinterlaced to them
     fps: f64,
     interlaced: bool,
     seconds: f64,
 }
 
+/// size, rate and length, and whether it is interlaced: flagged so, and idet agrees.
 fn info(path: &Path) -> Result<Info, String> {
     let ff = ffmpeg()?;
     let (mut w, mut h, mut fps, mut interlaced, mut seconds) = (0, 0, 0.0, 0, 0.0);
@@ -122,8 +128,32 @@ fn info(path: &Path) -> Result<Info, String> {
     if code != 0 {
         return Err(format!("The video can't be read: {}", error_text(&error)));
     }
-    let interlaced = interlaced != 0;
+    let interlaced = interlaced != 0 && combed(path, seconds, fps)?;
     Ok(Info { width: w as usize, height: h as usize, fps: if interlaced { 2.0 * fps } else { fps }, interlaced, seconds })
+}
+
+/// whether video flagged as interlaced really is: idet over IDET_PICTURES pictures from its middle. a Blu-ray of
+/// progressive pictures stored as interlaced (PsF) says progressive, and bobbing it would only soften it.
+fn combed(path: &Path, seconds: f64, fps: f64) -> Result<bool, String> {
+    let ff = ffmpeg()?;
+    let (mut interlaced, mut progressive, mut pictures, mut span) = (0.0, 0.0, 0, 0.0);
+    let mut error = [0u8; 256];
+    // SAFETY: plain out-parameters and a buffer of the length given
+    let code = unsafe {
+        (ff.idet)(c_path(path)?.as_ptr(), seconds / 2.0, IDET_PICTURES, &mut interlaced, &mut progressive, &mut pictures, &mut span, error.as_mut_ptr().cast(), error.len() as c_int)
+    };
+    if code != 0 {
+        return Err(format!("The video can't be checked for interlacing: {}", error_text(&error)));
+    }
+    if interlaced + progressive <= 0.0 {
+        return Err(format!("The video can't be checked for interlacing: idet gave no answer over {pictures} pictures."));
+    }
+    // the pictures' own rate, beside the container's, which the matching goes by
+    let measured = if span > 0.0 { (pictures - 1) as f64 / span } else { 0.0 };
+    log::info!(
+        "HD movie import: flagged interlaced, idet says {interlaced:.0} interlaced and {progressive:.0} progressive of {pictures} pictures ({measured:.3} a second, the container says {fps:.3})"
+    );
+    Ok(interlaced > progressive)
 }
 
 /// a video's pictures from a time on, through a filter chain ending at width x height, RGB24 or NV12.
@@ -188,32 +218,6 @@ fn thumb(rgb: &[u8]) -> Thumb {
     sums.map(|s| s as f32 / 400.0)
 }
 
-fn mean(t: &[f32]) -> f32 {
-    t.iter().sum::<f32>() / t.len() as f32
-}
-
-fn spread(t: &[f32]) -> f32 {
-    let m = mean(t);
-    (t.iter().map(|v| (v - m) * (v - m)).sum::<f32>() / t.len() as f32).sqrt()
-}
-
-/// a thumbnail with its mean and contrast taken out, none when flat.
-fn normalized(t: &[f32]) -> Option<Thumb> {
-    let (m, s) = (mean(t), spread(t));
-    if s < 8.0 {
-        return None;
-    }
-    let mut out = [0f32; THUMB];
-    for (o, v) in out.iter_mut().zip(t) {
-        *o = (v - m) / s;
-    }
-    Some(out)
-}
-
-fn distance(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32
-}
-
 /// a plane's summed-area table, for the means of rectangles of it.
 struct Integral {
     width: usize,
@@ -257,16 +261,43 @@ fn luma_plane(rgb: &[u8]) -> Vec<u8> {
 
 // ---- the game's movies ----
 
-fn game_movies(rom: &Path, cache: &Path) -> Result<Vec<Vec<Thumb>>, String> {
+/// every .moflex under the romfs movie/ folder, subfolders too: (path under movie/, entry), by path.
+fn rom_movies(romfs: &zakuro_fs::romfs::RomFs) -> Result<Vec<(String, zakuro_fs::romfs::FileEntry)>, String> {
+    let mut dir = romfs.root().map_err(|e| format!("The game's RomFS can't be read: {e}"))?;
+    // the contents hang off a nameless folder under the root, as RomFs::lookup steps through
+    if let Some((_, nameless)) = romfs.subdirs(&dir).into_iter().find(|(_, d)| d.name.is_empty()) {
+        dir = nameless;
+    }
+    let (_, movie) = romfs.subdirs(&dir).into_iter().find(|(_, d)| d.name.eq_ignore_ascii_case("movie")).ok_or("The game has no movie folder.")?;
+    let mut found = Vec::new();
+    let mut folders = vec![(String::new(), movie)];
+    while let Some((prefix, folder)) = folders.pop() {
+        for (_, file) in romfs.files(&folder) {
+            if file.name.to_ascii_lowercase().ends_with(".moflex") {
+                found.push((format!("{prefix}{}", file.name), file));
+            }
+        }
+        folders.extend(romfs.subdirs(&folder).into_iter().map(|(_, d)| (format!("{prefix}{}/", d.name), d)));
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    if found.is_empty() {
+        return Err("The game's movie folder has no movies.".into());
+    }
+    Ok(found)
+}
+
+/// the game's movies: their names and a thumbnail of every frame.
+fn game_movies(rom: &Path, cache: &Path) -> Result<(Vec<String>, Vec<Vec<Thumb>>), String> {
     let title = zakuro_fs::Title::load(rom).map_err(|e| format!("The game file can't be read: {e}"))?;
     let romfs = title.romfs.as_ref().ok_or("The game has no RomFS.")?;
+    let files = rom_movies(romfs)?;
+    let names = crate::hd_locate::movie_names(&files.iter().map(|f| f.0.clone()).collect::<Vec<_>>())?;
     std::fs::create_dir_all(cache).map_err(|e| e.to_string())?;
     let mut movies = Vec::new();
-    for (i, name) in NAMES.iter().enumerate() {
+    for (i, ((_, entry), name)) in files.iter().zip(&names).enumerate() {
         cancelled()?;
-        status(format!("Reading the game's movies ({} of {})…", i + 1, NAMES.len()));
-        let entry = romfs.lookup(&format!("movie/{name}.moflex")).map_err(|e| format!("The game has no {name}: {e}"))?;
-        let bytes = title.read_romfs(&entry, 0, entry.data_size as usize).ok_or("The game file is cut short.")?;
+        status(format!("Reading the game's movies ({} of {})…", i + 1, names.len()));
+        let bytes = title.read_romfs(entry, 0, entry.data_size as usize).ok_or("The game file is cut short.")?;
         let file = cache.join(format!("{name}.moflex"));
         std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
         let mut pictures = Pictures::open(&file, 0.0, "scale=400:240:flags=area", 400, 240, false)?;
@@ -281,18 +312,20 @@ fn game_movies(rom: &Path, cache: &Path) -> Result<Vec<Vec<Thumb>>, String> {
         }
         movies.push(thumbs);
     }
-    Ok(movies)
+    log::info!("HD movie import: the game has {} movies, {} frames", names.len(), movies.iter().map(Vec::len).sum::<usize>());
+    Ok((names, movies))
 }
 
 // ---- locating the movies in the video ----
 
 struct Located {
+    /// each movie's start in the video, seconds; none when it isn't there
     starts: Vec<Option<f64>>,
     /// the video's rectangle the game's picture is: x, y, width, height
     rect: (f64, f64, f64, f64),
 }
 
-fn locate(game: &[Vec<Thumb>], video: &Path, pre: &str, v: &Info) -> Result<Located, String> {
+fn locate(names: &[String], game: &[Vec<Thumb>], video: &Path, pre: &str, v: &Info) -> Result<Located, String> {
     let (cw, ch) = (COARSE_WIDTH, ((v.height as f64 * COARSE_WIDTH as f64 / v.width as f64 / 2.0).round() as usize * 2).max(2));
     let mut pictures = Pictures::open(video, 0.0, &format!("{pre}scale={cw}:{ch}:flags=area"), cw, ch, false)?;
     let (mut planes, mut times) = (Vec::new(), Vec::new());
@@ -340,7 +373,7 @@ fn locate(game: &[Vec<Thumb>], video: &Path, pre: &str, v: &Info) -> Result<Loca
         })
         .collect();
     let flat = [99f32; THUMB];
-    let mut best: Option<(f32, &str, (f64, f64, f64, f64), Vec<Vec<(usize, usize, f32)>>)> = None;
+    let mut best: Option<(f32, &str, (f64, f64, f64, f64), Vec<Thumb>)> = None;
     for (shape, sw, sh) in shapes {
         if sw > aw + 1.0 || sh > ah + 1.0 {
             continue;
@@ -348,58 +381,41 @@ fn locate(game: &[Vec<Thumb>], video: &Path, pre: &str, v: &Info) -> Result<Loca
         cancelled()?;
         let (x, y) = (ax + (aw - sw) / 2.0, ay + (ah - sh) / 2.0);
         let thumbs: Vec<Thumb> = planes.iter().map(|p| normalized(&Integral::new(p, cw, ch).thumb(x, y, sw, sh)).unwrap_or(flat)).collect();
-        let found: Vec<Vec<(usize, usize, f32)>> = samples
+        let mut nearest: Vec<f32> = samples
             .iter()
-            .map(|s| {
-                s.iter()
-                    .map(|(f, t)| {
-                        let (at, d) = thumbs.iter().enumerate().map(|(i, r)| (i, distance(r, t))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
-                        (*f, at, d)
-                    })
-                    .collect()
-            })
+            .flatten()
+            .map(|(_, t)| thumbs.iter().map(|r| distance(r, t)).fold(f32::INFINITY, f32::min))
             .collect();
-        let mut all: Vec<f32> = found.iter().flatten().map(|h| h.2).collect();
-        all.sort_by(f32::total_cmp);
-        let score = all.get(all.len() / 2).copied().unwrap_or(f32::INFINITY);
+        nearest.sort_by(f32::total_cmp);
+        let score = nearest.get(nearest.len() / 2).copied().unwrap_or(f32::INFINITY);
         log::info!("HD movie import: the game's picture {shape}: median distance {score:.3}");
         if best.as_ref().is_none_or(|b| score < b.0) {
-            best = Some((score, shape, (x, y, sw, sh), found));
+            best = Some((score, shape, (x, y, sw, sh), thumbs));
         }
     }
-    let (_, shape, (x, y, sw, sh), found) = best.ok_or("The video's pictures can't hold the game's.")?;
-    let mut starts = vec![None; game.len()];
-    let mut quality = vec![9f32; game.len()];
-    for (m, hits) in found.iter().enumerate() {
-        let guesses: Vec<(f64, f32)> = hits.iter().filter(|h| h.2 < 0.5).map(|&(f, at, d)| (times[at] - f as f64 / 60.0, d)).collect();
-        let Some((count, guess)) = guesses.iter().map(|&(g, _)| (guesses.iter().filter(|o| (o.0 - g).abs() < 0.5).count(), g)).max_by(|a, b| a.0.cmp(&b.0)) else {
-            continue;
-        };
-        if count < 5.max((0.4 * hits.len() as f64).ceil() as usize) {
-            log::info!("HD movie import: {} not found ({count} of {} frames agree)", NAMES[m], hits.len());
-            continue;
+    let (_, shape, (x, y, sw, sh), thumbs) = best.ok_or("The video's pictures can't hold the game's.")?;
+    drop(planes);
+    let mut found: Vec<Candidate> = Vec::new();
+    for (m, s) in samples.iter().enumerate() {
+        cancelled()?;
+        let here = crate::hd_locate::candidates(m, s, &thumbs, &times, &game[m]);
+        if here.is_empty() {
+            log::info!("HD movie import: {} not found", names[m]);
         }
-        let mut agree: Vec<(f64, f32)> = guesses.iter().copied().filter(|o| (o.0 - guess).abs() < 0.5).collect();
-        agree.sort_by(|a, b| a.0.total_cmp(&b.0));
-        starts[m] = Some(agree[agree.len() / 2].0);
-        let mut ds: Vec<f32> = agree.iter().map(|a| a.1).collect();
-        ds.sort_by(f32::total_cmp);
-        quality[m] = ds[ds.len() / 2];
-        log::info!("HD movie import: {} at {:.2} s ({count} of {} frames agree, distance {:.3})", NAMES[m], starts[m].unwrap(), hits.len(), quality[m]);
+        for c in &here {
+            log::info!("HD movie import: {} may start at {:.2} s ({} of {} frames agree, all frames {:.3})", names[m], c.start, c.agree, s.len(), c.score);
+        }
+        found.extend(here);
     }
-    // a movie can reuse another's footage: where two claim the same stretch, the nearer has it
     let lengths: Vec<f64> = game.iter().map(|g| g.len() as f64 / 60.0).collect();
-    for a in 0..game.len() {
-        for b in 0..game.len() {
-            let (Some(sa), Some(sb)) = (starts[a], starts[b]) else { continue };
-            if a == b {
-                continue;
-            }
-            let shared = (sa + lengths[a]).min(sb + lengths[b]) - sa.max(sb);
-            if shared > 0.5 * lengths[a].min(lengths[b]) && quality[a] > quality[b] {
-                log::info!("HD movie import: {} left out, {}'s frames match its stretch better", NAMES[a], NAMES[b]);
-                starts[a] = None;
-            }
+    let crate::hd_locate::Claimed { starts, passed } = crate::hd_locate::claim(&found, &lengths);
+    for (m, start, other) in passed {
+        log::info!("HD movie import: {} not at {start:.2} s, {} matches it better", names[m], names[other]);
+    }
+    for (name, start) in names.iter().zip(&starts) {
+        match start {
+            Some(start) => log::info!("HD movie import: start {name} {start:.2}"),
+            None => log::info!("HD movie import: start {name} none"),
         }
     }
     let (fx, fy) = (v.width as f64 / cw as f64, v.height as f64 / ch as f64);
@@ -756,8 +772,8 @@ fn import(rom: &Path, video: &Path, out: &Path, cache: &Path) -> Result<String, 
     }
     log::info!("HD movie import: {}x{}, {} pictures a second{}, {:.0} s", v.width, v.height, v.fps, if v.interlaced { " (deinterlaced)" } else { "" }, v.seconds);
     let pre = if v.interlaced { "bwdif=mode=send_field," } else { "" };
-    let game = game_movies(rom, cache)?;
-    let located = locate(&game, video, pre, &v)?;
+    let (names, game) = game_movies(rom, cache)?;
+    let located = locate(&names, &game, video, pre, &v)?;
     if located.starts.iter().all(Option::is_none) {
         return Err("None of the game's movies were found in this video.".into());
     }
@@ -769,7 +785,7 @@ fn import(rom: &Path, video: &Path, out: &Path, cache: &Path) -> Result<String, 
     let mut index = Vec::new();
     let (mut total_hd, mut total_pairs, mut found) = (0usize, 0usize, 0usize);
     let mut checks = Vec::new();
-    for (m, name) in NAMES.iter().enumerate() {
+    for (m, name) in names.iter().enumerate() {
         cancelled()?;
         let g = &game[m];
         let n = g.len();
@@ -848,7 +864,7 @@ fn import(rom: &Path, video: &Path, out: &Path, cache: &Path) -> Result<String, 
     let minutes = started.elapsed().as_secs_f64() / 60.0;
     Ok(format!(
         "{found} of {} movies found in your video; {total_hd} of {total_pairs} moments in HD ({:.1}%). Checked: at least {:.0}% of HD pictures are their own moment. Took {minutes:.0} min.",
-        NAMES.len(),
+        names.len(),
         100.0 * total_hd as f64 / total_pairs.max(1) as f64,
         worst * 100.0
     ))

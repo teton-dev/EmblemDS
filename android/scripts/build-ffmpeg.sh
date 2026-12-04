@@ -24,7 +24,7 @@ cd "$src"
   --enable-shared --disable-static --enable-pic --disable-swresample --disable-postproc --disable-avdevice \
   --enable-protocol=file --enable-demuxer=moflex,mov,matroska,mpegts,avi,flv,h264,hevc \
   --enable-decoder=mobiclip,h264,hevc,mpeg2video,vp9 --enable-parser=h264,hevc,mpegvideo,vp9 \
-  --enable-filter=bwdif,yadif,crop,scale,format,buffer,buffersink,null
+  --enable-filter=bwdif,yadif,idet,crop,scale,format,buffer,buffersink,null
 "$make" -j"$(nproc 2>/dev/null || echo 8)"
 "$make" install
 # the license that ships with the libraries (assets/licenses/FFMPEG.txt)
