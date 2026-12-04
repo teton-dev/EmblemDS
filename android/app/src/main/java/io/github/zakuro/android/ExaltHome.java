@@ -160,10 +160,11 @@ public final class ExaltHome extends Activity {
                 // where a new game goes; one set up again stays where it is (it can be moved from the game list)
                 actions.addView(step(String.valueOf(next++), "Where to keep it", String.format(Locale.ROOT,
                         "Free: %.1f GB internal, %.1f GB on the microSD card", GameStorage.internalFree(this) / 1e9, GameStorage.cardFree(this) / 1e9)));
-                // two ticks that work as one choice
-                CheckBox[] where = new CheckBox[2];
-                where[0] = check("Internal storage", !toCard, on -> { toCard = !on; where[1].setChecked(toCard); });
-                where[1] = check("microSD card (the game's code and saves stay internal)", toCard, on -> { toCard = on; where[0].setChecked(!toCard); });
+                // one choice of two: radio buttons, as tapping the ticked one must keep it (a check box unticked
+                // "Internal storage" when tapped, and that chose the card)
+                RadioButton[] where = new RadioButton[2];
+                where[0] = tick(new RadioButton(this), "Internal storage", !toCard, on -> { if (on) { toCard = false; where[1].setChecked(false); } });
+                where[1] = tick(new RadioButton(this), "microSD card (the game's code and saves stay internal)", toCard, on -> { if (on) { toCard = true; where[0].setChecked(false); } });
                 actions.addView(where[0]);
                 actions.addView(where[1]);
             }
@@ -244,8 +245,9 @@ public final class ExaltHome extends Activity {
 
     private interface Toggle { void on(boolean v); }
 
-    private CheckBox check(String label, boolean on, Toggle t) {
-        CheckBox c = new CheckBox(this);
+    private CheckBox check(String label, boolean on, Toggle t) { return tick(new CheckBox(this), label, on, t); }
+
+    private <B extends CompoundButton> B tick(B c, String label, boolean on, Toggle t) {
         c.setText(label); c.setTextSize(16); c.setTextColor(Glass.INK);
         c.setButtonTintList(android.content.res.ColorStateList.valueOf(Glass.GOLD));
         c.setChecked(on);
