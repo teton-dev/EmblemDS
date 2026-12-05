@@ -43,21 +43,26 @@ public final class DebugSettings extends BroadcastReceiver {
                 setResult(0, "{\"hdimport\":\"" + file + "\"}", null);
                 return;
             }
-            // --es textureimport <folder>: a texture pack pushed to transfer/<id>/<folder>, added through the same
-            // importer as the sidebar's (pictures replace installed ones), on a thread; the result goes to logcat
+            // --es textureimport <folder, .zip or .7z>: a texture pack pushed to transfer/<id>/, read by the sidebar's
+            // importer (Exalt.pickFrom / Exalt.pick) and added on a thread; pictures replace installed ones unless
+            // --ez skip true. The result goes to logcat. Open the app first: a frozen background app stalls it.
             String pack = intent.getStringExtra("textureimport");
             if (pack != null) {
-                File folder = new File(context.getExternalFilesDir(null), "transfer/" + id + "/" + new File(pack).getName());
-                if (!folder.isDirectory()) throw new IllegalArgumentException("no folder " + folder);
+                File target = new File(context.getExternalFilesDir(null), "transfer/" + id + "/" + new File(pack).getName());
+                if (!target.exists()) throw new IllegalArgumentException("no file or folder " + target);
+                boolean overwrite = !intent.getBooleanExtra("skip", false);
                 Context app = context.getApplicationContext(); String game = id;
                 new Thread(() -> {
-                    try {
-                        GameImport.TextureImport found = GameImport.inspectTextures(app, game, new FolderSource(), folder.getPath());
+                    try (Exalt.Picked picked = target.isDirectory()
+                            ? Exalt.pickFrom(app, game, new FolderSource(), new ImportPlan.Entry(target.getPath(), target.getName(), true, -1), null, new Exalt.Picked(), (bytes, files, name) -> {})
+                            : Exalt.pick(app, game, android.net.Uri.fromFile(target), true, (bytes, files, name) -> {})) {
+                        if (picked.done != null) { android.util.Log.e("Zakuro", "Texture import: done. " + picked.done); return; }
+                        GameImport.TextureImport found = picked.pack;
                         android.util.Log.e("Zakuro", "Texture import: " + found.pictures + " pictures, " + found.clashing.size() + " already installed");
-                        android.util.Log.e("Zakuro", "Texture import: done. " + GameImport.addTextures(app, found, true, (bytes, files, name) -> {}));
+                        android.util.Log.e("Zakuro", "Texture import: done. " + GameImport.addTextures(app, found, overwrite, (bytes, files, name) -> {}));
                     } catch (Exception e) { android.util.Log.e("Zakuro", "Texture import: failed: " + e); }
                 }, "exalt-textures").start();
-                setResult(0, "{\"textureimport\":\"" + folder + "\"}", null);
+                setResult(0, "{\"textureimport\":\"" + target + "\"}", null);
                 return;
             }
             GameSettings settings = GameSettings.load(context, id);

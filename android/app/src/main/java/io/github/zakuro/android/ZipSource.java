@@ -54,33 +54,53 @@ final class ZipSource implements ImportPlan.Source, Closeable {
     }
 
     @Override public SeekableByteChannel open(String id) throws IOException {
-        File file;
-        try {
-            if (!id.startsWith("f:")) throw new IllegalArgumentException();
-            file = files.get(Integer.parseInt(id.substring(2)));
-        } catch (RuntimeException e) { throw new IOException("Unknown file in the ZIP"); }
+        File file = file(id);
         long data = dataStart(file);
-        if (file.method != 0 && file.size > MEMORY_LIMIT) {
-            // the entry is inflated into the app's cache: refuse before writing when it can't fit, rather than fill the storage
-            long free = temp.getUsableSpace();
-            if (!GameImport.fits(free, file.size, 0))
-                throw new IOException("Not enough free space to unpack " + file.name + " from the ZIP: it needs " + (file.size >> 20)
-                        + " MB and " + (GameImport.margin(file.size) >> 20) + " MB must stay free, but only " + (free >> 20) + " MB are.");
-        }
         if (file.method == 0) {
             if (file.compressed != file.size) throw new IOException("Damaged ZIP entry: " + file.name);
             return new Window(archive, data, file.size);
         }
+        if (file.size > MEMORY_LIMIT) {
+            Window window = new Window(unpack(file, data), 0, file.size);
+            window.owned = true;
+            return window;
+        }
         try (InputStream in = new InflaterInputStream(new Range(archive, data, file.compressed), new Inflater(true), 65536)) {
-            if (file.size <= MEMORY_LIMIT) {
-                byte[] bytes = new byte[(int) file.size];
-                int at = 0, n;
-                while (at < bytes.length && (n = in.read(bytes, at, bytes.length - at)) > 0) at += n;
-                if (at != bytes.length || in.read() != -1) throw new IOException("Damaged ZIP entry: " + file.name);
-                CRC32 crc = new CRC32(); crc.update(bytes);
-                if (crc.getValue() != file.crc) throw new IOException("Damaged ZIP entry (checksum): " + file.name);
-                return new Window(new Memory(bytes), 0, bytes.length);
-            }
+            byte[] bytes = new byte[(int) file.size];
+            int at = 0, n;
+            while (at < bytes.length && (n = in.read(bytes, at, bytes.length - at)) > 0) at += n;
+            if (at != bytes.length || in.read() != -1) throw new IOException("Damaged ZIP entry: " + file.name);
+            CRC32 crc = new CRC32(); crc.update(bytes);
+            if (crc.getValue() != file.crc) throw new IOException("Damaged ZIP entry (checksum): " + file.name);
+            return new Window(new Memory(bytes), 0, bytes.length);
+        } catch (EOFException | java.util.zip.ZipException e) { throw new IOException("Damaged ZIP entry: " + file.name, e); }
+    }
+
+    /**
+     * The entry as a temporary file of its own, whatever its size or compression, for reading a ZIP inside this one
+     * (NestedZipSource): ZipSource reads by position from a file. Closing the channel deletes the file.
+     */
+    FileChannel openFile(String id) throws IOException {
+        File file = file(id);
+        return unpack(file, dataStart(file));
+    }
+
+    private File file(String id) throws IOException {
+        try {
+            if (!id.startsWith("f:")) throw new IllegalArgumentException();
+            return files.get(Integer.parseInt(id.substring(2)));
+        } catch (RuntimeException e) { throw new IOException("Unknown file in the ZIP"); }
+    }
+
+    /** Writes the entry, inflated or as stored, into a temporary file in temp, its CRC checked; the channel owns the file. */
+    private FileChannel unpack(File file, long data) throws IOException {
+        // the entry goes into the app's cache: refuse before writing when it can't fit, rather than fill the storage
+        long free = temp.getUsableSpace();
+        if (!GameImport.fits(free, file.size, 0))
+            throw new IOException("Not enough free space to unpack " + file.name + " from the ZIP: it needs " + (file.size >> 20)
+                    + " MB and " + (GameImport.margin(file.size) >> 20) + " MB must stay free, but only " + (free >> 20) + " MB are.");
+        InputStream raw = new Range(archive, data, file.compressed);
+        try (InputStream in = file.method == 0 ? raw : new InflaterInputStream(raw, new Inflater(true), 65536)) {
             java.io.File out = java.io.File.createTempFile("zip-", ".part", temp);
             FileChannel channel = null;
             try {
@@ -96,9 +116,8 @@ final class ZipSource implements ImportPlan.Source, Closeable {
                     while (chunk.hasRemaining()) channel.write(chunk);
                 }
                 if (total != file.size || crc.getValue() != file.crc) throw new IOException("Damaged ZIP entry (checksum): " + file.name);
-                Window window = new Window(channel, 0, file.size);
-                window.owned = true; channel = null;
-                return window;
+                FileChannel done = channel; channel = null;
+                return done.position(0);
             } finally {
                 if (channel != null) channel.close();
                 out.delete();
@@ -268,7 +287,11 @@ final class ZipSource implements ImportPlan.Source, Closeable {
         return buffer.array();
     }
 
-    private static IOException notZip() { return new IOException("This file is not a ZIP. Extract it (7z, RAR...) and import the folder instead."); }
+    /** The file has no ZIP directory at all (a README or picture picked with the ZIPs), as against a damaged ZIP. */
+    static final class NotZip extends IOException {
+        NotZip() { super("This file is not a ZIP. Extract it (7z, RAR...) and import the folder instead."); }
+    }
+    private static IOException notZip() { return new NotZip(); }
     private static IOException damaged() { return new IOException("The ZIP is damaged or incomplete. Download it again."); }
     private static int u16(byte[] b, int at) { return (b[at] & 255) | (b[at + 1] & 255) << 8; }
     private static long u32(byte[] b, int at) { return u16(b, at) | (long) u16(b, at + 2) << 16; }

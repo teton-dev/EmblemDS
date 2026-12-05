@@ -441,6 +441,17 @@ final class Exalt {
                 source = new GameImport.DocumentsSource(r, uri);
                 root = new ImportPlan.Entry(rootId, rootName, true, -1);
             }
+            return pickFrom(c, id, source, root, archiveName, picked, progress);
+        } catch (Exception e) { picked.close(); throw e; }
+    }
+
+    /**
+     * pick once the source is open: root is the folder to import, archiveName the picked archive's name without its
+     * extension (null for a folder). picked.source, if set, is what closes source; picked is closed on failure.
+     */
+    static Picked pickFrom(Context c, String id, ImportPlan.Source source, ImportPlan.Entry root, String archiveName,
+            Picked picked, GameImport.Progress progress) throws Exception {
+        try {
             // HD movies made from the player's own video (tools/hd-movies): a folder holding movies.json
             ImportPlan.Entry movies = hasFile(source, root, "movies.json") ? root : findNamed(source, root, 2, "movies");
             if (movies != null && hasFile(source, movies, "movies.json")) {
@@ -454,8 +465,13 @@ final class Exalt {
             String packName = safeName(layout && archiveName != null && !archiveName.isEmpty() ? archiveName : root.name);
             ModLayout.Result mod = ModLayout.detect(source, root, packName, id);
             if (mod == null) {
-                if (!hasPng(source, root, 6)) throw new IOException("This " + (zip ? "archive" : "folder") + " holds neither a mod (romfs, ips or modpacks folders, or a code patch) nor PNG pictures (a texture pack).");
-                picked.pack = GameImport.inspectTextures(c, id, source, root.id);
+                // a texture pack may come as ZIPs inside the picked archive or folder (Fates' combined HD pack)
+                NestedZipSource pack = new NestedZipSource(source, GameImport.zipTemp(c, archiveName == null));
+                java.io.Closeable outer = picked.source;
+                picked.source = () -> { try { pack.close(); } finally { if (outer != null) outer.close(); } };
+                ImportPlan.Entry packRoot = NestedZipSource.wrap(root);
+                if (!hasPng(pack, packRoot, 6)) throw new IOException("This " + (archiveName != null ? "archive" : "folder") + " holds neither a mod (romfs, ips or modpacks folders, or a code patch) nor PNG pictures (a texture pack).");
+                picked.pack = GameImport.inspectTextures(c, id, pack, packRoot.id);
                 return picked;
             }
             picked.done = importLayers(c, id, source, mod, progress);

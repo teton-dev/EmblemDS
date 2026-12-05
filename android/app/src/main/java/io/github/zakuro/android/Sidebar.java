@@ -234,7 +234,8 @@ final class Sidebar {
         boolean up = e.getAction() == KeyEvent.ACTION_UP;
         if (child != null && child.isShowing()) {
             View tree = child.getWindow().getDecorView();
-            if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) { if (up) child.cancel(); return true; }
+            // as Back on a focused dialog: a dialog made not cancelable keeps it
+            if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) { if (up) child.onBackPressed(); return true; }
             return navigate(tree, e);
         }
         child = null;
@@ -861,7 +862,14 @@ final class Sidebar {
             boolean any = false;
             for (String m : messages) if (!m.startsWith("Import failed") && !m.startsWith("Skipped") && !m.startsWith("Nothing")) any = true;
             if (any) { modsChanged = true; if (hasPack() && !s.textures) { s.textures = true; save(); } }
-            toast(String.join("\n", messages));
+            boolean failed = false;
+            for (String m : messages) if (m.startsWith("Import failed")) failed = true;
+            // a toast shows two lines: what each of several picks did, or why one failed, must stay readable
+            if (messages.size() > 1 || failed) {
+                AlertDialog d = new AlertDialog.Builder(ui(), game.palette().dialogTheme()).setTitle(failed ? "Import finished with problems" : "Import finished")
+                        .setMessage(String.join("\n\n", messages)).setPositiveButton("OK", null).create();
+                show(d); game.palette().dialog(d, false);
+            } else toast(String.join("\n", messages));
             if (open) { refreshMods(); refreshApply(); }
             return;
         }
@@ -875,6 +883,11 @@ final class Sidebar {
                 Exalt.Picked pack = picked; picked = null; // closed once added or cancelled
                 if (pack.pack.clashing.isEmpty()) addPack(pack, false, uris, at, zip, messages);
                 else game.runOnUiThread(() -> askClashes(pack, uris, at, zip, messages));
+            } catch (ZipSource.NotZip e) {
+                // picked along with the ZIPs (a pack's README or a loose picture beside them): not an import of its own
+                String name = GameImport.documentName(game.getContentResolver(), uris.get(at));
+                messages.add("Skipped " + (name.isEmpty() ? "a file" : name) + ": not a ZIP or 7z archive.");
+                next(uris, at, zip, messages);
             } catch (Exception e) {
                 messages.add("Import failed" + part + ": " + e.getMessage());
                 next(uris, at, zip, messages);
@@ -911,7 +924,10 @@ final class Sidebar {
                 .setMessage(message)
                 .setPositiveButton("Overwrite", (x, w) -> { chosen[0] = true; addPack(picked, true, uris, at, zip, messages); })
                 .setNeutralButton("Skip", (x, w) -> { chosen[0] = true; addPack(picked, false, uris, at, zip, messages); })
-                .setNegativeButton("Cancel", null).create();
+                .setNegativeButton("Cancel", null)
+                // only a button decides: cancelling leaves part of the pack out, and the prompt pops up mid-import, where
+                // a touch outside it or the Duo's edge swipe (which also sends Back) was meant for the menu
+                .setCancelable(false).create();
         d.setOnDismissListener(x -> {
             if (chosen[0]) return;
             picked.close();
@@ -926,9 +942,22 @@ final class Sidebar {
         AlertDialog d = new AlertDialog.Builder(ui(), game.palette().dialogTheme()).setTitle("Remove texture pack")
                 .setMessage("Remove every imported HD picture? Import the pack again to get them back.")
                 .setPositiveButton("Remove", (x, w) -> {
-                    try { GameImport.removeTextures(game, id); s.textures = false; save(); modsChanged = true; toast("Texture pack removed."); }
-                    catch (Exception e) { toast("Could not remove the pack: " + e.getMessage()); }
-                    refreshMods(); refreshApply();
+                    if (busy) { toast("An import is running."); return; }
+                    busy = true;
+                    importStatus("Removing the texture pack…");
+                    // thousands of pictures, maybe on a microSD card: deleting them takes long enough to freeze the screen
+                    new Thread(() -> {
+                        String failed = null;
+                        try { GameImport.removeTextures(game, id); }
+                        catch (Exception e) { failed = "Could not remove the pack: " + e.getMessage(); }
+                        String problem = failed;
+                        game.runOnUiThread(() -> {
+                            busy = false;
+                            if (problem == null) { s.textures = false; save(); modsChanged = true; toast("Texture pack removed."); }
+                            else toast(problem);
+                            if (open) { refreshMods(); refreshApply(); }
+                        });
+                    }, "exalt-remove-pack").start();
                 })
                 .setNegativeButton("Cancel", null).create();
         show(d); game.palette().dialog(d, false);
