@@ -138,6 +138,10 @@ public final class ZipSourceCheck {
         bytes[central + 8] |= 1; Files.write(locked, bytes);
         rejects(() -> open(locked, temp).close(), "password", "encrypted entry");
 
+        try { open(text, temp).close(); throw new AssertionError("plain text accepted"); }
+        catch (ZipSource.NotZip expected) { checks++; }
+        nestedZips(dir, temp, png);
+
         // ZIP64: more entries than a plain ZIP can count
         Spec[] many = new Spec[70000];
         for (int i = 0; i < many.length; i++) many[i] = new Spec("m/" + i + ".bin", new byte[]{(byte) i}, true);
@@ -280,37 +284,116 @@ public final class ZipSourceCheck {
         throw new AssertionError("pattern not found");
     }
 
-    /** Each real pack as ExaltDS would see it: its pictures, and how many clash with the packs before it. */
-    private static void realPacks(String[] zips) throws Exception {
+    /** Reads a whole channel. */
+    private static byte[] all(SeekableByteChannel channel) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(); ByteBuffer buffer = ByteBuffer.allocate(70000);
+        int n; while ((n = channel.read(buffer)) > 0) { out.write(buffer.array(), 0, n); buffer.clear(); }
+        return out.toByteArray();
+    }
+    private static Set<String> destinations(ImportPlan plan) {
+        Set<String> out = new TreeSet<>();
+        for (ImportPlan.Item item : plan.files) out.add(item.destination.substring(("data/mods/" + TITLE + "/textures/").length()));
+        return out;
+    }
+
+    /** Texture packs shared as ZIPs of ZIPs (Fates' combined HD pack), read through NestedZipSource as ExaltDS does. */
+    private static void nestedZips(Path dir, Path temp, byte[] png) throws Exception {
+        byte[] ui = Files.readAllBytes(zip(dir, "UI.zip", new Spec("UI/", new byte[0], false),
+                new Spec("UI/" + picture("00000000000000A1"), png, false), new Spec("UI/" + picture("00000000000000A2"), png, false)));
+        byte[] fonts = Files.readAllBytes(zip(dir, "Fonts.zip", new Spec(picture("00000000000000F1"), png, false)));
+        // as Google Drive splits it: a folder holding the inner ZIPs (one deflated, one stored), a loose picture, a README
+        Path outer = zip(dir, "outer.zip", new Spec("0004000000179800/UI.zip", ui, false), new Spec("0004000000179800/Fonts.zip", fonts, true),
+                new Spec("0004000000179800/ALT-" + picture("00000000000000A1"), png, false), new Spec("0004000000179800/README.txt", "read".getBytes(), false));
+        try (ZipSource source = open(outer, temp)) {
+            ImportPlan.Entry root = source.children(ZipSource.ROOT).get(0);
+            check(Arrays.equals(all(source.openFile(child(source, root.id, "UI.zip").id)), ui), "deflated entry unpacked to a file of its own");
+            check(Arrays.equals(all(source.openFile(child(source, root.id, "Fonts.zip").id)), fonts), "stored entry copied to a file of its own");
+            check(ModLayout.detect(source, root, "pack", TITLE) == null, "a folder of ZIPs is not a mod");
+            check(ImportPlan.texturePack(source, root.id, TITLE).files.size() == 1, "without opening the inner ZIPs only the loose picture is found (the old silent part-import)");
+            try (NestedZipSource nested = new NestedZipSource(source, temp.toFile())) {
+                ImportPlan.Entry wrapped = NestedZipSource.wrap(root);
+                List<String> names = new ArrayList<>();
+                for (ImportPlan.Entry entry : nested.children(wrapped.id)) names.add(entry.name + (entry.directory ? "/" : ""));
+                Collections.sort(names);
+                check(names.equals(Arrays.asList("ALT-" + picture("00000000000000A1"), "Fonts/", "README.txt", "UI/")), "inner ZIPs read as folders: " + names);
+                ImportPlan plan = ImportPlan.texturePack(nested, wrapped.id, TITLE);
+                check(destinations(plan).equals(new TreeSet<>(Arrays.asList("ALT-" + picture("00000000000000A1"), "Fonts/" + picture("00000000000000F1"),
+                        "UI/" + picture("00000000000000A1"), "UI/" + picture("00000000000000A2")))), "every inner ZIP's pictures, a ZIP's own folder not doubled: " + destinations(plan));
+                for (ImportPlan.Item item : plan.files) try (SeekableByteChannel in = nested.open(item.source.id)) { item.checkHeader(in); in.position(0); check(Arrays.equals(all(in), png), "picture reads back: " + item.destination); }
+                rejects(() -> nested.open("i9:f:0"), "Unknown", "unopened inner ZIP");
+                rejects(() -> nested.children("x"), "Unknown", "bad id");
+            }
+            String[] left = temp.toFile().list();
+            check(left != null && left.length == 0, "unpacked inner ZIPs removed after close: " + Arrays.toString(left));
+        }
+
+        // a folder (the outer ZIP extracted): one inner ZIP extracted beside itself is read once, from the folder
+        Path folder = Files.createDirectories(dir.resolve("extracted/0004000000179800"));
+        Files.write(folder.resolve("UI.zip"), ui); Files.write(folder.resolve("Fonts.zip"), fonts);
+        Files.createDirectories(folder.resolve("ui")); Files.write(folder.resolve("ui/" + picture("00000000000000A1")), png);
+        try (NestedZipSource nested = new NestedZipSource(new FolderSource(), temp.toFile())) {
+            ImportPlan plan = ImportPlan.texturePack(nested, NestedZipSource.wrap(new ImportPlan.Entry(folder.toString(), "0004000000179800", true, -1)).id, TITLE);
+            check(destinations(plan).equals(new TreeSet<>(Arrays.asList("Fonts/" + picture("00000000000000F1"), "ui/" + picture("00000000000000A1")))),
+                    "UI.zip beside its extracted folder skipped: " + destinations(plan));
+        }
+
+        // refused by name rather than left out
+        Path inner7z = zip(dir, "with7z.zip", new Spec("p/" + picture("01"), png, false), new Spec("p/Extra.7z", new byte[]{'7', 'z'}, false));
+        try (ZipSource source = open(inner7z, temp); NestedZipSource nested = new NestedZipSource(source, temp.toFile())) {
+            rejects(() -> ImportPlan.texturePack(nested, NestedZipSource.wrap(child(source, ZipSource.ROOT, "p")).id, TITLE), "Extra.7z", "a 7z inside the pack");
+        }
+        byte[] deep = Files.readAllBytes(zip(dir, "deep.zip", new Spec("Deeper.zip", fonts, false)));
+        try (ZipSource source = open(zip(dir, "deep-outer.zip", new Spec("p/Deep.zip", deep, false)), temp); NestedZipSource nested = new NestedZipSource(source, temp.toFile())) {
+            rejects(() -> ImportPlan.texturePack(nested, NestedZipSource.wrap(child(source, ZipSource.ROOT, "p")).id, TITLE), "too deep", "a ZIP in a ZIP in the pack");
+        }
+        try (ZipSource source = open(zip(dir, "fake-outer.zip", new Spec("p/Fake.zip", "not a zip".getBytes(), false)), temp); NestedZipSource nested = new NestedZipSource(source, temp.toFile())) {
+            rejects(() -> ImportPlan.texturePack(nested, NestedZipSource.wrap(child(source, ZipSource.ROOT, "p")).id, TITLE), "“Fake.zip” in the pack", "an inner ZIP that isn't one");
+        }
+        String[] left = temp.toFile().list();
+        check(left != null && left.length == 0, "nothing left unpacked after refusals: " + Arrays.toString(left));
+    }
+    /**
+     * Each real pack (a ZIP or a folder) as ExaltDS's sidebar reads it, one pick after another: the archive's single
+     * folder as the root, not a mod, then a texture pack with its inner ZIPs; its pictures, and how many clash with the
+     * picks before it.
+     */
+    private static void realPacks(String[] picks) throws Exception {
         Path temp = Files.createTempDirectory("zip-source-real");
         Map<String, String> seen = new HashMap<>(); // key -> pack it came from
-        int total = 0;
-        for (String file : zips) {
+        int total = 0, unnamed = 0;
+        for (String file : picks) {
             long started = System.nanoTime();
-            try (ZipSource source = open(Paths.get(file), temp)) {
-                List<ImportPlan.Entry> top = source.children(ZipSource.ROOT);
-                String root = top.size() == 1 && top.get(0).directory ? top.get(0).id : ZipSource.ROOT;
-                ImportPlan plan = ImportPlan.texturePack(source, root, TITLE);
+            Path path = Paths.get(file);
+            ZipSource zip = Files.isDirectory(path) ? null : open(path, temp);
+            ImportPlan.Source source = zip != null ? zip : new FolderSource();
+            try (NestedZipSource nested = new NestedZipSource(source, temp.toFile())) {
+                ImportPlan.Entry root = new ImportPlan.Entry(zip != null ? ZipSource.ROOT : path.toString(), path.getFileName().toString(), true, -1);
+                if (zip != null) { List<ImportPlan.Entry> top = zip.children(ZipSource.ROOT); if (top.size() == 1 && top.get(0).directory) root = top.get(0); }
+                check(ModLayout.detect(source, root, "pack", TITLE) == null, file + " read as a mod");
+                ImportPlan plan = ImportPlan.texturePack(nested, NestedZipSource.wrap(root).id, TITLE);
                 int clashes = 0; Map<String, Integer> from = new TreeMap<>();
-                for (ImportPlan.Item item : plan.files) {
-                    String path = item.destination.substring(("data/mods/" + TITLE + "/textures/").length());
-                    String key = PackMerge.key(path), before = seen.get(key);
+                for (String path2 : destinations(plan)) {
+                    String key = PackMerge.key(path2), before = seen.get(key);
+                    if (!key.startsWith("h:")) unnamed++;
                     if (before != null && !before.equals(file)) { clashes++; from.merge(Paths.get(before).getFileName().toString(), 1, Integer::sum); }
                 }
-                for (ImportPlan.Item item : plan.files) seen.putIfAbsent(PackMerge.key(item.destination.substring(("data/mods/" + TITLE + "/textures/").length())), file);
+                for (String path2 : destinations(plan)) seen.putIfAbsent(PackMerge.key(path2), file);
                 // copy every file out through the source, as the import does, and check each PNG again
                 long bytes = 0; ByteBuffer buffer = ByteBuffer.allocate(65536);
                 for (ImportPlan.Item item : plan.files) {
-                    try (SeekableByteChannel in = source.open(item.source.id)) {
+                    try (SeekableByteChannel in = nested.open(item.source.id)) {
                         item.checkHeader(in); ImportPlan.png(in, item.source.name); in.position(0);
                         int n; while ((n = in.read(buffer)) > 0) { bytes += n; buffer.clear(); }
                     }
                 }
                 total += plan.files.size();
-                System.out.printf(Locale.ROOT, "%s: %d files (%.1f MB) read and checked in %.1f s; %d clash with earlier packs %s%n",
-                        Paths.get(file).getFileName(), plan.files.size(), bytes / 1048576.0, (System.nanoTime() - started) / 1e9, clashes, from);
-            }
+                System.out.printf(Locale.ROOT, "%s: %d files (%.1f MB) read and checked in %.1f s; %d clash with earlier picks %s%n",
+                        path.getFileName(), plan.files.size(), bytes / 1048576.0, (System.nanoTime() - started) / 1e9, clashes, from);
+            } finally { if (zip != null) zip.close(); }
         }
-        System.out.println("All packs: " + total + " files, " + seen.size() + " distinct textures.");
+        int hashed = 0; for (String key : seen.keySet()) if (key.startsWith("h:")) hashed++;
+        System.out.println("All picks: " + total + " files, " + seen.size() + " distinct keys, " + hashed + " textures by hash, " + unnamed + " files not named tex1_ (not loaded).");
+        String[] left = temp.toFile().list();
+        check(left != null && left.length == 0, "temporary files left: " + Arrays.toString(left));
     }
 }

@@ -93,9 +93,19 @@ final class GameImport {
     static ZipSource openZip(android.content.Context context, Uri uri) throws IOException {
         SeekableByteChannel channel = openDocument(context.getContentResolver(), uri);
         if (!(channel instanceof java.nio.channels.FileChannel)) { channel.close(); throw new IOException("Cannot read this ZIP directly. Copy it to device storage first."); }
-        File temp = new File(context.getCacheDir(), "zip-import"); remove(temp); mkdir(temp);
+        File temp = zipTemp(context, true);
         try { return new ZipSource((java.nio.channels.FileChannel) channel, temp); }
         catch (IOException | RuntimeException e) { channel.close(); throw e; }
+    }
+    /**
+     * Where ZIP entries are unpacked during an import. fresh empties it first (left over from an import that was killed),
+     * which only the import's first ZIP may do: later ones (NestedZipSource) share it with the files already unpacked.
+     */
+    static File zipTemp(android.content.Context context, boolean fresh) throws IOException {
+        File temp = new File(context.getCacheDir(), "zip-import");
+        if (fresh) remove(temp);
+        mkdir(temp);
+        return temp;
     }
     /** The picked document's name, or "" when the provider gives none. */
     static String documentName(ContentResolver resolver, Uri uri) {

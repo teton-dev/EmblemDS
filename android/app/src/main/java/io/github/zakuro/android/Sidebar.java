@@ -875,6 +875,11 @@ final class Sidebar {
                 Exalt.Picked pack = picked; picked = null; // closed once added or cancelled
                 if (pack.pack.clashing.isEmpty()) addPack(pack, false, uris, at, zip, messages);
                 else game.runOnUiThread(() -> askClashes(pack, uris, at, zip, messages));
+            } catch (ZipSource.NotZip e) {
+                // picked along with the ZIPs (a pack's README or a loose picture beside them): not an import of its own
+                String name = GameImport.documentName(game.getContentResolver(), uris.get(at));
+                messages.add("Skipped " + (name.isEmpty() ? "a file" : name) + ": not a ZIP or 7z archive.");
+                next(uris, at, zip, messages);
             } catch (Exception e) {
                 messages.add("Import failed" + part + ": " + e.getMessage());
                 next(uris, at, zip, messages);
