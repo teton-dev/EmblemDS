@@ -27,6 +27,17 @@ public final class SetupIdentityCheck {
 
         String other = refusal(EmblemGames.ECHOES.id, EmblemGames.AWAKENING.id);
         require(other.contains(EmblemGames.ECHOES.name) && other.contains(EmblemGames.AWAKENING.name), "both games are named: " + other);
+
+        // Awakening's European release is the same game (one cart), with its own code and region
+        String eur = "000400000009F100";
+        require(EmblemGames.setupEntry(eur, null) == EmblemGames.AWAKENING, "a first setup takes Awakening EUR");
+        require(EmblemGames.setupEntry(eur, eur) == EmblemGames.AWAKENING, "set up again with the same release");
+        require(EmblemGames.isAwakening(eur) && EmblemGames.isAwakening(EmblemGames.AWAKENING.id) && !EmblemGames.isAwakening(EmblemGames.ECHOES.id),
+                "both releases have Awakening's mods");
+        require(EmblemGames.AWAKENING.code(eur).equals("CTR-P-AFEP") && EmblemGames.AWAKENING.region(eur).equals("EUR")
+                && EmblemGames.AWAKENING.region(null).equals("USA") && EmblemGames.FATES.region(EmblemGames.FATES.id).equals("USA"), "codes and regions");
+        String region = refusal(eur, EmblemGames.AWAKENING.id);
+        require(region.contains("EUR release") && region.contains("USA release") && region.contains(eur), "a release switch names both: " + region);
         System.out.println("SetupIdentity: " + checks + " checks passed");
     }
 }

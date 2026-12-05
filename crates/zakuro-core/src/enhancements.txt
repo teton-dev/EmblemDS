@@ -178,6 +178,94 @@ Combat 60 fps (original speed) | rev0 | Awakening-Port | As Combat 60 fps (faste
 002FB014 004BDEFC
 002FB018 3F000000
 
+= 000400000009F100 Fire Emblem: Awakening (EUR)
+16:9 | rev0 | fe-awakening-recomp | Draws the top screen's 3D wider for 16:9: set the top screen shape to 16:9 too. The game's camera projection builder makes every top-screen camera's 5:3 aspect 16/15 as wide, the map camera's own 5:3 becomes 16:9, and the glow pass covers the wider picture. The 2D on the top screen, menus and text boxes, is stretched a little. Fire Emblem Awakening recomp's EUR code (Zelkin1/fe-awakening-recomp 9c9543b), its addresses found again in the USA executable (Awakening-Port tools/relocate-16x9.py) (EUR: fe-awakening-recomp's own code, as Awakening-Port's USA one is relocated from it.)
+002FE310 EB0572FA
+0045AF00 EE18CA90
+0045AF04 E59F001C
+0045AF08 E04CC000
+0045AF0C E59F0018
+0045AF10 E15C0000
+0045AF14 EEB02A68
+0045AF18 9DDF2A04
+0045AF1C 9E282AA2
+0045AF20 EE801A02
+0045AF24 E12FFF1E
+0045AF28 3FCCCCCD
+0045AF2C 00133333
+0045AF30 3F888889
+003D57F4 3FE38E39
+002EA610 EB05C258
+0045AF78 E59DC03C
+0045AF7C E24CC818
+0045AF80 E24CCA0D
+0045AF84 E35C0B02
+0045AF88 33A0C000
+0045AF8C 358DC008
+0045AF90 358DC00C
+0045AF94 EAFAB851
+002D1984 EB062583
+0045AF98 E5941004
+0045AF9C E1D113D0
+0045AFA0 E58DE010
+0045AFA4 E59DC00C
+0045AFA8 E35C0C02
+0045AFAC 1A000008
+0045AFB0 E3A0CE18
+0045AFB4 E58DC004
+0045AFB8 E3A0C010
+0045AFBC E58DC00C
+0045AFC0 E2611000
+0045AFC4 E1A00005
+0045AFC8 E3A02000
+0045AFCC E3A03E19
+0045AFD0 EBFA3D92
+0045AFD4 E59DE010
+0045AFD8 E28DD014
+0045AFDC E12FFF1E
+No glow | rev0 | Awakening-Port | Leaves out the glow the game lays over the top screen's 3D, a haze meant for the console's small screen that halos the characters and grass in a picture drawn at several times its size. The game's glow pass copies the scene as it would and then stops, which spares the GPU the blurs and the layers drawn back over the scene. The glow also brightened the scene about twice over; where the pass stops, after the 3D and before the 2D, the GPU brightens and saturates the 3D instead, by a curve that lifts it as much without spreading light around anything, so the portraits and text boxes stay as they are (EUR: relocated from the USA code by Awakening-Port tools/relocate-eur.py, every replaced word checked; the addresses named are USA's.)
+0018D3BC EA000164
+Combat 60 fps (faster) | rev0 | Awakening-Port | The main loop (0x100258) no longer waits out the minimum vblanks a frame a scene asks for (combat asks for 2, 30 fps), and the vblank delta is clamped from 1 (0x1008C4) not from that minimum. Combat runs at 60 fps and twice as fast. The last three lines put back the game's own requests where a save state holds an older test's patch (EUR: relocated from the USA code by Awakening-Port tools/relocate-eur.py, every replaced word checked; the addresses named are USA's.)
+00100258 E3A01000
+001008C4 E3A02001
+0015B334 E3A00002
+001AD0F8 E3A00002
+002FBDCC E3A00002
+Combat 60 fps (original speed) | rev0 | Awakening-Port | As Combat 60 fps (faster), and the battle time step (0x2FAFAC, and its second entry 0x2FAFB4) is halved while the scene asks for 2 vblanks a frame, so attacks keep their original timing. The fades into and out of combat count frames and still run about 1 s shorter (EUR: relocated from the USA code by Awakening-Port tools/relocate-eur.py, every replaced word checked; the addresses named are USA's.)
+00100258 E3A01000
+001008C4 E3A02001
+0015B334 E3A00002
+001AD0F8 E3A00002
+002FBDCC E3A00002
+002FB610 E5900010
+002FB614 E1A00000
+002FB618 E59F1050
+002FB61C ED9F0A14
+002FB620 E5911000
+002FB624 E3510000
+002FB628 0A000008
+002FB62C E5D02008
+002FB630 E3520000
+002FB634 0D910A08
+002FB638 E3520001
+002FB63C 1A000003
+002FB640 E591202C
+002FB644 E3520FFA
+002FB648 BD910A09
+002FB64C AE300A40
+002FB650 E59F2020
+002FB654 E5922000
+002FB658 E3520002
+002FB65C 0DDF0A06
+002FB660 0E200A20
+002FB664 EDD00A01
+002FB668 EE200A80
+002FB66C E12FFF1E
+002FB670 004D295C
+002FB674 3F800000
+002FB678 004BEEFC
+002FB67C 3F000000
+
 = 00040000001B4000 Fire Emblem Echoes: Shadows of Valentia (USA)
 No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its battles' 3D, a haze meant for the console's small screen, on every frame, the swirls into and out of a battle and a special attack's flash too. Its pass shrinks the scene three times and blurs it, which on this hardware means reading the picture back from the GPU several times a frame. In its place the GPU lays a light bloom of its own over the scene, after the 3D and before the battle's 2D, softer than the game's, and through the swirls into and out of a battle only as much of it as the game's own glow would lay, which keeps the map turning into the battle from flaring. The swirls and the trail a special attack leaves still draw with the game's own pass, its glow taken out of the picture
 # the code at 0x527100 (the zeros after the text), its source; assembled with the NDK's clang

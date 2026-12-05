@@ -61,15 +61,18 @@ pub fn for_title(program_id: u64, build: &str) -> Vec<Enhancement> {
 /// enhancements that leave out a title's own glow and have its 3D scene brightened in its
 /// place: the title, the build, the enhancement, and the copy of the scene the title still
 /// makes where the glow went, which marks the moment, after the 3D and before the 2D.
-const TONED: [(u64, &str, &str, zakuro_gpu::ToneCopy); 2] = [
+const TONED: [(u64, &str, &str, zakuro_gpu::ToneCopy); 3] = [
     (
         0x0004_0000_000A_0500,
         "rev0",
         "No glow",
         // Fire Emblem Awakening's scene, 256x416 RGBA8, into its glow's buffer
         // the lift, then 133% brightness, 102% contrast and 110% more saturation, chosen by eye
-        zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1838_0000, size: 0x6_8000, lift: 1.0, gain: 1.33, contrast: 1.02, saturation: 1.375, bloom: 0.0, threshold: 0.0, faded: false },
+        AWAKENING_TONE,
     ),
+    // Awakening EUR: the same glow pass (the same code from 0x18D368, EUR's place for USA's
+    // 0x18D3A0) into the same buffers
+    (0x0004_0000_0009_F100, "rev0", "No glow", AWAKENING_TONE),
     (
         0x0004_0000_001B_4000,
         "rev0",
@@ -82,6 +85,9 @@ const TONED: [(u64, &str, &str, zakuro_gpu::ToneCopy); 2] = [
         zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1800_0000, size: 0x6_4000, lift: 0.3, gain: 1.0, contrast: 1.0, saturation: 1.1, bloom: 1.0, threshold: 0.4, faded: true },
     ),
 ];
+
+const AWAKENING_TONE: zakuro_gpu::ToneCopy =
+    zakuro_gpu::ToneCopy { input: 0x1800_0000, output: 0x1838_0000, size: 0x6_8000, lift: 1.0, gain: 1.33, contrast: 1.02, saturation: 1.375, bloom: 0.0, threshold: 0.0, faded: false };
 
 /// the buffers a title draws twice as wide as the screen and halves itself, its own
 /// supersampling, which the host's GPU draws at half the scale across above 1x: the title,
@@ -229,6 +235,26 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].0.as_str(), found[0].1.input, found[0].1.output, found[0].1.size), ("No glow", 0x1800_0000, 0x1838_0000, 0x6_8000));
         assert!(tones(id, "rev1").is_empty());
+    }
+
+    /// Awakening EUR has USA's enhancements at its own addresses: 16:9 is fe-awakening-recomp's
+    /// own EUR code (USA's is relocated from it), the rest relocated from USA (relocate-eur.py).
+    #[test]
+    fn awakening_eur_has_the_usa_enhancements_at_its_addresses() {
+        let (usa, eur) = (0x0004_0000_000A_0500, 0x0004_0000_0009_F100);
+        let names = |id| for_title(id, "rev0").into_iter().map(|e| e.name).filter(|n| !n.contains("baseline")).collect::<Vec<_>>();
+        assert_eq!(names(eur), names(usa));
+        let lines = |name: &str| for_title(eur, "rev0").into_iter().find(|e| e.name == name).unwrap().lines;
+        let wide = lines("16:9");
+        assert_eq!(wide.len(), 43);
+        assert_eq!(&wide[..2], ["002FE310 EB0572FA", "0045AF00 EE18CA90"]);
+        assert!(wide.contains(&format!("003D57F4 {:08X}", (16.0f32 / 9.0).to_bits())));
+        assert_eq!(lines("No glow"), ["0018D3BC EA000164"]);
+        let original = lines("Combat 60 fps (original speed)");
+        assert_eq!(&original[..2], ["00100258 E3A01000", "001008C4 E3A02001"]);
+        assert!(original.contains(&"002FB610 E5900010".to_owned()) && original.contains(&"002FB670 004D295C".to_owned()));
+        assert_eq!(tones(eur, "rev0"), tones(usa, "rev0"));
+        assert!(for_title(eur, "rev1").is_empty());
     }
 
     /// Echoes USA's 16:9: three projection builders' division by the aspect each become a call

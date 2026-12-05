@@ -326,7 +326,7 @@ public final class ExaltHome extends Activity {
     private void pickSaves(boolean export) {
         if (busy) return;
         Intent i = new Intent(export ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(export ? "application/zip" : "*/*");
-        if (export) i.putExtra(Intent.EXTRA_TITLE, "EmblemDS-" + (entry == null ? id : entry.code.replace("CTR-P-", "")) + "-saves-"
+        if (export) i.putExtra(Intent.EXTRA_TITLE, "EmblemDS-" + (entry == null ? id : entry.code(id).replace("CTR-P-", "")) + "-saves-"
                 + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date()) + ".zip");
         startActivityForResult(i, export ? EXPORT_SAVES : RESTORE_SAVES);
     }

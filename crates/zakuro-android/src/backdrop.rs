@@ -303,8 +303,8 @@ struct Art {
 /// the only ones setup accepts.
 fn art(program_id: u64) -> Option<Art> {
     Some(match program_id {
-        // Awakening: the Exalt's crest on parchment behind its chapter titles; the title screen's wordmark
-        0x0004_0000_000A_0500 => Art { backdrop: Source { file: "chapter/bg/part1.ctpk.lz", texture: "story_009" }, logo: None },
+        // Awakening (USA, EUR): the Exalt's crest on parchment behind its chapter titles; the title screen's wordmark
+        exalt_mods::USA | exalt_mods::EUR => Art { backdrop: Source { file: "chapter/bg/part1.ctpk.lz", texture: "story_009" }, logo: None },
         // Echoes: the title screen (the crest on crimson cloth) and its logo, from the title's material in
         // the North American English folder (the one outside it has the Japanese subtitle)
         0x0004_0000_001B_4000 => Art {
@@ -391,8 +391,9 @@ pub fn read(program_id: u64, read_file: impl Fn(&str) -> Option<Vec<u8>>, look: 
     let backdrop = named(art.backdrop.file, art.backdrop.texture).map(|(p, by)| p.crop(SCREEN.0 * by, SCREEN.1 * by).shrink(by));
     let logo = match &art.logo {
         Some(source) => named(source.file, source.texture).and_then(|(p, _)| p.trim()),
-        // the title screen's picture: the top screen in a larger texture, the rest padding
-        None => named("ui/title_E.ctpk.lz", "titleUpper").and_then(|(p, by)| p.crop(SCREEN.0 * by, SCREEN.1 * by).trim()),
+        // the title screen's picture: the top screen in a larger texture, the rest padding; in the English
+        // folder, E in the US release, U in the European one
+        None => named(if program_id == exalt_mods::EUR { "ui/title_U.ctpk.lz" } else { "ui/title_E.ctpk.lz" }, "titleUpper").and_then(|(p, by)| p.crop(SCREEN.0 * by, SCREEN.1 * by).trim()),
     };
     let logo = logo.map(|mut logo| {
         while logo.width > LOGO_MAX || logo.height > LOGO_MAX { logo = logo.shrink(2); }

@@ -44,13 +44,11 @@ final class ModLayout {
 
     /**
      * The game's region as the names mods use for it in file names. EmblemDS's games are known by their cart codes
-     * (EmblemGames), whose last letter is the region. Awakening's EUR release has no entry (setup refuses it) and is
-     * named here.
+     * (EmblemGames, per release), whose last letter is the region.
      */
     private static String[] regionNames(String titleId) {
-        if (titleId.equalsIgnoreCase("000400000009F100")) return new String[]{"eu", "pal", "eur"};
         EmblemGames.Entry game = EmblemGames.entry(titleId);
-        String code = game != null ? game.code : "J";
+        String code = game != null ? game.code(titleId) : "J";
         switch (code.charAt(code.length() - 1)) {
             case 'E': return new String[]{"na", "us", "usa"};
             case 'P': return new String[]{"eu", "pal", "eur"};

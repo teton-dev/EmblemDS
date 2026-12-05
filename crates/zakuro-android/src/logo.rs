@@ -80,8 +80,9 @@ mod jni_bridge {
     fn extract(rom: &Path, out: &Path) -> Result<(), String> {
         let title = zakuro_fs::Title::load(rom).map_err(|e| format!("The game file can't be read: {e}"))?;
         let romfs = title.romfs.as_ref().ok_or("the game has no RomFS")?;
-        // the language folder's picture first (the English one), then the Japanese one
-        let packed = ["ui/title_E.ctpk.lz", "ui/title.ctpk.lz"].iter().find_map(|name| {
+        // the language folder's picture first (the English one: E in the US release, U in the European
+        // one), then the Japanese one
+        let packed = ["ui/title_E.ctpk.lz", "ui/title_U.ctpk.lz", "ui/title.ctpk.lz"].iter().find_map(|name| {
             let file = romfs.lookup(name).ok()?;
             title.read_romfs(&file, 0, file.data_size as usize)
         }).ok_or("the game has no title picture")?;
