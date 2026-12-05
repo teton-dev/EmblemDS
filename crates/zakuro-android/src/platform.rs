@@ -149,6 +149,8 @@ pub struct Launch {
     pub resolution: u32,
     pub advanced: crate::settings::Advanced,
     pub driver: Option<crate::driver::DriverSpec>,
+    /// whether Naga's Tear is switched on for this game, so Recall Fate saves its battles
+    pub recall_fate: bool,
 }
 
 pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
@@ -170,6 +172,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         driver_dir,
         driver_name,
         hooks,
+        recall_fate,
     ) = with_activity(app, |env, activity| {
         let intent = env
             .call_method(activity, "getIntent", "()Landroid/content/Intent;", &[])?
@@ -239,6 +242,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         } else {
             env.get_string(&JString::from(value))?.into()
         };
+        let recall_fate = env.call_method(activity, "recallFate", "()Z", &[])?.z()?;
         Ok((
             paths.0,
             paths.1,
@@ -249,6 +253,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
             driver_dir,
             driver_name,
             PathBuf::from(hooks),
+            recall_fate,
         ))
     })?;
     let advanced = crate::settings::Advanced::parse(&advanced_json)?;
@@ -298,6 +303,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         resolution,
         advanced,
         driver,
+        recall_fate,
     })
 }
 
