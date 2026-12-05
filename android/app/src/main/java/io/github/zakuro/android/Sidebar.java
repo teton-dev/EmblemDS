@@ -861,7 +861,14 @@ final class Sidebar {
             boolean any = false;
             for (String m : messages) if (!m.startsWith("Import failed") && !m.startsWith("Skipped") && !m.startsWith("Nothing")) any = true;
             if (any) { modsChanged = true; if (hasPack() && !s.textures) { s.textures = true; save(); } }
-            toast(String.join("\n", messages));
+            boolean failed = false;
+            for (String m : messages) if (m.startsWith("Import failed")) failed = true;
+            // a toast shows two lines: what each of several picks did, or why one failed, must stay readable
+            if (messages.size() > 1 || failed) {
+                AlertDialog d = new AlertDialog.Builder(ui(), game.palette().dialogTheme()).setTitle(failed ? "Import finished with problems" : "Import finished")
+                        .setMessage(String.join("\n\n", messages)).setPositiveButton("OK", null).create();
+                show(d); game.palette().dialog(d, false);
+            } else toast(String.join("\n", messages));
             if (open) { refreshMods(); refreshApply(); }
             return;
         }

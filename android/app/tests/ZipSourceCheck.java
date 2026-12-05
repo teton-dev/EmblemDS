@@ -342,9 +342,27 @@ public final class ZipSourceCheck {
         try (ZipSource source = open(inner7z, temp); NestedZipSource nested = new NestedZipSource(source, temp.toFile())) {
             rejects(() -> ImportPlan.texturePack(nested, NestedZipSource.wrap(child(source, ZipSource.ROOT, "p")).id, TITLE), "Extra.7z", "a 7z inside the pack");
         }
-        byte[] deep = Files.readAllBytes(zip(dir, "deep.zip", new Spec("Deeper.zip", fonts, false)));
-        try (ZipSource source = open(zip(dir, "deep-outer.zip", new Spec("p/Deep.zip", deep, false)), temp); NestedZipSource nested = new NestedZipSource(source, temp.toFile())) {
-            rejects(() -> ImportPlan.texturePack(nested, NestedZipSource.wrap(child(source, ZipSource.ROOT, "p")).id, TITLE), "too deep", "a ZIP in a ZIP in the pack");
+        // ZIPs of ZIPs of ZIPs (a folder of Drive ZIPs) open; one level more is refused
+        byte[] l3 = Files.readAllBytes(zip(dir, "L3.zip", new Spec(picture("00000000000000C3"), png, false)));
+        byte[] l2 = Files.readAllBytes(zip(dir, "L2.zip", new Spec("L3.zip", l3, false)));
+        byte[] l1 = Files.readAllBytes(zip(dir, "L1.zip", new Spec("L2.zip", l2, true)));
+        try (ZipSource source = open(zip(dir, "deep-ok.zip", new Spec("p/L1.zip", l1, false)), temp); NestedZipSource nested = new NestedZipSource(source, temp.toFile())) {
+            ImportPlan plan = ImportPlan.texturePack(nested, NestedZipSource.wrap(child(source, ZipSource.ROOT, "p")).id, TITLE);
+            check(destinations(plan).equals(Collections.singleton("L1/L2/L3/" + picture("00000000000000C3"))), "three ZIPs deep: " + destinations(plan));
+        }
+        byte[] l0 = Files.readAllBytes(zip(dir, "L0.zip", new Spec("L1.zip", l1, false)));
+        try (ZipSource source = open(zip(dir, "deep-outer.zip", new Spec("p/L0.zip", l0, false)), temp); NestedZipSource nested = new NestedZipSource(source, temp.toFile())) {
+            rejects(() -> ImportPlan.texturePack(nested, NestedZipSource.wrap(child(source, ZipSource.ROOT, "p")).id, TITLE), "nested more than", "four ZIPs deep");
+        }
+        // the Drive ZIPs kept beside the folder extracted from them: each picture once
+        Path beside = Files.createDirectories(dir.resolve("beside"));
+        Files.copy(outer, beside.resolve("outer.zip"));
+        Path extractedUi = Files.createDirectories(beside.resolve("0004000000179800/UI"));
+        Files.write(extractedUi.resolve(picture("00000000000000A1")), png); Files.write(extractedUi.resolve(picture("00000000000000A2")), png);
+        try (NestedZipSource nested = new NestedZipSource(new FolderSource(), temp.toFile())) {
+            ImportPlan plan = ImportPlan.texturePack(nested, NestedZipSource.wrap(new ImportPlan.Entry(beside.toString(), "beside", true, -1)).id, TITLE);
+            int uiPictures = 0; for (String path : destinations(plan)) if (path.contains("/UI/")) uiPictures++;
+            check(uiPictures == 2 && plan.files.size() == 4, "UI pictures once, plus Fonts and ALT: " + destinations(plan));
         }
         try (ZipSource source = open(zip(dir, "fake-outer.zip", new Spec("p/Fake.zip", "not a zip".getBytes(), false)), temp); NestedZipSource nested = new NestedZipSource(source, temp.toFile())) {
             rejects(() -> ImportPlan.texturePack(nested, NestedZipSource.wrap(child(source, ZipSource.ROOT, "p")).id, TITLE), "“Fake.zip” in the pack", "an inner ZIP that isn't one");

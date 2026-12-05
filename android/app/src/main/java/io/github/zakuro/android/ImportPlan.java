@@ -170,9 +170,13 @@ final class ImportPlan {
     static ImportPlan texturePack(Source source, String rootId, String titleId) throws IOException {
         Scan scan = new Scan(true); scan.walk(source, rootId, "textures", "", new HashSet<>(), 0);
         List<Item> files = new ArrayList<>(); long total = 0; boolean hasPng = false;
+        // A picture named for a texture twice, same size (a pack's ZIPs kept beside the folder extracted from them) is
+        // copied once: the runtime keeps one picture per texture anyway (PackMerge), so the second is only a copy.
+        Set<String> pictures = new HashSet<>();
         for (Item item : scan.assets) {
             try (SeekableByteChannel file = source.open(item.source.id)) {
                 Entry entry = sized(item.source, file); byte[] header = null;
+                if (PackMerge.nameHash(entry.name) != null && !pictures.add(entry.name.toLowerCase(Locale.ROOT) + "/" + entry.size)) continue;
                 if (item.destination.toLowerCase(Locale.ROOT).endsWith(".png")) { header = png(file, entry.name); hasPng = true; }
                 else read(file, 0, 1);
                 files.add(new Item(entry, "data/mods/" + titleId + "/" + item.destination, header));
