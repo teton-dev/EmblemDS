@@ -1,4 +1,6 @@
 /* SpotPass bonuses on by default, for Fire Emblem Awakening USA (00040000000A0500) rev0.
+ * Written at USA addresses; EUR (000400000009F100) rev0 gets a copy with each address mapped
+ * through exalt-mods' src/awakening_eur.txt (exalt_mods::overrides).
  * See SPOTPASS_PLAN.md in Awakening-Port.
  *
  * Wireless -> Bonus Box lists what SpotPass delivered: bonus teams, items, maps and Double Duel

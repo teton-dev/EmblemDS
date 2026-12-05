@@ -1,4 +1,6 @@
 /* Recall Fate in the map menu, for Fire Emblem Awakening USA (00040000000A0500) rev0.
+ * Written at USA addresses; EUR (000400000009F100) rev0 gets a copy with each address mapped
+ * through exalt-mods' src/awakening_eur.txt (exalt_mods::overrides).
  * See NAGA_TEAR_PLAN.md (§2, §9b; NT-06) in Awakening-Port.
  *
  * Pressing A on an empty tile opens the map menu (Units, Guide, Options, Save/Suspend, auto

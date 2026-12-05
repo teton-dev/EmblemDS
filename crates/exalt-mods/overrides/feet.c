@@ -1,4 +1,6 @@
 /* Feet on the ground, for Fire Emblem Awakening USA (00040000000A0500) rev0.
+ * Written at USA addresses; EUR (000400000009F100) rev0 gets a copy with each address mapped
+ * through exalt-mods' src/awakening_eur.txt (exalt_mods::overrides).
  *
  * A C port of fe-awakening-recomp 1.0.17's feet hook (zakuro-core/src/feet.rs, MIT), as a
  * 3dsrecomp override instead of a runtime hook: 3dsrecomp 730fbac compiles direct calls to
@@ -11,9 +13,10 @@
  * about the ankle until the toe and the heel no longer sink into the floor. Every other call
  * runs the game's own function, so without the mod's models nothing changes.
  *
- * Addresses, EUR -> USA (checked by disassembly of the USA code, 2026-11-16):
- *   skinning product  0x306964 -> 0x306300  (vpush {d8-d10}; r0 out, r1 world, r2 inverse bind)
- *   loop return       0x2607CC -> 0x2602A0  (bl 0x306300 at 0x26029C, r2 = bone record + 0xA4)
+ * Addresses, USA (relocated from upstream's EUR ones by disassembly, 2026-11-16; the EUR build
+ * maps them back through exalt-mods' awakening_eur.txt, which gives upstream's two):
+ *   skinning product  0x306300  (vpush {d8-d10}; r0 out, r1 world, r2 inverse bind)
+ *   loop return       0x2602A0  (bl 0x306300 at 0x26029C, r2 = bone record + 0xA4)
  */
 #include "overrides.h"
 

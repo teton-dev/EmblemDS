@@ -1,4 +1,5 @@
-//! Recall Fate (Naga's Tear's rewind) for Fire Emblem Awakening USA, see NAGA_TEAR_PLAN.md in
+//! Recall Fate (Naga's Tear's rewind) for Fire Emblem Awakening USA and EUR (globals per release:
+//! `Places`; the comments give USA's addresses), see NAGA_TEAR_PLAN.md in
 //! Awakening-Port. NT-04 (turns) and NT-05 (actions).
 //!
 //! The battle structure at `[0x4D1850]` holds the turn as a u16 at +0xA (what `ev::TurnGet` reads)
@@ -49,7 +50,8 @@ use zakuro_core::System;
 
 use crate::pages;
 
-const AWAKENING_USA: u64 = 0x0004_0000_000A_0500;
+/// the game's globals Recall Fate reads, written at USA's addresses; `Places::of` gives a
+/// release's own (EUR's from exalt-mods' table)
 const BATTLE_INFO: u32 = 0x004D_1850;
 const FLAGS: u32 = 0x4;
 const PHASE: u32 = 0x8;
@@ -88,6 +90,23 @@ const ARMIES_SEEN: u32 = 3;
 /// the current action's context (ev::MindGetUnit reads its +0xC); only watched
 const MIND: u32 = 0x004D_1120;
 const MIND_WORDS: u32 = 0x40;
+
+/// BATTLE_INFO, UNITS, ARMIES and MIND in the running release of Awakening
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Places {
+    battle_info: u32,
+    units: u32,
+    armies: u32,
+    mind: u32,
+}
+
+impl Places {
+    /// None for a title that isn't Awakening (USA or EUR)
+    fn of(program_id: u64) -> Option<Places> {
+        let at = |usa| exalt_mods::awakening_address(program_id, usa);
+        Some(Places { battle_info: at(BATTLE_INFO)?, units: at(UNITS)?, armies: at(ARMIES)?, mind: at(MIND)? })
+    }
+}
 
 /// an entry's kind, as `zakuro_recall_entries` gives it
 pub const TURN_START: u8 = 0;
@@ -233,6 +252,8 @@ impl Checkpoint {
 pub struct Recall {
     on: bool,
     checked_title: bool,
+    /// the running release's globals, found with checked_title
+    places: Places,
     watch: bool,
     battle: u32,
     /// the turn whose player phase was last saved (or found already under way)
@@ -276,6 +297,7 @@ impl Recall {
         let recall = Recall {
             on: enabled,
             checked_title: false,
+            places: Places { battle_info: BATTLE_INFO, units: UNITS, armies: ARMIES, mind: MIND },
             watch,
             battle: 0,
             saved: None,
@@ -333,13 +355,14 @@ impl Recall {
         if !self.checked_title {
             self.checked_title = true;
             let id = system.title.as_ref().map(|t| t.program_id()).unwrap_or(0);
-            if id != AWAKENING_USA {
+            let Some(places) = Places::of(id) else {
                 self.on = false;
                 return;
-            }
+            };
+            self.places = places;
             log::info!("Recall Fate: saving each player phase and action, the last {} turns{}", self.max_turns, if self.watch { " (and watching the battle)" } else { "" });
         }
-        let battle = system.memory.peek32(BATTLE_INFO);
+        let battle = system.memory.peek32(self.places.battle_info);
         if self.watch {
             self.log_changes(system, battle);
             self.log_units(system);
@@ -376,7 +399,7 @@ impl Recall {
             COMMAND.store(0, Ordering::Release);
             return;
         }
-        let units = read_units(system);
+        let units = read_units(system, self.places);
         if self.saved != Some(turn) {
             self.saved = Some(turn);
             self.units = units;
@@ -675,8 +698,8 @@ impl Recall {
     /// development watch: changes in the player army's units and in the mind, word by word, and
     /// each player unit's person once (its words, and any text its words point at)
     fn log_units(&mut self, system: &mut System) {
-        let units = system.memory.peek32(UNITS);
-        let armies = system.memory.peek32(ARMIES);
+        let units = system.memory.peek32(self.places.units);
+        let armies = system.memory.peek32(self.places.armies);
         if units == 0 || armies == 0 {
             return;
         }
@@ -715,7 +738,7 @@ impl Recall {
             self.watched_units.insert(unit, words);
             unit = next;
         }
-        let mind = system.memory.peek32(MIND);
+        let mind = system.memory.peek32(self.places.mind);
         if mind != 0 {
             let words: Vec<u32> = (0..MIND_WORDS / 4).map(|i| system.memory.peek32(mind + 4 * i)).collect();
             if words.len() == self.watched_mind.len() {
@@ -737,10 +760,10 @@ fn peek8(system: &mut System, address: u32) -> u8 {
 }
 
 /// the units of the first armies, by address
-fn read_units(system: &mut System) -> HashMap<u32, Seen> {
+fn read_units(system: &mut System, places: Places) -> HashMap<u32, Seen> {
     let mut out = HashMap::new();
-    let units = system.memory.peek32(UNITS);
-    let armies = system.memory.peek32(ARMIES);
+    let units = system.memory.peek32(places.units);
+    let armies = system.memory.peek32(places.armies);
     if units == 0 || armies == 0 {
         return out;
     }
@@ -819,6 +842,13 @@ mod tests {
 
     fn seen(army: u32, hp: u8, x: u8) -> Seen {
         Seen { army, hp, x, y: 0, acted: false, person: 0, index: 1 }
+    }
+
+    #[test]
+    fn recall_reads_each_releases_own_globals() {
+        assert_eq!(Places::of(exalt_mods::USA), Some(Places { battle_info: 0x004D_1850, units: 0x004D_1100, armies: 0x004D_1104, mind: 0x004D_1120 }));
+        assert_eq!(Places::of(exalt_mods::EUR), Some(Places { battle_info: 0x004D_2850, units: 0x004D_2100, armies: 0x004D_2104, mind: 0x004D_2120 }));
+        assert_eq!(Places::of(exalt_mods::ECHOES_USA), None);
     }
 
     #[test]

@@ -4,7 +4,8 @@
 /// The games setup accepts. EmblemGames.java lists the same games with what the picker shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Game {
-    /// Fire Emblem Awakening, USA: the only one with EmblemDS's own mods.
+    /// Fire Emblem Awakening, USA or EUR: the only one with EmblemDS's own mods (each release's
+    /// overrides at its own addresses, exalt_mods::overrides).
     Awakening,
     /// Fire Emblem Echoes: Shadows of Valentia, USA (CTR-P-AJJE).
     Echoes,
@@ -25,9 +26,8 @@ impl Game {
 
     fn identify(program_id: u64, product_code: &str) -> Result<Game, String> {
         match program_id {
-            exalt_mods::USA => return Ok(Game::Awakening),
+            exalt_mods::USA | exalt_mods::EUR => return Ok(Game::Awakening),
             exalt_mods::ECHOES_USA => return Ok(Game::Echoes),
-            exalt_mods::EUR => return Err("This is the European release of Fire Emblem Awakening. EmblemDS supports the US release (00040000000A0500) for now.".into()),
             _ => {}
         }
         let fates_id = program_id == exalt_mods::FATES_SPECIAL_USA;
@@ -39,7 +39,7 @@ impl Game {
                 exalt_mods::FATES_SPECIAL_USA
             )),
             (false, false) => Err(format!(
-                "EmblemDS doesn't support this game ({program_id:016X}, {product_code}). It plays the US releases of Fire Emblem Awakening, Fire Emblem Echoes: Shadows of Valentia and Fire Emblem Fates Special Edition."
+                "EmblemDS doesn't support this game ({program_id:016X}, {product_code}). It plays Fire Emblem Awakening (US and European releases) and the US releases of Fire Emblem Echoes: Shadows of Valentia and Fire Emblem Fates Special Edition."
             )),
         }
     }
@@ -69,6 +69,6 @@ mod tests {
     fn awakening_and_echoes_are_known_by_title_id() {
         assert_eq!(Game::identify(exalt_mods::USA, "CTR-P-AFEE"), Ok(Game::Awakening));
         assert_eq!(Game::identify(exalt_mods::ECHOES_USA, "CTR-P-AJJE"), Ok(Game::Echoes));
-        assert!(Game::identify(exalt_mods::EUR, "CTR-P-AFEP").is_err());
+        assert_eq!(Game::identify(exalt_mods::EUR, "CTR-P-AFEP"), Ok(Game::Awakening));
     }
 }

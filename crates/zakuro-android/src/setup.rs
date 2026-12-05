@@ -151,11 +151,11 @@ fn build(rom: &Path, work: &Path, kit: &Path, programs: &Path, layers: &Path, da
     }
 
     // the overrides, as files 3dsrecomp reads: each title's own (exalt_mods::overrides; only
-    // Awakening USA has any), since 3dsrecomp replaces functions by address with no title check
+    // Awakening USA and EUR have any), since 3dsrecomp replaces functions by address with no title check
     let overrides = work.join("overrides");
     let _ = std::fs::remove_dir_all(&overrides);
     std::fs::create_dir_all(&overrides).map_err(|e| e.to_string())?;
-    for (name, text) in exalt_mods::overrides(program_id) {
+    for (name, text) in exalt_mods::overrides(program_id)? {
         std::fs::write(overrides.join(name), text).map_err(|e| format!("{name}: {e}"))?;
     }
     let generated = work.join("generated");
