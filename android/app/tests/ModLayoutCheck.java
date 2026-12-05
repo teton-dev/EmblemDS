@@ -34,6 +34,27 @@ public final class ModLayoutCheck {
 
     private static String names(ModLayout.Result r) { List<String> n = new ArrayList<>(); for (ModLayout.Layer l : r.layers) n.add(l.name); return n.toString(); }
 
+    /** A mod's (or HD movies') files are copied only when their sizes fit the free space, and no file may give more than its size. */
+    private static void copyBudget(File base) throws Exception {
+        File source = new File(base, "budget-source"), stage = new File(base, "budget-stage");
+        file(source, "ten.bin", "0123456789"); check(stage.mkdirs(), "stage");
+        String path = new File(source, "ten.bin").getPath();
+        long[] done = Exalt.copyAll(new FolderSource(), Collections.singletonList(copy(path, -1, new File(stage, "unknown.bin"))), stage, null);
+        check(done[0] == 10 && done[1] == 1 && new File(stage, "unknown.bin").length() == 10, "a size the source does not give is taken from its file");
+        Object[][] refused = {{1L << 50, "free space"}, {5L, "grew"}, {20L, "cut short"}};
+        for (Object[] bad : refused) {
+            File out = new File(stage, "out-" + bad[0]);
+            try {
+                Exalt.copyAll(new FolderSource(), Collections.singletonList(copy(path, (Long) bad[0], out)), stage, null);
+                throw new AssertionError("copy with size " + bad[0] + " was accepted");
+            } catch (IOException expected) { check(expected.getMessage().contains((String) bad[1]), expected.getMessage()); }
+            if ((Long) bad[0] > 20) check(!out.exists(), "nothing written when the space is short");
+        }
+    }
+    private static Exalt.Copy copy(String path, long size, File to) {
+        return new Exalt.Copy(new ImportPlan.Entry(path, new File(path).getName(), false, size), to);
+    }
+
     public static void main(String[] args) throws Exception {
         File base = Files.createTempDirectory("modlayout").toFile();
 
@@ -85,6 +106,8 @@ public final class ModLayoutCheck {
         File pack = new File(base, "pack");
         file(pack, "textures/a.png", "p");
         check(detect(pack, US) == null, "a texture pack is not a mod");
+
+        copyBudget(base);
         System.out.println("ModLayoutCheck passed");
     }
 }

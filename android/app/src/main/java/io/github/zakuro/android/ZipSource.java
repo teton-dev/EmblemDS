@@ -24,7 +24,12 @@ import java.util.zip.InflaterInputStream;
  */
 final class ZipSource implements ImportPlan.Source, Closeable {
     static final String ROOT = "d:";
+    /** Files and folders (those only implied by a path too) a ZIP may hold. */
     static final int MAX_ENTRIES = 200000;
+    /** The longest entry name, in bytes: longer could not be imported anyway (ImportPlan.checkDestination). */
+    static final int MAX_NAME_BYTES = 4096;
+    /** Characters of folder paths and file names kept for the whole ZIP, so a crafted directory can't fill the heap. */
+    static final long MAX_NAME_CHARS = 16L << 20;
     /** Inflated entries up to this size stay in memory; larger ones go through a temporary file. */
     static final int MEMORY_LIMIT = 32 << 20;
 
@@ -33,6 +38,7 @@ final class ZipSource implements ImportPlan.Source, Closeable {
     private final java.io.File temp;
     private final List<File> files = new ArrayList<>();
     private final Map<String, List<ImportPlan.Entry>> folders = new HashMap<>();
+    private long nameChars;
 
     /** Reads the archive's central directory; temp is where large deflated entries are inflated (it must exist). */
     ZipSource(FileChannel archive, java.io.File temp) throws IOException {
@@ -54,6 +60,13 @@ final class ZipSource implements ImportPlan.Source, Closeable {
             file = files.get(Integer.parseInt(id.substring(2)));
         } catch (RuntimeException e) { throw new IOException("Unknown file in the ZIP"); }
         long data = dataStart(file);
+        if (file.method != 0 && file.size > MEMORY_LIMIT) {
+            // the entry is inflated into the app's cache: refuse before writing when it can't fit, rather than fill the storage
+            long free = temp.getUsableSpace();
+            if (!GameImport.fits(free, file.size, 0))
+                throw new IOException("Not enough free space to unpack " + file.name + " from the ZIP: it needs " + (file.size >> 20)
+                        + " MB and " + (GameImport.margin(file.size) >> 20) + " MB must stay free, but only " + (free >> 20) + " MB are.");
+        }
         if (file.method == 0) {
             if (file.compressed != file.size) throw new IOException("Damaged ZIP entry: " + file.name);
             return new Window(archive, data, file.size);
@@ -123,24 +136,32 @@ final class ZipSource implements ImportPlan.Source, Closeable {
         }
         if (count == 0) throw new IOException("The ZIP is empty.");
         if (count > MAX_ENTRIES) throw new IOException("The ZIP has too many files.");
-        if (start < 0 || size < 0 || start > endRecord || size > endRecord - start || size > Integer.MAX_VALUE) throw damaged();
-        byte[] directory = bytes(start, (int) size);
+        // every entry takes at least its 46-byte header, so a directory too small for count is damaged
+        if (start < 0 || size < 0 || start > endRecord || size > endRecord - start || size < count * 46) throw damaged();
+        // The directory is read an entry at a time, not as one array: its declared size is the attacker's to choose.
+        InputStream directory = new BufferedInputStream(new Range(archive, start, size), 65536);
         Map<String, String> folderNames = new HashMap<>(); // lower-case path -> path as first spelled
-        int p = 0;
+        byte[] header = new byte[46], extraField = new byte[65535];
+        long p = 0;
         for (long i = 0; i < count; i++) {
-            if (p + 46 > directory.length || u32(directory, p) != 0x02014b50L) throw damaged();
-            int flags = u16(directory, p + 8), method = u16(directory, p + 10);
+            if (p + 46 > size) throw damaged();
+            fill(directory, header, 46);
+            if (u32(header, 0) != 0x02014b50L) throw damaged();
+            int flags = u16(header, 8), method = u16(header, 10);
             File file = new File();
-            file.crc = u32(directory, p + 16); file.compressed = u32(directory, p + 20); file.size = u32(directory, p + 24);
-            int nameLength = u16(directory, p + 28), extra = u16(directory, p + 30), comment = u16(directory, p + 32);
-            file.offset = u32(directory, p + 42);
-            int next = p + 46 + nameLength + extra + comment;
-            if (next > directory.length) throw damaged();
-            byte[] raw = Arrays.copyOfRange(directory, p + 46, p + 46 + nameLength);
+            file.crc = u32(header, 16); file.compressed = u32(header, 20); file.size = u32(header, 24);
+            int nameLength = u16(header, 28), extra = u16(header, 30), comment = u16(header, 32);
+            file.offset = u32(header, 42);
+            p += 46L + nameLength + extra + comment;
+            if (p > size) throw damaged();
+            if (nameLength > MAX_NAME_BYTES) throw new IOException("The ZIP has a path longer than " + MAX_NAME_BYTES + " bytes.");
+            byte[] raw = new byte[nameLength];
+            fill(directory, raw, nameLength);
             // (bit 11 marks UTF-8; without it names are nearly always ASCII, which UTF-8 reads the same)
             String name = new String(raw, StandardCharsets.UTF_8);
-            zip64(file, directory, p + 46 + nameLength, extra);
-            p = next;
+            fill(directory, extraField, extra);
+            zip64(file, extraField, 0, extra);
+            skip(directory, comment);
             name = name.replace('\\', '/');
             if (skipped(name)) continue;
             String path = clean(name);
@@ -152,10 +173,11 @@ final class ZipSource implements ImportPlan.Source, Closeable {
             int slash = path.lastIndexOf('/');
             String parent = slash < 0 ? ROOT : folder(path.substring(0, slash), folderNames);
             file.name = path.substring(slash + 1); file.method = method;
+            node(file.name);
             folders.get(parent).add(new ImportPlan.Entry("f:" + files.size(), file.name, false, file.size));
             files.add(file);
         }
-        if (p != directory.length) throw damaged();
+        if (p != size) throw damaged();
         if (files.isEmpty()) throw new IOException("The ZIP holds no files.");
     }
 
@@ -165,11 +187,19 @@ final class ZipSource implements ImportPlan.Source, Closeable {
         if (known != null) return "d:" + known + "/";
         int slash = path.lastIndexOf('/');
         String parent = slash < 0 ? ROOT : folder(path.substring(0, slash), names);
+        node(path);
         String id = "d:" + path + "/";
         names.put(path.toLowerCase(Locale.ROOT), path);
         folders.get(parent).add(new ImportPlan.Entry(id, path.substring(slash + 1), true, -1));
         folders.put(id, new ArrayList<>());
         return id;
+    }
+
+    /** Counts a file or folder about to be kept, and its name's characters, against the ZIP's bounds. */
+    private void node(String name) throws IOException {
+        if (files.size() + folders.size() >= MAX_ENTRIES) throw new IOException("The ZIP has more than " + MAX_ENTRIES + " files and folders.");
+        nameChars += name.length();
+        if (nameChars > MAX_NAME_CHARS) throw new IOException("The ZIP's file and folder names are too long in total.");
     }
 
     static boolean skipped(String name) {
@@ -186,7 +216,10 @@ final class ZipSource implements ImportPlan.Source, Closeable {
         if (path.endsWith("/")) path = path.substring(0, path.length() - 1);
         if (path.startsWith("/") || path.matches("^[A-Za-z]:.*")) throw new IOException("Unsafe path in the ZIP: " + name);
         if (path.isEmpty()) return path;
-        for (String part : path.split("/", -1)) {
+        String[] parts = path.split("/", -1);
+        // checked before any folder is made for it: folder() recurses once per level
+        if (parts.length > ImportPlan.MAX_DEPTH + 1) throw new IOException("The ZIP's folders nest more than " + ImportPlan.MAX_DEPTH + " deep: " + name);
+        for (String part : parts) {
             if (part.isEmpty() || part.equals(".") || part.equals("..") || part.indexOf('\0') >= 0) throw new IOException("Unsafe path in the ZIP: " + name);
             ImportPlan.safeName(part);
         }
@@ -217,6 +250,13 @@ final class ZipSource implements ImportPlan.Source, Closeable {
         long data = file.offset + 30 + u16(local, 26) + u16(local, 28);
         if (data > archive.size() || file.compressed > archive.size() - data) throw damaged();
         return data;
+    }
+
+    private static void fill(InputStream in, byte[] into, int count) throws IOException {
+        for (int at = 0, n; at < count; at += n) if ((n = in.read(into, at, count - at)) <= 0) throw damaged();
+    }
+    private static void skip(InputStream in, long count) throws IOException {
+        for (long n; count > 0; count -= n) if ((n = in.skip(count)) <= 0) throw damaged();
     }
 
     private byte[] bytes(long at, int count) throws IOException {
@@ -283,5 +323,6 @@ final class ZipSource implements ImportPlan.Source, Closeable {
             if (n <= 0) return -1;
             at += n; return n;
         }
+        @Override public long skip(long n) { long skipped = Math.max(0, Math.min(n, end - at)); at += skipped; return skipped; }
     }
 }

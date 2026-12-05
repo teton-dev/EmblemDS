@@ -147,6 +147,8 @@ public final class ZipSourceCheck {
             check(read(source, child(source, m.id, "69999.bin").id)[0] == (byte) 69999, "ZIP64 last entry");
         }
 
+        hostileZips(dir, temp, png);
+
         // ---- PackMerge ----
         check(PackMerge.nameHash("tex1_256x128_00AB12CD34EF5678_13") == 0x00AB12CD34EF5678L, "hash");
         check(PackMerge.nameHash("tex1_256x128_00ab12cd34ef5678_13_mip0.png") == 0x00AB12CD34EF5678L, "hash, lower case, suffix");
@@ -175,6 +177,98 @@ public final class ZipSourceCheck {
         check(Files.exists(installed.resolve(PackMerge.LAYERS + "/Naga/" + picture("00000000000000BB"))), "layer pictures stay");
 
         System.out.println("ZIP source and pack merge checks passed: " + checks + " checks.");
+    }
+
+    /** ZIPs made to exhaust memory or storage: each is refused before it can, with nothing left in the temporary folder. */
+    private static void hostileZips(Path dir, Path temp, byte[] png) throws Exception {
+        // a central directory declared 1.5 GiB long is read an entry at a time, not allocated
+        HugeDirectory huge = new HugeDirectory(3L << 29);
+        rejects(() -> new ZipSource(huge, temp.toFile()).close(), "damaged", "huge declared directory");
+        check(huge.read < 1 << 20, "huge directory read in full: " + huge.read + " bytes");
+
+        // deep paths are refused before their folders are made (one recursion per level): at most ImportPlan.MAX_DEPTH folders
+        try (ZipSource source = open(zip(dir, "deep.zip", new Spec(nested("d", ImportPlan.MAX_DEPTH) + "f.png", png, false)), temp)) {
+            check(source.children(ZipSource.ROOT).size() == 1, "MAX_DEPTH folders deep is allowed");
+        }
+        rejects(() -> open(zip(dir, "deeper.zip", new Spec(nested("d", ImportPlan.MAX_DEPTH + 1) + "f.png", png, false)), temp).close(), "nest more than", "too deep");
+        rejects(() -> open(zip(dir, "deepest.zip", new Spec(nested("d", 2000) + "f.png", png, false)), temp).close(), "nest more than", "2000 folders deep");
+        rejects(() -> open(zip(dir, "long.zip", new Spec(nested(String.join("", Collections.nCopies(250, "n")), 20) + "f.png", png, false)), temp).close(), "longer than", "path past 4096 bytes");
+        // every file in its own deep folders: the kept paths are bounded in total, not just per entry
+        String part = String.join("", Collections.nCopies(60, "p"));
+        Spec[] wide = new Spec[140];
+        for (int i = 0; i < wide.length; i++) wide[i] = new Spec("t" + i + "/" + nested(part, ImportPlan.MAX_DEPTH - 1) + "f.bin", new byte[]{1}, true);
+        rejects(() -> open(zip(dir, "wide.zip", wide), temp).close(), "too long in total", "paths too long in total");
+
+        // an entry declared far larger than the free space is refused before it is inflated into the cache
+        try (ZipSource source = open(crafted(dir, "bomb.zip", "big.bin", new byte[100], 1L << 50), temp)) {
+            rejects(() -> read(source, "f:0"), "free space", "entry larger than the free space");
+        }
+        // one that inflates past its declared size stops there
+        try (ZipSource source = open(crafted(dir, "liar.zip", "big.bin", new byte[2 * ZipSource.MEMORY_LIMIT], ZipSource.MEMORY_LIMIT + 1L), temp)) {
+            rejects(() -> read(source, "f:0"), "Damaged", "entry inflating past its declared size");
+        }
+        String[] left = temp.toFile().list();
+        check(left != null && left.length == 0, "nothing left in the temporary folder");
+    }
+    private static String nested(String name, int folders) { return String.join("", Collections.nCopies(folders, name + "/")); }
+
+    /** A ZIP of one deflated entry whose central directory gives it size, through a ZIP64 extra field past 32 bits. */
+    private static Path crafted(Path dir, String file, String name, byte[] data, long size) throws IOException {
+        Deflater deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, true);
+        deflater.setInput(data); deflater.finish();
+        ByteArrayOutputStream packed = new ByteArrayOutputStream(); byte[] chunk = new byte[65536];
+        while (!deflater.finished()) packed.write(chunk, 0, deflater.deflate(chunk));
+        deflater.end();
+        byte[] compressed = packed.toByteArray(), path = name.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        CRC32 crc = new CRC32(); crc.update(data);
+        boolean big = size >= 0xFFFFFFFFL;
+        ByteBuffer out = ByteBuffer.allocate(30 + 46 + 2 * path.length + compressed.length + 12 + 22).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        out.putInt(0x04034b50).putShort((short) 20).putShort((short) 0).putShort((short) 8).putInt(0).putInt((int) crc.getValue())
+                .putInt(compressed.length).putInt(big ? -1 : (int) size).putShort((short) path.length).putShort((short) 0).put(path).put(compressed);
+        int central = out.position();
+        out.putInt(0x02014b50).putShort((short) 45).putShort((short) 45).putShort((short) 0).putShort((short) 8).putInt(0).putInt((int) crc.getValue())
+                .putInt(compressed.length).putInt(big ? -1 : (int) size).putShort((short) path.length).putShort((short) (big ? 12 : 0))
+                .putShort((short) 0).putShort((short) 0).putShort((short) 0).putInt(0).putInt(0).put(path);
+        if (big) out.putShort((short) 1).putShort((short) 8).putLong(size);
+        int directory = out.position() - central;
+        out.putInt(0x06054b50).putShort((short) 0).putShort((short) 0).putShort((short) 1).putShort((short) 1).putInt(directory).putInt(central).putShort((short) 0);
+        Path zip = dir.resolve(file);
+        Files.write(zip, Arrays.copyOf(out.array(), out.position()));
+        return zip;
+    }
+
+    /** A ZIP that is all central directory, directorySize bytes of zeros, generated as read; counts the bytes read. */
+    private static final class HugeDirectory extends FileChannel {
+        final long directorySize; long read;
+        final byte[] end = new byte[22];
+        HugeDirectory(long directorySize) {
+            this.directorySize = directorySize;
+            ByteBuffer.wrap(end).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(0x06054b50).putShort((short) 0).putShort((short) 0)
+                    .putShort((short) 1).putShort((short) 1).putInt((int) directorySize).putInt(0).putShort((short) 0);
+        }
+        @Override public long size() { return directorySize + end.length; }
+        @Override public int read(ByteBuffer target, long at) {
+            if (at >= size()) return -1;
+            int n = (int) Math.min(target.remaining(), size() - at);
+            for (int i = 0; i < n; i++) target.put(at + i >= directorySize ? end[(int) (at + i - directorySize)] : 0);
+            read += n;
+            return n;
+        }
+        @Override public int read(ByteBuffer target) { throw new UnsupportedOperationException(); }
+        @Override public long read(ByteBuffer[] targets, int offset, int length) { throw new UnsupportedOperationException(); }
+        @Override public int write(ByteBuffer source) { throw new UnsupportedOperationException(); }
+        @Override public long write(ByteBuffer[] sources, int offset, int length) { throw new UnsupportedOperationException(); }
+        @Override public int write(ByteBuffer source, long at) { throw new UnsupportedOperationException(); }
+        @Override public long position() { return 0; }
+        @Override public FileChannel position(long at) { throw new UnsupportedOperationException(); }
+        @Override public FileChannel truncate(long size) { throw new UnsupportedOperationException(); }
+        @Override public void force(boolean metadata) { }
+        @Override public long transferTo(long at, long count, java.nio.channels.WritableByteChannel target) { throw new UnsupportedOperationException(); }
+        @Override public long transferFrom(java.nio.channels.ReadableByteChannel source, long at, long count) { throw new UnsupportedOperationException(); }
+        @Override public java.nio.MappedByteBuffer map(MapMode mode, long at, long size) { throw new UnsupportedOperationException(); }
+        @Override public java.nio.channels.FileLock lock(long at, long size, boolean shared) { throw new UnsupportedOperationException(); }
+        @Override public java.nio.channels.FileLock tryLock(long at, long size, boolean shared) { throw new UnsupportedOperationException(); }
+        @Override protected void implCloseChannel() { }
     }
 
     private static int indexOf(byte[] in, byte[] what) {

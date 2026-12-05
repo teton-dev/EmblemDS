@@ -269,9 +269,12 @@ final class Exalt {
         GameImport.mkdir(parent);
         File stage = new File(parent, "movies.exalt-new"), target = new File(parent, "movies");
         GameImport.remove(stage);
-        long[] done = {0, 0};
+        long[] done;
         try {
-            copy(source, movies, stage, done, progress, 0);
+            GameImport.mkdir(stage);
+            List<Copy> copies = new ArrayList<>();
+            collect(source, movies, stage, copies, 0);
+            done = copyAll(source, copies, stage, progress);
             synchronized (GameImport.POINTER_LOCK) {
                 GameImport.remove(target);
                 Files.move(stage.toPath(), target.toPath());
@@ -367,16 +370,18 @@ final class Exalt {
         GameImport.remove(stage); GameImport.mkdir(stage);
         List<String> names = new ArrayList<>();
         Set<String> used = new HashSet<>();
-        long[] done = {0, 0};
+        List<Copy> copies = new ArrayList<>();
+        long[] done;
         boolean code = false;
         try {
             for (ModLayout.Layer layer : mod.layers) {
                 String name = safeName(layer.name);
                 if (!used.add(name.toLowerCase(Locale.ROOT))) throw new IOException("Two parts of this mod are both called “" + name + "”.");
-                for (ModLayout.Item item : layer.files) copyFile(source, item.source, new File(new File(stage, name), item.destination), done, progress);
+                for (ModLayout.Item item : layer.files) copies.add(new Copy(item.source, new File(new File(stage, name), item.destination)));
                 code |= layer.changesCode();
                 names.add(name);
             }
+            done = copyAll(source, copies, stage, progress);
             if (done[1] == 0) throw new IOException("The mod's folders are empty.");
             for (String name : names) {
                 File target = new File(home, name);
@@ -392,30 +397,63 @@ final class Exalt {
         return text.toString();
     }
 
-    /** Copies a folder's files and folders into to (HD movies). */
-    private static void copy(ImportPlan.Source s, ImportPlan.Entry from, File to, long[] done, GameImport.Progress progress, int depth) throws IOException {
+    /** A file to copy from an import source, and its size once known. */
+    static final class Copy {
+        final ImportPlan.Entry from; final File to; long size;
+        Copy(ImportPlan.Entry from, File to) { this.from = from; this.to = to; size = from.size; }
+    }
+
+    /** Lists a folder's files, in its folders too, as copies into to (HD movies). */
+    private static void collect(ImportPlan.Source s, ImportPlan.Entry from, File to, List<Copy> copies, int depth) throws IOException {
         if (depth > 16) throw new IOException("The folders nest too deeply.");
-        GameImport.mkdir(to);
         for (ImportPlan.Entry d : s.children(from.id)) {
             ImportPlan.safeName(d.name);
             File out = new File(to, d.name);
-            if (d.directory) copy(s, d, out, done, progress, depth + 1); else copyFile(s, d, out, done, progress);
+            if (d.directory) collect(s, d, out, copies, depth + 1); else copies.add(new Copy(d, out));
         }
     }
 
-    private static void copyFile(ImportPlan.Source s, ImportPlan.Entry from, File out, long[] done, GameImport.Progress progress) throws IOException {
-        GameImport.mkdir(out.getParentFile());
+    /**
+     * Copies files from an import source into stage, which exists: first the bytes they need must be free there, with
+     * GameImport.margin left over, and then no file may give more bytes than its size said, so a pack can't fill the storage.
+     * Returns {bytes, files} copied.
+     */
+    static long[] copyAll(ImportPlan.Source s, List<Copy> copies, File stage, GameImport.Progress progress) throws IOException {
+        long total = 0;
+        try {
+            for (Copy copy : copies) {
+                // a folder picked through Android's documents may not say a file's size; its file does
+                if (copy.size < 0) try (java.nio.channels.SeekableByteChannel in = s.open(copy.from.id)) { copy.size = in.size(); }
+                total = Math.addExact(total, copy.size);
+            }
+        } catch (ArithmeticException e) { throw new IOException("The files to import are too large.", e); }
+        long free = stage.getUsableSpace();
+        if (!GameImport.fits(free, total, 0))
+            throw new IOException("Not enough free space: this needs " + (total >> 20) + " MB and " + (GameImport.margin(total) >> 20)
+                    + " MB must stay free, but only " + (free >> 20) + " MB are. Nothing was imported.");
+        long[] done = {0, 0};
+        try { for (Copy copy : copies) copyFile(s, copy, done, progress); }
+        catch (IOException e) { if (GameImport.outOfSpace(e)) throw new IOException(GameImport.NO_SPACE, e); throw e; }
+        return done;
+    }
+
+    private static void copyFile(ImportPlan.Source s, Copy copy, long[] done, GameImport.Progress progress) throws IOException {
+        GameImport.mkdir(copy.to.getParentFile());
         java.nio.ByteBuffer buffer = java.nio.ByteBuffer.allocate(1 << 16);
-        try (java.nio.channels.SeekableByteChannel in = s.open(from.id); java.io.FileOutputStream o = new java.io.FileOutputStream(out)) {
+        long copied = 0;
+        try (java.nio.channels.SeekableByteChannel in = s.open(copy.from.id); java.io.FileOutputStream o = new java.io.FileOutputStream(copy.to)) {
             for (;;) {
                 buffer.clear(); int n = in.read(buffer);
                 if (n < 0) break;
-                if (n == 0) throw new IOException("Cannot read " + from.name);
+                if (n == 0) throw new IOException("Cannot read " + copy.from.name);
+                copied += n;
+                if (copied > copy.size) throw new IOException("A file grew while it was imported: " + copy.from.name);
                 o.write(buffer.array(), 0, n); done[0] += n;
             }
         }
+        if (copied != copy.size) throw new IOException("A file changed or was cut short while it was imported: " + copy.from.name);
         done[1]++;
-        if (progress != null && done[1] % 16 == 0) progress.update(done[0], (int) done[1], from.name);
+        if (progress != null && done[1] % 16 == 0) progress.update(done[0], (int) done[1], copy.from.name);
     }
 
     // ---- settings the sidebar changes (saved; they apply when the game restarts) ----

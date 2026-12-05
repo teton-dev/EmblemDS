@@ -9,6 +9,8 @@ import java.util.zip.CRC32;
 
 /** Read-only source inspection. No destination or staging directory exists here. */
 final class ImportPlan {
+    /** The most folders an import walks into below the picked one (ZipSource and the 7z extractor bound names by it too). */
+    static final int MAX_DEPTH = 64;
     static final class Entry {
         final String id, name;
         final boolean directory;
@@ -72,7 +74,7 @@ final class ImportPlan {
         final List<Item> assets = new ArrayList<>();
         int documents, textures, sysdata;
         void walk(Source source, String id, String kind, String relative, Set<String> ancestors, int depth) throws IOException {
-            if (id == null || id.isEmpty() || depth > 64 || !ancestors.add(id)) throw new IOException("Folder nesting or cycle limit");
+            if (id == null || id.isEmpty() || depth > MAX_DEPTH || !ancestors.add(id)) throw new IOException("Folder nesting or cycle limit");
             try {
                 List<Entry> entries = source.children(id);
                 if (entries == null) throw new IOException("Cannot read selected folder");
