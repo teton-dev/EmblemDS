@@ -172,7 +172,7 @@ fn recompile(
     cancel: &AtomicBool,
     events: &(dyn Fn(Event) + Sync),
 ) -> Result<PathBuf, String> {
-    let changes = Changes::read(rom, update, program_id, data_dir);
+    let changes = Changes::read(rom, update, program_id, data_dir)?;
     let files = |path: &str| changes.as_ref()?.module(path);
     log::info!("recompiling {name} with {}", compiler.describe());
     let mut options = build::Options { cancel: Some(cancel), compiler: Some(compiler), background: true, ..build::Options::default() };
@@ -252,16 +252,18 @@ mod tests {
         let rom = rom("found", &[0; 8], &files);
         let data_dir = std::env::temp_dir().join(format!("zakuro-recompile-{}-found", std::process::id()));
         let mods = zakuro_core::mods::dir(&data_dir, PROGRAM_ID);
-        assert!(Changes::read(&rom, None, PROGRAM_ID, Some(&data_dir)).is_none());
+        assert!(Changes::read(&rom, None, PROGRAM_ID, Some(&data_dir)).unwrap().is_none());
         write(&mods.join("romfs/a.bin"), b"b");
         write(&mods.join("romfs/cro/Extra.cro"), b"extra");
-        assert!(Changes::read(&rom, None, PROGRAM_ID, Some(&data_dir)).is_none(), "neither the code nor the game's modules changed");
+        assert!(Changes::read(&rom, None, PROGRAM_ID, Some(&data_dir)).unwrap().is_none(), "neither the code nor the game's modules changed");
+        // with mods to read, a game that can't be read is an error, not a game without changes
+        assert!(Changes::read(&rom.with_extension("missing"), None, PROGRAM_ID, Some(&data_dir)).is_err());
 
         let ips = |data: &[u8]| [&b"PATCH"[..], &[0, 0, 0, 0, data.len() as u8], data, b"EOF"].concat();
         write(&mods.join("exefs/code.ips"), &ips(&[0xAA]));
         write(&mods.join("romfs/cro/battle.cro"), b"modded battle");
         write(&mods.join("romfs_ext/static.crs.ips"), &ips(b"C"));
-        let changes = Changes::read(&rom, None, PROGRAM_ID, Some(&data_dir)).unwrap();
+        let changes = Changes::read(&rom, None, PROGRAM_ID, Some(&data_dir)).unwrap().unwrap();
         assert_eq!(changes.code.as_deref(), Some(&[0xAA, 0, 0, 0, 0, 0, 0, 0][..]));
         assert_eq!(changes.module("cro/Battle.cro").as_deref(), Some(&b"modded battle"[..]));
         assert_eq!(changes.module("static.crs").as_deref(), Some(&b"Crs"[..]));
@@ -293,14 +295,14 @@ mod tests {
             title.exheader.text.size
         };
         assert_eq!(laid(), 12);
-        let changes = Changes::read(&rom, None, PROGRAM_ID, Some(&data_dir)).unwrap();
+        let changes = Changes::read(&rom, None, PROGRAM_ID, Some(&data_dir)).unwrap().unwrap();
         assert_eq!(changes.exheader.as_deref().map(<[u8]>::len), Some(0x400));
         assert_eq!(changes.code.as_deref(), Some(&[0xAA; 12][..]));
 
         put(&mut exheader, 0x10, &0x0020_0000u32.to_le_bytes());
         write(&mods.join("exheader.bin"), &exheader);
         assert_eq!(laid(), 8, "another game's exheader is left out");
-        assert!(Changes::read(&rom, None, PROGRAM_ID, Some(&data_dir)).unwrap().exheader.is_none());
+        assert!(Changes::read(&rom, None, PROGRAM_ID, Some(&data_dir)).unwrap().unwrap().exheader.is_none());
 
         std::fs::remove_dir_all(data_dir).unwrap();
         std::fs::remove_file(rom).unwrap();

@@ -181,7 +181,8 @@ fn build(rom: &Path, work: &Path, kit: &Path, programs: &Path, layers: &Path, da
         return Err("The compiler that comes with EmblemDS does not run on this device.".into());
     }
     stage(3, 0, 0);
-    let changes = zakuro_core::recompile_changes::Changes::read(rom, None, program_id, data);
+    let changes = zakuro_core::recompile_changes::Changes::read(rom, None, program_id, data)
+        .map_err(|e| format!("A mod's code can't be read ({e}). Check the mod or turn it off, then set up again."))?;
     if let Some(changes) = &changes {
         log::info!("EmblemDS setup: the mods change {}", changes.describe());
     }
