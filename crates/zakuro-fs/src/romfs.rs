@@ -399,19 +399,27 @@ mod tests {
 
     #[test]
     fn overlapping_entries_beyond_the_table_are_refused() {
-        let mut image = image();
+        // eight files at the root, so the file table is the root's alone
+        let files: Vec<BuildFile> = (0..8).map(|i| BuildFile { path: format!("f{i}"), data: vec![0] }).collect();
+        let mut image = assemble(&files, false);
         let romfs = RomFs::parse_level3(&image, 0).unwrap();
-        let (_, a) = dir(&romfs, "a");
-        // every entry 4 bytes on from the last: each parses, none is reached twice
-        let mut at = a.first_file;
         let table = romfs.header.file_meta_size;
-        while at + 4 + FILE_ENTRY_MIN as u32 <= table {
-            patch(&mut image, FILES, at, SIBLING, at + 4);
-            patch(&mut image, FILES, at, 0x1C, 0);
-            at += 4;
+        let start = romfs.header.file_meta_offset as usize;
+        image[start..start + table as usize].fill(0);
+        // the root's files chained 16 bytes apart: each entry's name length
+        // is the next one's zero data offset, and its data size the next
+        // one's parent and sibling, so every entry parses and none repeats,
+        // yet there are more of them than the table holds
+        patch(&mut image, DIRS, 0, 0x0C, 0);
+        let mut at = 0;
+        while at + 16 + FILE_ENTRY_MIN as u32 <= table {
+            patch(&mut image, FILES, at, SIBLING, at + 16);
+            at += 16;
         }
+        patch(&mut image, FILES, at, SIBLING, INVALID);
+        assert!(at / 16 + 1 > table / FILE_ENTRY_MIN as u32);
         let problem = problem(&image);
-        assert!(problem.contains("more file entries") || problem.contains("outside"), "{problem}");
+        assert!(problem.contains("more file entries"), "{problem}");
     }
 
     #[test]
