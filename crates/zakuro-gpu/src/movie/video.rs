@@ -124,10 +124,12 @@ impl Clip {
 
 /// pairs decoded ahead of the one on screen, then kept ahead of it (a
 /// hardware decoder hands several out at once, past what was asked for)
-/// and behind it.
+/// and behind it: where a movie plays a shot back on itself (Echoes'
+/// TitleLoop at 360 to 372) the tracker steps back to the earlier twin of
+/// a picture, 2 to 4 pairs on the Duo, which would otherwise make it seek.
 const AHEAD: u32 = 8;
 const KEPT_AHEAD: u32 = AHEAD + 8;
-const BEHIND: u32 = 1;
+const BEHIND: u32 = 6;
 /// how far past what is decoded a wanted pair may be before a seek to it
 /// is quicker than decoding up to it.
 const SKIP: u32 = 45;
@@ -261,7 +263,8 @@ fn play(shared: &Arc<(Mutex<Wanted>, Condvar)>, movies: &Weak<Movies>) -> Result
             decoder.flush()?;
             let file = std::fs::File::open(&clip.path).map_err(|e| format!("{}: {e}", clip.path.display()))?;
             let next = clip.key_before(pair as usize);
-            log::debug!("HD movies: {} from unit {next} for pair {pair}", movies.movies[movie].name);
+            let was = playing.as_ref().map(|at| (at.movie, at.next, at.decoded));
+            log::debug!("HD movies: {} from unit {next} for pair {pair}, had it {have}, was at (movie, next, decoded) {was:?}", movies.movies[movie].name);
             playing = Some(Playing { movie, file, next, decoded: None });
         }
         // a seek is made whenever nothing is playing
@@ -466,6 +469,102 @@ mod tests {
             }
         }
         assert_eq!(movies.player.seeks(), (3, false));
+        drop(movies);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_step_back_of_a_few_pairs_does_not_seek() {
+        use super::super::tests::{movie_of, shot};
+        set_decoder(|_, _| Ok(Box::new(Bursty { inside: VecDeque::new() })));
+        let shades: Vec<Vec<u8>> = (0..40).map(shot).collect();
+        let (dir, movies) = movie_of("back", &shades, true);
+        let wait_for = |pair: u32| {
+            let started = std::time::Instant::now();
+            loop {
+                if let Some(frame) = movies.player.frame(&movies, 0, pair) {
+                    break Some(frame.id & 0xFFFF_FFFF);
+                }
+                if started.elapsed() > Duration::from_secs(2) {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // on to 20, then back to the twin of a picture 4 pairs before
+        for pair in (0..=20).chain([16]) {
+            assert_eq!(wait_for(pair), Some(pair as u64), "pair {pair}");
+        }
+        assert_eq!(movies.player.seeks(), (1, false));
+        drop(movies);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_movie_locked_again_never_draws_a_picture_of_its_last_play() {
+        use super::super::tests::{movie_of, shot, texture_of};
+        set_decoder(|_, _| Ok(Box::new(Bursty { inside: VecDeque::new() })));
+        let shades: Vec<Vec<u8>> = (0..80).map(shot).collect();
+        let (dir, movies) = movie_of("again", &shades, true);
+        let mut draw = |pair: usize| {
+            movies.converted();
+            movies.converted();
+            movies.frame_for(&texture_of(&shades[pair]))
+        };
+        // played to pair 10, each picture waited for
+        for pair in 0..=10 {
+            let started = std::time::Instant::now();
+            while draw(pair).is_none() && pair >= 1 && started.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        // something else for long enough to lose it, then the movie again
+        // from pair 60: until its pictures come, the game's own frames, never
+        // pair 10's picture held over from the last play
+        let unlike: Vec<u8> = (0..super::super::THUMB).map(|i| if (i + i / 20) % 2 == 0 { 0 } else { 255 }).collect();
+        for _ in 0..MISSES_TO_LOSE {
+            movies.converted();
+            movies.frame_for(&texture_of(&unlike));
+        }
+        for pair in 60..70 {
+            if let Some(frame) = draw(pair) {
+                let shown = frame.id & 0xFFFF_FFFF;
+                assert!((60..=pair as u64).contains(&shown), "pair {pair} drawn as {shown}");
+            }
+        }
+        drop(movies);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// textures that match nothing before the tracker lets a movie go.
+    const MISSES_TO_LOSE: u32 = super::super::MISSES + 1;
+
+    #[test]
+    fn a_picture_late_on_its_first_draw_is_drawn_once_decoded() {
+        use super::super::tests::{movie_of, shot, texture_of};
+        set_decoder(|_, _| Ok(Box::new(Bursty { inside: VecDeque::new() })));
+        let shades: Vec<Vec<u8>> = (0..40).map(shot).collect();
+        let (dir, movies) = movie_of("late", &shades, true);
+        // the game draws each pair's texture on several frames: the first
+        // draw may come before the decoder gives the picture out
+        let mut late_then_drawn = 0;
+        for (pair, shade) in shades.iter().enumerate().take(30) {
+            let texels = texture_of(shade);
+            let first = movies.frame_for(&texels);
+            let started = std::time::Instant::now();
+            let mut frame = first.clone();
+            while frame.is_none() && pair >= 1 && started.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(1));
+                frame = movies.frame_for(&texels);
+            }
+            // the first pair only starts the search, the second locks
+            if pair >= 1 {
+                assert_eq!(frame.map(|frame| frame.id & 0xFFFF_FFFF), Some(pair as u64), "pair {pair}");
+                late_then_drawn += first.is_none() as u32;
+            }
+        }
+        // the decoder starts at the lock, so the first picture was late
+        assert!(late_then_drawn > 0);
         drop(movies);
         std::fs::remove_dir_all(&dir).unwrap();
     }

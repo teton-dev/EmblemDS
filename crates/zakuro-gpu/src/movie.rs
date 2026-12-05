@@ -22,6 +22,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError, RwLock};
 
 use crate::pack::{Level, Picture};
@@ -101,6 +102,8 @@ pub struct Movies {
     reader: Mutex<Option<mpsc::Sender<(usize, u32)>>>,
     /// the thread decoding the video, when the pictures are video.
     player: video::Player,
+    /// frames the title converted through y2r, see converted.
+    conversions: AtomicU64,
 }
 
 #[derive(Default)]
@@ -110,19 +113,35 @@ struct State {
     /// a match from looking everywhere, waiting for the next to agree.
     pending: Option<(usize, u32)>,
     misses: u32,
-    /// movie textures since the last match too flat to match, a fade's
-    /// white or black, the movie going on meanwhile.
-    skipped: u32,
-    /// textures in a row matched to the pair locked.
-    repeats: u32,
-    /// the last textures asked about and what they were, kept alive so their
-    /// addresses are not those of new texels.
-    seen: VecDeque<(Arc<[[u8; 4]]>, Option<Arc<Frame>>)>,
+    /// conversions counted when the pair locked was last matched.
+    matched_at: u64,
+    /// the last textures asked about, the movie and pair each was and its
+    /// picture, kept alive so their addresses are not those of new texels.
+    seen: VecDeque<Seen>,
     /// movie textures drawn as an HD picture, those whose picture was not
     /// decoded yet, and those of pairs with none.
     shown: u64,
     late: u64,
     missed: u64,
+    /// textures that matched nothing while a movie was locked, those too
+    /// flat to match among them: each is drawn as the game's own frame.
+    unmatched: u64,
+    flat: u64,
+    /// lookups while a movie is locked, those seen before included, and
+    /// those answered with no HD picture: draws of the game's own frame.
+    lookups: u64,
+    own: u64,
+    /// the movie and picture last drawn, and lookups drawn with it while
+    /// their own picture was late.
+    held: Option<(usize, Arc<Frame>)>,
+    holds: u64,
+}
+
+#[derive(Clone)]
+struct Seen {
+    texels: Arc<[[u8; 4]]>,
+    found: Option<(usize, u32)>,
+    frame: Option<Arc<Frame>>,
 }
 
 #[derive(Default)]
@@ -151,6 +170,15 @@ static ACTIVE: RwLock<Option<Arc<Movies>>> = RwLock::new(None);
 /// the movies drawn in place of a title's own from now on, or none.
 pub fn set(movies: Option<Arc<Movies>>) {
     *ACTIVE.write().unwrap_or_else(PoisonError::into_inner) = movies;
+}
+
+/// counts a frame the title converted through y2r: the movie's clock, as
+/// a movie's frames are each converted, while a texture the same as the
+/// last (both eyes, a still) is one texture, looked up as one.
+pub fn converted() {
+    if let Some(movies) = ACTIVE.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        movies.converted();
+    }
 }
 
 /// the HD picture for a texture, when it is a frame of a movie there is one for.
@@ -231,63 +259,119 @@ impl Movies {
             read: Arc::default(),
             reader: Mutex::new(None),
             player: video::Player::default(),
+            conversions: AtomicU64::new(0),
         })
+    }
+
+    fn converted(&self) {
+        self.conversions.fetch_add(1, Ordering::Relaxed);
     }
 
     fn frame_for(self: &Arc<Self>, texels: &Arc<[[u8; 4]]>) -> Option<Arc<Frame>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, frame)) = state.seen.iter().find(|(seen, _)| Arc::ptr_eq(seen, texels)) {
-            return frame.clone();
+        if let Some(at) = state.seen.iter().position(|seen| Arc::ptr_eq(&seen.texels, texels)) {
+            let Seen { found, frame, .. } = state.seen[at].clone();
+            // a picture late when the texture was first drawn is asked for
+            // again while it is the pair on screen, so that the texture is
+            // the game's own frame for that one draw alone, not all of them
+            let frame = match (frame, found) {
+                (None, Some((movie, pair))) if state.locked == found && self.has_picture(movie, pair) => {
+                    let frame = self.picture(movie, pair);
+                    state.seen[at].frame = frame.clone();
+                    frame
+                }
+                (frame, _) => frame,
+            };
+            return self.drawn(&mut state, found, frame);
         }
+        let was_locked = state.locked.is_some();
         let found = self.identify(&mut state, texels);
         let frame = found.and_then(|(movie, pair)| self.picture(movie, pair));
         match (found, frame.is_some()) {
             (Some(_), true) => state.shown += 1,
-            (Some((movie, pair)), false) if self.movies[movie].hd.get(pair as usize).copied().unwrap_or(false) => state.late += 1,
+            (Some((movie, pair)), false) if self.has_picture(movie, pair) => state.late += 1,
             (Some(_), false) => state.missed += 1,
+            (None, _) if was_locked => state.unmatched += 1,
             (None, _) => {}
         }
         if found.is_some() && (state.shown + state.missed + state.late) % 300 == 299 {
             let (seeks, failed) = self.player.seeks();
             log::info!(
-                "HD movies: {} textures drawn as HD pictures, {} late, {} with none; {seeks} seeks{}",
+                "HD movies: {} textures drawn as HD pictures, {} late, {} with none, {} unmatched while playing ({} flat); {} of {} lookups while playing drawn as the game's own, {} held the last picture; {} conversions; {seeks} seeks{}",
                 state.shown,
                 state.late,
                 state.missed,
+                state.unmatched,
+                state.flat,
+                state.own,
+                state.lookups,
+                state.holds,
+                self.conversions.load(Ordering::Relaxed),
                 if failed { ", the video stopped" } else { "" }
             );
         }
         if state.seen.len() == 4 {
             state.seen.pop_front();
         }
-        state.seen.push_back((texels.clone(), frame.clone()));
+        state.seen.push_back(Seen { texels: texels.clone(), found, frame: frame.clone() });
+        self.drawn(&mut state, found, frame)
+    }
+
+    /// what a texture found to be a pair is drawn with: its picture, or,
+    /// while it is late, the last picture drawn of the same movie, held as
+    /// a video player holds its last picture when the next is not decoded
+    /// yet, rather than the game's own frame for a draw or two between HD
+    /// ones. counted for the stats.
+    fn drawn(&self, state: &mut State, found: Option<(usize, u32)>, frame: Option<Arc<Frame>>) -> Option<Arc<Frame>> {
+        let frame = match (frame, found) {
+            (Some(frame), Some((movie, _))) => {
+                state.held = Some((movie, frame.clone()));
+                Some(frame)
+            }
+            // only while the movie is still locked: a picture of an earlier
+            // play of it is no stand-in for this one
+            (None, Some((movie, pair))) if self.has_picture(movie, pair) => match &state.held {
+                Some((held_movie, held)) if *held_movie == movie && state.locked.is_some_and(|(locked, _)| locked == movie) => {
+                    state.holds += 1;
+                    Some(held.clone())
+                }
+                _ => None,
+            },
+            (frame, _) => frame,
+        };
+        if state.locked.is_some() {
+            state.lookups += 1;
+            state.own += frame.is_none() as u64;
+        }
         frame
     }
 
-    /// which movie and pair of frames the texture is, once sure. the two
-    /// eyes of a pair come one after the other, then the next pair, so the
-    /// pair locked or the one after it is kept whenever it is about as near
-    /// as the nearest: stereo pictures and still shots are near enough alike
-    /// that nearest alone would step back and forth.
+    /// which movie and pair of frames the texture is, once sure. the movie
+    /// goes on a pair every two conversions (see converted), so the pair the
+    /// clock says it is now is kept whenever it is about as near as the
+    /// nearest: stills, pans and fades have runs of pairs near enough alike
+    /// that nearest alone would wander back and forth through them.
     fn identify(&self, state: &mut State, texels: &[[u8; 4]]) -> Option<(usize, u32)> {
         let Some(thumb) = thumbnail(texels) else {
             if state.locked.is_some() {
-                state.skipped = state.skipped.saturating_add(1);
+                state.flat += 1;
             }
             return None;
         };
         if let Some((movie, at)) = state.locked {
             let pairs = self.movies[movie].pairs();
             let from = at.saturating_sub(BEHIND) as usize;
-            // the movie went on through the textures that matched nothing, two a pair
-            let gone = (state.skipped + state.misses) as usize / 2;
+            // the movie went on a pair every two frames converted since the
+            // last match, through textures that matched nothing, were flat,
+            // or were the same texture as the last (a still, both eyes)
+            let now = self.conversions.load(Ordering::Relaxed);
+            let gone = (now.saturating_sub(state.matched_at) / 2).min(pairs as u64) as usize;
             let to = (at as usize + AHEAD as usize + gone + 1).min(pairs);
             let nearest = self.nearest(&thumb, movie, from..to);
-            // the other eye of the pair locked, then the next pair: once both
-            // eyes were seen, the next, so that a still shot, where every pair
-            // is as near as another, does not hold the movie back
-            let next = if state.repeats >= 2 { at as usize + 1 } else { at as usize };
-            let predicted = self.nearest(&thumb, movie, next.min(pairs)..(at as usize + 2).min(pairs));
+            // where the clock says the movie is, or the pair after, as the
+            // texture may be drawn before or after its frame's other eye
+            let expected = at as usize + gone;
+            let predicted = self.nearest(&thumb, movie, expected.min(pairs)..(expected + 2).min(pairs));
             // and never back, when staying is about as near
             let stay = self.nearest(&thumb, movie, at as usize..(at as usize + 1).min(pairs));
             let chosen = match (nearest, predicted, stay) {
@@ -298,9 +382,8 @@ impl Movies {
             match chosen {
                 Some((found, distance)) if distance < NEAR_LOCKED => {
                     log::debug!("HD movies: {} pair {found} after {at}, at {distance:.2}", self.movies[movie].name);
-                    state.repeats = if found == at { state.repeats + 1 } else { 1 };
                     state.locked = Some((movie, found));
-                    (state.misses, state.skipped) = (0, 0);
+                    (state.misses, state.matched_at) = (0, now);
                     return Some((movie, found));
                 }
                 missed => {
@@ -311,7 +394,8 @@ impl Movies {
                     }
                     log::info!("HD movies: lost {} at pair {at} ({} pictures drawn, {} not)", self.movies[movie].name, state.shown, state.missed);
                     state.locked = None;
-                    (state.misses, state.skipped) = (0, 0);
+                    state.misses = 0;
+                    state.held = None;
                 }
             }
         }
@@ -333,9 +417,10 @@ impl Movies {
             return None;
         }
         log::info!("HD movies: playing {} from pair {found}", self.movies[movie].name);
-        state.repeats = 1;
         state.locked = Some((movie, found));
         state.pending = None;
+        state.held = None;
+        state.matched_at = self.conversions.load(Ordering::Relaxed);
         Some((movie, found))
     }
 
@@ -356,10 +441,15 @@ impl Movies {
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
+    /// whether a pair of frames has an HD picture.
+    fn has_picture(&self, movie: usize, pair: u32) -> bool {
+        self.movies[movie].hd.get(pair as usize).copied().unwrap_or(false)
+    }
+
     /// the HD picture of a pair of frames, read now if the reader has not
     /// read it yet, and those after it asked for.
     fn picture(self: &Arc<Self>, movie: usize, pair: u32) -> Option<Arc<Frame>> {
-        let has = |pair: u32| self.movies[movie].hd.get(pair as usize).copied().unwrap_or(false);
+        let has = |pair: u32| self.has_picture(movie, pair);
         if self.movies[movie].clip.is_some() {
             return has(pair).then(|| self.player.frame(self, movie, pair)).flatten();
         }
@@ -538,6 +628,116 @@ mod tests {
         // pictures larger than MAX_SCALE times the movie's
         let s = MAX_SCALE + 1;
         assert!(open(serde_json::json!([movie("M", 2)]), (400 * s, 240 * s)).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// a movie texture whose thumbnail is thumb: each 20x20 block one grey.
+    pub(super) fn texture_of(thumb: &[u8]) -> Arc<[[u8; 4]]> {
+        let columns = SHOWN.0 / BLOCK;
+        texture(|x, y| if x >= SHOWN.0 || y >= SHOWN.1 { 0 } else { thumb[y / BLOCK * columns + x / BLOCK] }).into()
+    }
+
+    /// a movie of a pair for each of shades, both eyes alike, in a folder of
+    /// its own: with an HD picture for every pair, as a clip of units that
+    /// each hold their own index (see video.rs's tests), or with none, when
+    /// what is matched is all that is looked at.
+    pub(super) fn movie_of(name: &str, shades: &[Vec<u8>], hd: bool) -> (PathBuf, Arc<Movies>) {
+        let dir = std::env::temp_dir().join(format!("zakuro-movie-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let thumbs: Vec<u8> = shades.iter().flat_map(|shade| [shade.clone(), shade.clone()]).flatten().collect();
+        std::fs::write(dir.join("M.thumbs"), thumbs).unwrap();
+        let index = serde_json::json!({"canvas": [512, 256], "picture": [400, 240], "movies": [{"name": "M", "frames": 2 * shades.len(), "hd": vec![hd; shades.len()]}]});
+        std::fs::write(dir.join("movies.json"), index.to_string()).unwrap();
+        if hd {
+            let pairs = shades.len() as u64;
+            std::fs::write(dir.join("M.h264"), (0..pairs as u32).flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+            let words: Vec<u8> = (0..=pairs).flat_map(|i| (i * 4 << 1 | (i % 30 == 0 && i < pairs) as u64).to_le_bytes()).collect();
+            std::fs::write(dir.join("M.units"), words).unwrap();
+        }
+        (dir.clone(), Arc::new(Movies::open(&dir).unwrap()))
+    }
+
+    /// a picture unlike any other, a little noise in each block.
+    pub(super) fn shot(seed: u32) -> Vec<u8> {
+        (0..THUMB as u32).map(|i| (seed.wrapping_mul(2654435761).wrapping_add(i.wrapping_mul(40503)) >> 7) as u8 % 200 + 20).collect()
+    }
+
+    #[test]
+    fn a_long_still_does_not_lose_the_movie_at_the_next_cut() {
+        // a movie whose pairs 40 to 79 are one still picture, longer than the
+        // window looked in, then a cut, as Echoes' TitleLoop at 384 to 413
+        let shades: Vec<Vec<u8>> = (0..120).map(|pair| shot(if (40..80).contains(&pair) { 40 } else { pair })).collect();
+        let (dir, movies) = movie_of("still", &shades, false);
+        // the game converts a frame each pair; a frame that is the same bytes
+        // as the last is the same texture, as the texture cache hands it out
+        let mut last: Option<(usize, Arc<[[u8; 4]]>)> = None;
+        let mut lost_after_lock = Vec::new();
+        for pair in 0..shades.len() {
+            let texels = match &last {
+                Some((was, texels)) if shades[*was] == shades[pair] => texels.clone(),
+                _ => texture_of(&shades[pair]),
+            };
+            last = Some((pair, texels.clone()));
+            for _eye in 0..2 {
+                movies.converted();
+                movies.frame_for(&texels);
+            }
+            let locked = movies.state.lock().unwrap().locked;
+            // through the still any of its pairs is the right picture
+            if pair >= 2 && locked.is_none_or(|(_, at)| shades[at as usize] != shades[pair]) {
+                lost_after_lock.push((pair, locked));
+            }
+        }
+        assert!(lost_after_lock.is_empty(), "pairs not tracked once locked: {lost_after_lock:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_slow_fade_is_followed_by_the_clock_not_back_and_forth() {
+        // pairs 10 to 69 a slow fade, each a 0.2 step from the last, drawn
+        // with noise larger than the step, as the game's decode is not the
+        // importer's: the nearest pair wanders, the movie does not
+        let fade = |pair: usize| shot(7).iter().map(|&v| v.saturating_add((pair.clamp(10, 70) - 10) as u8 / 5)).collect::<Vec<u8>>();
+        let shades: Vec<Vec<u8>> = (0..100).map(|pair| if pair < 10 { shot(pair as u32 + 100) } else { fade(pair) }).collect();
+        let (dir, movies) = movie_of("fade", &shades, false);
+        let mut was = 0;
+        for (pair, shade) in shades.iter().enumerate() {
+            let noisy: Vec<u8> = shade.iter().enumerate().map(|(i, &v)| v.wrapping_add((((i * 31 + pair * 17) % 5) as u8).wrapping_sub(2))).collect();
+            let texels = texture_of(&noisy);
+            for _eye in 0..2 {
+                movies.converted();
+            }
+            movies.frame_for(&texels);
+            let Some((_, at)) = movies.state.lock().unwrap().locked else { continue };
+            assert!(at >= was, "pair {pair}: stepped back from {was} to {at}");
+            assert!((at as i64 - pair as i64).abs() <= 2, "pair {pair}: tracked at {at}");
+            was = at;
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_late_picture_is_drawn_as_the_last_one_of_its_movie() {
+        let shades: Vec<Vec<u8>> = (0..10).map(shot).collect();
+        let (dir, movies) = movie_of("hold", &shades, true);
+        let frame = |pair: u64| {
+            let picture = Picture { width: 1, height: 1, texels: vec![0; 4], levels: vec![Level { offset: 0, width: 1, height: 1 }] };
+            Some(Arc::new(Frame { id: pair, picture: Arc::new(picture), canvas: (1, 1) }))
+        };
+        let id = |frame: Option<Arc<Frame>>| frame.map(|frame| frame.id);
+        let mut state = State { locked: Some((0, 3)), ..State::default() };
+        // late with nothing drawn before: the game's own frame
+        assert_eq!(id(movies.drawn(&mut state, Some((0, 3)), None)), None);
+        assert_eq!(id(movies.drawn(&mut state, Some((0, 4)), frame(4))), Some(4));
+        // late: the last picture drawn, until its own comes
+        assert_eq!(id(movies.drawn(&mut state, Some((0, 5)), None)), Some(4));
+        assert_eq!(id(movies.drawn(&mut state, Some((0, 5)), frame(5))), Some(5));
+        assert_eq!(state.holds, 1);
+        // once the movie is no longer locked, nothing is held over
+        state.locked = None;
+        assert_eq!(id(movies.drawn(&mut state, Some((0, 6)), None)), None);
+        // nor is anything drawn for a texture that is no movie frame
+        assert_eq!(id(movies.drawn(&mut state, None, None)), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
