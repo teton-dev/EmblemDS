@@ -4,8 +4,9 @@
 
 [Download](https://github.com/teton-dev/EmblemDS/releases) · [The games](#the-games) · [Recall Fate](#recall-fate-awakening) · [HD textures](#hd-textures) · [HD cutscenes](#hd-cutscenes-experimental) · [Install](#install) · [Roadmap](#where-its-going) 
 
-[![](docs/screenshots/emblemds-battles.jpg "Battles in Awakening, Shadows of Valentia and Fates side by side, at 4× resolution with HD textures, on the AYN Thor")](docs/screenshots/emblemds-battles-60fps.mp4)  
-Awakening, Shadows of Valentia and Fates on the AYN Thor: 4× resolution, HD textures, 60 fps combat. Click for the 60 fps video.
+https://github.com/user-attachments/assets/b045de4c-f62b-4e3b-832f-ee1894b4b341
+
+Awakening, Shadows of Valentia and Fates on the AYN Thor: 4× resolution, HD textures, 60 fps combat.
 
 EmblemDS takes your own copies of the 3DS Fire Emblem games and turns their code into native ARM64 on your handheld. There is no 3DS processor being emulated while you play, so each game has room to run at up to 4× resolution and a steady 60 fps in cutscenes and attack animations, on both screens, the way a handheld with two displays should.
 
