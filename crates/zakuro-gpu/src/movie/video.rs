@@ -88,9 +88,10 @@ impl Clip {
             return Err(format!("{name}.units changed while it was read"));
         }
         let units: Vec<(u64, bool)> = index
-            .chunks_exact(8)
-            // chunks_exact(8) gives 8-byte chunks alone
-            .map(|word| u64::from_le_bytes(word.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| u64::from_le_bytes(*word))
             .map(|word| (word >> 1, word & 1 == 1))
             .collect();
         if units.windows(2).any(|pair| pair[1].0 < pair[0].0) || !units[0].1 {
