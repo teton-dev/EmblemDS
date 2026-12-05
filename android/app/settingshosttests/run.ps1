@@ -23,6 +23,7 @@ $sources += "$repo/android/app/tests/NativeLibraryCheck.java"
 $sources += "$repo/android/app/tests/ZipSourceCheck.java"
 $sources += "$repo/android/app/tests/SetupIdentityCheck.java"
 $sources += "$repo/android/app/tests/SaveLockProbeCheck.java"
+$sources += "$repo/android/app/tests/SetupJobCheck.java"
 & "$JavaHome/bin/javac$exe" --release 11 -classpath $jar -d $classes @sources "$PSScriptRoot/GameSettingsCheck.java" "$PSScriptRoot/SettingsBridgeCheck.java" "$PSScriptRoot/DriverPackageCheck.java"
 if ($LASTEXITCODE -ne 0) { throw 'Java compilation failed' }
 # class name, extra argument, failure text
@@ -38,7 +39,8 @@ $checks = @(
     @('NativeLibraryCheck', $null, 'Native library checks failed'),
     @('ZipSourceCheck', $null, 'ZIP import checks failed'),
     @('SetupIdentityCheck', $null, 'Setup identity checks failed'),
-    @('SaveLockProbeCheck', $null, 'Save lock probe checks failed')
+    @('SaveLockProbeCheck', $null, 'Save lock probe checks failed'),
+    @('SetupJobCheck', $null, 'Setup job checks failed')
 )
 foreach ($c in $checks) {
     & "$JavaHome/bin/java$exe" -cp $cp "io.github.zakuro.android.$($c[0])" @(if ($c[1]) { $c[1] })

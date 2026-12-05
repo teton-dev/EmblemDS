@@ -39,6 +39,52 @@ final class ExaltSetup {
 
     private ExaltSetup() { }
 
+    static final String BUSY = "Another setup or rebuild is running. Wait for it to finish, then try again.";
+
+    /**
+     * The one setup or rebuild this process runs at a time, in work folders of its own: files/setup/job-*, and for a
+     * game file going to a microSD card, its .setup/job-*. begin refuses a second job, so whatever is in those folders
+     * when one begins is left from a job the app was closed in, and goes. Only the app's main process sets games up.
+     * Apart from ExaltSetup (no native library) so the host's tests can check it.
+     */
+    static final class Workspace {
+        private static boolean running; // guarded by Workspace.class
+        /** the job's folder in the app's files */
+        final File dir;
+        private File cardDir;
+
+        private Workspace(File dir) { this.dir = dir; }
+
+        static Workspace begin(File root) throws IOException {
+            synchronized (Workspace.class) {
+                if (running) throw new IOException(BUSY);
+                running = true;
+            }
+            try { return new Workspace(fresh(root)); }
+            catch (IOException | RuntimeException e) { synchronized (Workspace.class) { running = false; } throw e; }
+        }
+
+        /** The job's folder under root on the microSD card, made once. */
+        File onCard(File root) throws IOException {
+            if (cardDir == null) cardDir = fresh(root);
+            return cardDir;
+        }
+
+        private static File fresh(File root) throws IOException {
+            GameImport.mkdir(root);
+            File[] left = root.listFiles();
+            if (left != null) for (File f : left) GameImport.remove(f);
+            return Files.createTempDirectory(root.toPath(), "job-").toFile();
+        }
+
+        /** Deletes the job's folders; another job can begin. */
+        void end() {
+            GameImport.remove(dir);
+            if (cardDir != null) GameImport.remove(cardDir);
+            synchronized (Workspace.class) { running = false; }
+        }
+    }
+
     static String displayName(Context c, Uri uri) {
         try (Cursor cursor = c.getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) return cursor.getString(0);
@@ -150,9 +196,8 @@ final class ExaltSetup {
      * game, its DLC, saves and settings. Blocking: a worker thread.
      */
     static void rebuild(Context c, String id, Ui ui) throws Exception {
-        File setup = new File(c.getFilesDir(), "setup");
-        GameImport.remove(setup);
-        GameImport.mkdir(setup);
+        Workspace job = Workspace.begin(new File(c.getFilesDir(), "setup"));
+        File setup = job.dir;
         try {
             File version = GameImport.active(c, id);
             File rom = new File(version, "game/game.3ds"), dlc = new File(version, "dlc/dlc.cia");
@@ -178,7 +223,7 @@ final class ExaltSetup {
             GameImport.installBuilt(c, id, EmblemGames.entry(id).name, romFile, new File(setup, "work/title.so"), dlcFile, card);
             finish(c, id);
         } finally {
-            GameImport.remove(setup);
+            job.end();
         }
     }
 
@@ -199,25 +244,23 @@ final class ExaltSetup {
      * ID of the game being set up again (the file must be that game), or null to take whichever game the file is.
      */
     static String run(Context c, Uri rom, Uri dlc, boolean naga, boolean toCard, String expected, Ui ui) throws Exception {
-        File setup = new File(c.getFilesDir(), "setup");
-        GameImport.remove(setup);
-        GameImport.mkdir(setup);
         File cardGames = toCard ? GameStorage.card(c) : null;
         if (toCard && cardGames == null) throw new IOException(GameStorage.NO_CARD);
+        Workspace job = Workspace.begin(new File(c.getFilesDir(), "setup"));
+        File setup = job.dir;
         // the game file's copy, beside where it goes on the card (the card's own volume), or in setup
-        File cardSetup = cardGames == null ? null : new File(cardGames, ".setup");
+        File cardSetup = null;
         String id = null;
         boolean installed = false;
         try {
             long files = Math.max(0, size(c, rom)) + (dlc == null ? 0 : Math.max(0, size(c, dlc)));
             long free = new StatFs(c.getFilesDir().getAbsolutePath()).getAvailableBytes();
-            long need = (cardSetup == null ? files : 0) + WORK_BYTES;
+            long need = (cardGames == null ? files : 0) + WORK_BYTES;
             if (free < need) throw new IOException(String.format(Locale.ROOT, "Setup needs about %.1f GB free; this device has %.1f GB.", need / 1e9, free / 1e9));
-            if (cardSetup != null) {
+            if (cardGames != null) {
                 long cardFree = GameStorage.cardFree(c), cardNeed = files + GameImport.margin(files);
                 if (cardFree < cardNeed) throw new IOException(String.format(Locale.ROOT, "The game needs about %.1f GB free on the microSD card; it has %.1f GB.", cardNeed / 1e9, cardFree / 1e9));
-                GameImport.remove(cardSetup);
-                GameImport.mkdir(cardSetup);
+                cardSetup = job.onCard(new File(cardGames, ".setup"));
             }
             File from = cardSetup != null ? cardSetup : setup;
             File romFile = new File(from, "game.3ds"), dlcFile = dlc == null ? null : new File(from, "dlc.cia");
@@ -271,8 +314,7 @@ final class ExaltSetup {
             EmblemGames.setCurrent(c, id);
             return id;
         } finally {
-            GameImport.remove(setup);
-            if (cardSetup != null) GameImport.remove(cardSetup);
+            job.end();
             // a first setup that failed after its game file went to the card: that copy goes too
             if (!installed && id != null && cardGames != null && !EmblemGames.installed(c).contains(id)) GameImport.remove(new File(cardGames, id));
         }
