@@ -275,12 +275,123 @@ final class Exalt {
             List<Copy> copies = new ArrayList<>();
             collect(source, movies, stage, copies, 0);
             done = copyAll(source, copies, stage, progress);
+            // the copy is what gets installed, so it is what is checked
+            checkMovies(stage);
             synchronized (GameImport.POINTER_LOCK) {
                 GameImport.remove(target);
                 Files.move(stage.toPath(), target.toPath());
             }
         } finally { GameImport.remove(stage); }
         return "HD movies imported (" + done[1] + " files). They play from the next start of the game.";
+    }
+
+    // ---- HD movies' index, as zakuro_gpu::movie reads it: refused at import unless the player can use all of it safely ----
+
+    /** movies.json's largest size, and all movies' thumbnails together, which the player holds in memory (Fates' are 30 MB). */
+    static final long MOVIE_INDEX_BYTES = 16 << 20, MOVIE_THUMBS_BYTES = 128 << 20;
+    /** A frame's thumbnail (20x12 luma, movie.rs THUMB) and a clip's index word (video.rs), in bytes. */
+    static final int MOVIE_THUMB = 240, MOVIE_UNIT = 8;
+    static final int MAX_MOVIES = 256, MAX_MOVIE_SCALE = 8;
+    private static final java.util.regex.Pattern MOVIE_NAME = java.util.regex.Pattern.compile("[A-Za-z0-9_-]{1,64}");
+
+    /** A movie as movies.json lists it. */
+    static final class MovieEntry {
+        final String name; final long frames; final int hdPairs;
+        MovieEntry(String name, long frames, int hdPairs) { this.name = name; this.frames = frames; this.hdPairs = hdPairs; }
+    }
+
+    /** Refuses the HD movie folder dir unless its movies.json, and the files it names, are what the player can use. */
+    static void checkMovies(File dir) throws IOException {
+        File index = new File(dir, "movies.json");
+        if (!index.isFile()) throw badMovies("movies.json is missing");
+        if (index.length() > MOVIE_INDEX_BYTES) throw badMovies("movies.json is larger than " + (MOVIE_INDEX_BYTES >> 20) + " MB");
+        int[] canvas, picture; List<MovieEntry> movies = new ArrayList<>();
+        try {
+            org.json.JSONObject json = new org.json.JSONObject(new String(Files.readAllBytes(index.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+            canvas = moviePair(json.get("canvas"), "canvas"); picture = moviePair(json.get("picture"), "picture");
+            org.json.JSONArray list = json.getJSONArray("movies");
+            if (list.length() > MAX_MOVIES) throw badMovies("movies.json lists more than " + MAX_MOVIES + " movies");
+            for (int i = 0; i < list.length(); i++) {
+                org.json.JSONObject movie = list.getJSONObject(i);
+                Object name = movie.get("name"), hd = movie.get("hd");
+                // org.json would turn "4" or 4.5 into a number and "true" into a boolean; the player's serde does not
+                if (!(name instanceof String)) throw badMovies("a movie's name is not text");
+                if (!(hd instanceof org.json.JSONArray)) throw badMovies(name + "'s hd is not a list");
+                org.json.JSONArray pairs = (org.json.JSONArray) hd;
+                for (int j = 0; j < pairs.length(); j++) if (!(pairs.get(j) instanceof Boolean)) throw badMovies(name + "'s hd holds something other than true or false");
+                movies.add(new MovieEntry((String) name, movieNumber(movie.get("frames"), name + "'s frames"), pairs.length()));
+            }
+        } catch (org.json.JSONException e) { throw badMovies("movies.json is not readable (" + e.getMessage() + ")"); }
+        checkMovies(dir, canvas, picture, movies);
+    }
+
+    /**
+     * The rules zakuro_gpu::movie relies on: a picture of 400x240 times scale (1 to MAX_MOVIE_SCALE) in a canvas of 512x256
+     * times it; 1 to MAX_MOVIES movies with distinct plain names (MOVIE_NAME, not reserved on Windows), at least a frame
+     * each and MOVIE_THUMBS_BYTES of thumbnails in all; each name.thumbs exactly frames * MOVIE_THUMB bytes; hd no longer than the movie's pairs of frames; and a clip, if there is one, both
+     * name.h264 and name.units, its units in order from a key frame and ending at the video's length.
+     */
+    static void checkMovies(File dir, int[] canvas, int[] picture, List<MovieEntry> movies) throws IOException {
+        int scale = picture[0] / 400;
+        if (scale < 1 || scale > MAX_MOVIE_SCALE || picture[0] != 400 * scale || picture[1] != 240 * scale
+                || canvas[0] != 512 * scale || canvas[1] != 256 * scale)
+            throw badMovies("pictures of " + picture[0] + "x" + picture[1] + " in " + canvas[0] + "x" + canvas[1] + " are not a frame's size times 1 to " + MAX_MOVIE_SCALE);
+        if (movies.isEmpty()) throw badMovies("movies.json lists no movies");
+        if (movies.size() > MAX_MOVIES) throw badMovies("movies.json lists more than " + MAX_MOVIES + " movies");
+        long frames = 0;
+        for (MovieEntry movie : movies) {
+            if (movie.frames < 1) throw badMovies(movie.name + " has " + movie.frames + " frames");
+            frames += movie.frames;
+            // checked as declared, before any file is looked at; each count is at most MOVIE_THUMBS_BYTES, so the sum can't wrap
+            if (frames > MOVIE_THUMBS_BYTES / MOVIE_THUMB) throw badMovies("the movies have more than " + MOVIE_THUMBS_BYTES / MOVIE_THUMB + " frames in all");
+        }
+        Set<String> names = new HashSet<>();
+        for (MovieEntry movie : movies) {
+            if (!MOVIE_NAME.matcher(movie.name).matches() || ImportPlan.windowsReserved(movie.name))
+                throw badMovies("a movie is named \"" + movie.name + "\"; names are 1 to 64 letters, digits, _ and -");
+            if (!names.add(movie.name.toLowerCase(Locale.ROOT))) throw badMovies(movie.name + " is listed twice");
+            File thumbs = new File(dir, movie.name + ".thumbs");
+            if (!thumbs.isFile() || thumbs.length() != movie.frames * MOVIE_THUMB)
+                throw badMovies(movie.name + ".thumbs is missing or not " + movie.frames * MOVIE_THUMB + " bytes");
+            long pairs = (movie.frames + 1) / 2;
+            if (movie.hdPairs > pairs) throw badMovies(movie.name + "'s hd lists more than its " + pairs + " pairs of frames");
+            File video = new File(dir, movie.name + ".h264"), units = new File(dir, movie.name + ".units");
+            if (video.exists() || units.exists()) checkClip(movie.name, video, units, pairs);
+        }
+    }
+
+    private static void checkClip(String name, File video, File units, long pairs) throws IOException {
+        if (!video.isFile() || !units.isFile()) throw badMovies(name + " needs both its .h264 and its .units, or neither");
+        long words = units.length() / MOVIE_UNIT;
+        if (units.length() % MOVIE_UNIT != 0 || words < 2 || words > pairs + 1)
+            throw badMovies(name + ".units is " + units.length() + " bytes, not 2 to " + (pairs + 1) + " words of " + MOVIE_UNIT);
+        java.nio.ByteBuffer index = java.nio.ByteBuffer.wrap(Files.readAllBytes(units.toPath())).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        long previous = 0;
+        for (int i = 0; i < words; i++) {
+            long word = index.getLong(), start = word >>> 1;
+            if (i == 0 && (word & 1) == 0) throw badMovies(name + ".units doesn't start on a key frame");
+            if (start < previous) throw badMovies(name + ".units is out of order");
+            previous = start;
+        }
+        // the last word is where the video ends: every unit then lies inside the file, as the player reads it
+        if (previous != video.length()) throw badMovies(name + ".units ends at " + previous + ", not at the video's " + video.length() + " bytes");
+    }
+
+    private static int[] moviePair(Object value, String what) throws IOException {
+        if (!(value instanceof org.json.JSONArray) || ((org.json.JSONArray) value).length() != 2) throw badMovies(what + " is not two numbers");
+        org.json.JSONArray pair = (org.json.JSONArray) value;
+        long width = movieNumber(pair.opt(0), what), height = movieNumber(pair.opt(1), what);
+        if (width > 1 << 16 || height > 1 << 16) throw badMovies(what + " is too large");
+        return new int[]{(int) width, (int) height};
+    }
+
+    private static long movieNumber(Object value, String what) throws IOException {
+        if (!(value instanceof Integer || value instanceof Long) || ((Number) value).longValue() < 0) throw badMovies(what + " is not a whole number");
+        return ((Number) value).longValue();
+    }
+
+    private static IOException badMovies(String why) {
+        return new IOException("These HD movies can't be used: " + why + ". Make them again with the HD movie importer.");
     }
 
     private static boolean hasPng(ImportPlan.Source s, ImportPlan.Entry at, int depth) throws IOException {
