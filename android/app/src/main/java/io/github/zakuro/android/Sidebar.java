@@ -931,9 +931,22 @@ final class Sidebar {
         AlertDialog d = new AlertDialog.Builder(ui(), game.palette().dialogTheme()).setTitle("Remove texture pack")
                 .setMessage("Remove every imported HD picture? Import the pack again to get them back.")
                 .setPositiveButton("Remove", (x, w) -> {
-                    try { GameImport.removeTextures(game, id); s.textures = false; save(); modsChanged = true; toast("Texture pack removed."); }
-                    catch (Exception e) { toast("Could not remove the pack: " + e.getMessage()); }
-                    refreshMods(); refreshApply();
+                    if (busy) { toast("An import is running."); return; }
+                    busy = true;
+                    importStatus("Removing the texture pack…");
+                    // thousands of pictures, maybe on a microSD card: deleting them takes long enough to freeze the screen
+                    new Thread(() -> {
+                        String failed = null;
+                        try { GameImport.removeTextures(game, id); }
+                        catch (Exception e) { failed = "Could not remove the pack: " + e.getMessage(); }
+                        String problem = failed;
+                        game.runOnUiThread(() -> {
+                            busy = false;
+                            if (problem == null) { s.textures = false; save(); modsChanged = true; toast("Texture pack removed."); }
+                            else toast(problem);
+                            if (open) { refreshMods(); refreshApply(); }
+                        });
+                    }, "exalt-remove-pack").start();
                 })
                 .setNegativeButton("Cancel", null).create();
         show(d); game.palette().dialog(d, false);
