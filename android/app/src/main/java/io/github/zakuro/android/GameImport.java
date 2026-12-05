@@ -22,6 +22,11 @@ final class GameImport {
     static final String NO_SPACE = "Ran out of free space while copying. No game files were changed.";
     /** Free space that must remain after an import or replacement: the larger of 256 MiB and 5% of what is copied. */
     static long margin(long bytes) { return Math.max(256L << 20, bytes / 20); }
+    /** Whether bytes, and extra bytes needed beside them (a backup), fit in available while leaving margin(bytes) free. */
+    static boolean fits(long available, long bytes, long extra) {
+        long budget = Math.max(0, available - margin(bytes));
+        return bytes >= 0 && extra >= 0 && extra <= budget && bytes <= budget - extra;
+    }
     /** Android reports a full disk as "write failed: ENOSPC (No space left on device)", sometimes wrapped. */
     static boolean outOfSpace(Throwable error) {
         for (int depth = 0; error != null && depth < 8; depth++, error = error.getCause()) {
@@ -185,12 +190,19 @@ final class GameImport {
             if (name.isEmpty()) name = GameMetadata.choose(plan.rom.name, folderName(context.getContentResolver(), tree), plan.titleId);
             GameMetadata.store(stage, name);
             boolean[] kept = {false};
-            try { activate(context, imports, stage, plan.titleId, kept); } finally { keepStage = kept[0]; }
+            try (SaveArchive.Guard saves = SaveArchive.lock(context.getFilesDir(), plan.titleId)) {
+                SaveArchive.recover(context.getFilesDir(), plan.titleId);
+                activate(context, imports, stage, plan.titleId, kept);
+            } finally { keepStage = kept[0]; }
             return plan.titleId;
         } finally { if (!keepStage) remove(stage); }
     }
 
-    /** Links the version's saves and makes it the title's active version; kept[0] is set once the stage must stay. */
+    /**
+     * Links the version's saves and makes it the title's active version; kept[0] is set once the stage must stay. The
+     * caller holds the save lock and has run SaveArchive.recover: an empty saves folder made here would otherwise hide
+     * saves a restore that was cut short left in user.previous.
+     */
     private static void activate(android.content.Context context, File imports, File stage, String titleId, boolean[] kept) throws Exception {
         File data = new File(stage, "data"); mkdir(data);
         File user = new File(context.getFilesDir(), "savedata/" + titleId + "/user"); mkdir(user);
@@ -231,12 +243,25 @@ final class GameImport {
     static void installBuilt(android.content.Context context, String titleId, String name, File rom, File code, File dlc, File card) throws Exception {
         validId(titleId);
         try (SeekableByteChannel channel = Files.newByteChannel(code.toPath())) { NativeLibrary.inspect(channel).requireCompatible(); }
+        // The save lock for the whole setup: a game still running (it holds the lock) stops setup before anything moves.
+        try (SaveArchive.Guard saves = SaveArchive.lock(context.getFilesDir(), titleId)) {
+            recover(context, titleId);
+            installBuiltLocked(context, titleId, name, rom, code, dlc, card);
+        }
+    }
+
+    private static void installBuiltLocked(android.content.Context context, String titleId, String name, File rom, File code, File dlc, File card) throws Exception {
         File imports = new File(context.getFilesDir(), "imports");
         File stage = new File(imports, UUID.randomUUID().toString());
-        mkdir(imports); Files.createDirectory(stage.toPath());
-        boolean[] kept = {false};
+        // the version this replaces (by its pointer: one whose files a stopped move left half-switched still counts)
         File previous = null;
-        List<String> moved = new ArrayList<>();
+        try { previous = pointed(context, titleId); } catch (IOException none) { }
+        if (previous != null && !previous.isDirectory()) previous = null;
+        mkdir(imports);
+        // recorded before anything is written, so a setup the app is closed in is finished or undone (settleSetup)
+        writeSetupRecord(imports, titleId, previous == null ? "" : previous.getName(), stage.getName());
+        Files.createDirectory(stage.toPath());
+        boolean[] kept = {false};
         try {
             mkdir(new File(stage, "code"));
             if (card == null) {
@@ -254,28 +279,100 @@ final class GameImport {
             if (dlc != null && card == null) { mkdir(new File(stage, "dlc")); Files.move(dlc.toPath(), new File(stage, "dlc/dlc.cia").toPath()); }
             GameMetadata.store(stage, name);
             // a set-up game being set up again: what its data folder holds (save states, texture pack, mods) comes
-            // along, its old copy goes; the saves themselves are elsewhere (data/user links to them)
-            try { previous = active(context, titleId); } catch (IOException none) { }
-            File[] old = previous == null ? null : new File(previous, "data").listFiles();
-            if (old != null) {
-                mkdir(new File(stage, "data"));
-                for (File f : old) {
-                    if (f.getName().equals("user")) continue;
-                    Files.move(f.toPath(), new File(stage, "data/" + f.getName()).toPath());
-                    moved.add(f.getName());
-                }
-            }
+            // along; the saves themselves are elsewhere (data/user links to them)
+            if (previous != null) moveData(previous, stage);
             activate(context, imports, stage, titleId, kept);
-            if (previous != null && !previous.equals(stage)) remove(previous);
-            // set up again without its DLC: the card's copy of the old one goes (on internal storage it went with the old version)
-            if (card != null && dlc == null) remove(new File(card, "dlc"));
-        } finally {
+        } catch (Exception failure) {
+            // not activated: the old version gets back what it had and the new one goes. When activation was attempted
+            // (kept) its outcome is unknown, so the record stays and the next recover settles it by the pointer.
             if (!kept[0]) {
-                // not activated: the old version keeps what it had
-                for (String entry : moved) try { Files.move(new File(stage, "data/" + entry).toPath(), new File(previous, "data/" + entry).toPath()); } catch (IOException ignored) { }
-                remove(stage);
+                try { settleSetup(imports, titleId, previous == null ? null : previous.getName()); }
+                catch (IOException rollback) { failure.addSuppressed(rollback); }
             }
+            throw failure;
         }
+        settleSetup(imports, titleId, stage.getName()); // activated: the old version goes, then the record
+        // set up again without its DLC: the card's copy of the old one goes (on internal storage it went with the old version)
+        if (card != null && dlc == null) remove(new File(card, "dlc"));
+    }
+
+    /** Where a setup in progress is recorded: "<replaced version>\n<new version>\n" (the first empty for a first setup). */
+    private static File setupRecord(File imports, String id) { return new File(imports, id + ".setup"); }
+
+    static void writeSetupRecord(File imports, String id, String from, String to) throws IOException {
+        File record = setupRecord(imports, id), temp = new File(imports, id + ".setup.new");
+        try (FileOutputStream out = new FileOutputStream(temp)) {
+            out.write((from + "\n" + to + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.getFD().sync();
+        }
+        Files.move(temp.toPath(), record.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    /**
+     * Finishes or undoes a setup the record names, by which version is active now (null: none): the new one active,
+     * the old one's data that hasn't moved yet follows and the old one goes; the old one (or none, for a first setup)
+     * active, the new one's data goes back and the new one goes. Neither: a later import replaced both, and nothing is
+     * touched. The record goes last, so a failure (or the app closing) leaves it for the next try.
+     */
+    static void settleSetup(File imports, String id, String active) throws IOException {
+        File record = setupRecord(imports, id);
+        if (!record.isFile()) return;
+        String[] names = new String(Files.readAllBytes(record.toPath()), java.nio.charset.StandardCharsets.UTF_8).split("\n", -1);
+        if (names.length != 3 || !names[2].isEmpty() || !names[1].matches("[0-9a-f-]{36}") || !(names[0].isEmpty() || names[0].matches("[0-9a-f-]{36}")))
+            throw new IOException("The record of an interrupted setup of " + id + " is damaged: " + record);
+        File from = names[0].isEmpty() ? null : child(imports, names[0]), to = child(imports, names[1]);
+        if (names[1].equals(active)) {
+            if (from != null && from.exists()) { moveData(from, to); remove(from); }
+        } else if (from == null || names[0].equals(active)) {
+            if (from != null && to.exists()) moveData(to, from);
+            remove(to);
+        }
+        Files.delete(record.toPath());
+    }
+
+    /**
+     * Moves a version's data folder (save states, mods, texture pack: renames, so a link to a card moves as a link) to
+     * another version, except user (each version links the saves). Refuses to replace anything the other already has.
+     */
+    static void moveData(File from, File to) throws IOException {
+        File source = new File(from, "data");
+        if (!source.isDirectory()) return;
+        File[] entries = source.listFiles();
+        if (entries == null) throw new IOException("Can't read " + source);
+        for (File f : entries)
+            if (!f.getName().equals("user") && Files.exists(new File(to, "data/" + f.getName()).toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                throw new IOException("Both versions of the game have data/" + f.getName() + "; nothing was moved.");
+        if (entries.length > 0) mkdir(new File(to, "data"));
+        for (File f : entries) if (!f.getName().equals("user")) Files.move(f.toPath(), new File(to, "data/" + f.getName()).toPath());
+    }
+
+    /**
+     * Puts right a setup or a move to or from a microSD card that the app was closed in the middle of. The caller holds
+     * the game's save lock (SaveArchive.lock), which the game's process holds while it runs, so this never acts on a
+     * game that is running or being set up. The in-game saves are recovered here too, before anything can create an
+     * empty saves folder over a restore that was cut short.
+     */
+    /**
+     * Before a game starts, off the UI thread: recover, under the save lock. When the game's own process still holds
+     * the lock (it is running, and the launch brings it back) there is nothing to put right, and this does nothing.
+     */
+    static void recoverBeforeLaunch(android.content.Context context, String id) {
+        try (SaveArchive.Guard saves = SaveArchive.lock(context.getFilesDir(), id)) { recover(context, id); }
+        catch (IOException e) {
+            // the launch that follows reports what is still missing, in the player's terms
+            if (!SaveArchive.IN_USE.equals(e.getMessage())) android.util.Log.w("Zakuro", "Recovering " + id + " before its launch", e);
+        }
+    }
+
+    static void recover(android.content.Context context, String id) throws IOException {
+        validId(id);
+        synchronized (POINTER_LOCK) {
+            String active = null;
+            try { active = pointed(context, id).getName(); } catch (IOException none) { }
+            settleSetup(new File(context.getFilesDir(), "imports"), id, active);
+        }
+        GameStorage.recover(context, id);
+        SaveArchive.recover(context.getFilesDir(), id);
     }
     /** Puts file into folder as name (both on the same card), unless it is that file already; gives the folder. */
     private static File onCard(File file, File folder, String name) throws Exception {
@@ -294,8 +391,7 @@ final class GameImport {
         File parent = card != null ? new File(card, "imports") : new File(context.getFilesDir(), "component-imports");
         File stage = new File(parent, UUID.randomUUID().toString()); plan.checkDestination(stage);
         long available = new StatFs((card != null ? card : context.getFilesDir()).getAbsolutePath()).getAvailableBytes();
-        long budget = Math.max(0, available - margin(plan.bytes));
-        if (backupBytes < 0 || backupBytes > budget || plan.bytes > budget - backupBytes) throw new IOException("Not enough free space for the replacement and backup. No files were copied.");
+        if (!fits(available, plan.bytes, backupBytes)) throw new IOException("Not enough free space for the replacement and backup. No files were copied.");
         mkdir(parent); Files.createDirectory(stage.toPath()); return stage;
     }
     private static void validId(String id) throws IOException {

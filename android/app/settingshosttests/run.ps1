@@ -16,10 +16,15 @@ $sources += "$PSScriptRoot/FrontendReferenceCheck.java"
 $sources += "$PSScriptRoot/IisuConfigCheck.java"
 $sources += "$PSScriptRoot/DebugSettingsCheck.java"
 $sources += "$repo/android/app/tests/NativeFixture.java"
+$sources += "$repo/android/app/tests/SetupRecoveryCheck.java"
 $sources += "$repo/android/app/tests/GameImportCheck.java"
 $sources += "$repo/android/app/tests/ImportPlanCheck.java"
 $sources += "$repo/android/app/tests/NativeLibraryCheck.java"
 $sources += "$repo/android/app/tests/ZipSourceCheck.java"
+$sources += "$repo/android/app/tests/SetupIdentityCheck.java"
+$sources += "$repo/android/app/tests/SaveLockProbeCheck.java"
+$sources += "$repo/android/app/tests/SetupJobCheck.java"
+$sources += "$repo/android/app/tests/SecondDisplayRetryCheck.java"
 & "$JavaHome/bin/javac$exe" --release 11 -classpath $jar -d $classes @sources "$PSScriptRoot/GameSettingsCheck.java" "$PSScriptRoot/SettingsBridgeCheck.java" "$PSScriptRoot/DriverPackageCheck.java"
 if ($LASTEXITCODE -ne 0) { throw 'Java compilation failed' }
 # class name, extra argument, failure text
@@ -29,10 +34,15 @@ $checks = @(
     @('DriverPackageCheck', $null, 'Driver package checks failed'),
     @('FrontendReferenceCheck', $null, 'Frontend reference checks failed'),
     @('DebugSettingsCheck', $null, 'Debug settings checks failed'),
+    @('SetupRecoveryCheck', $null, 'Setup recovery checks failed'),
     @('GameImportCheck', $null, 'Game import checks failed'),
     @('ImportPlanCheck', $null, 'Import plan checks failed'),
     @('NativeLibraryCheck', $null, 'Native library checks failed'),
-    @('ZipSourceCheck', $null, 'ZIP import checks failed')
+    @('ZipSourceCheck', $null, 'ZIP import checks failed'),
+    @('SetupIdentityCheck', $null, 'Setup identity checks failed'),
+    @('SaveLockProbeCheck', $null, 'Save lock probe checks failed'),
+    @('SetupJobCheck', $null, 'Setup job checks failed'),
+    @('SecondDisplayRetryCheck', $null, 'Second display retry checks failed')
 )
 foreach ($c in $checks) {
     & "$JavaHome/bin/java$exe" -cp $cp "io.github.zakuro.android.$($c[0])" @(if ($c[1]) { $c[1] })

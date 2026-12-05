@@ -38,6 +38,12 @@ final class GameStorage {
     private static final String COPYING = ".emblem-copying";
     /** The internal part's name while a move switches it over; resolved when found (see recover). */
     private static final String SWITCHING = ".emblem-switching";
+    /**
+     * In the game's version folder from when every copy is complete until the old copies are gone: "card" or "internal"
+     * (where the parts go), then the game's folder on the card. Found by recover, it finishes the move rather than
+     * undoing it, so a move the app was closed in never leaves some parts on the card and others not.
+     */
+    static final String MOVING_RECORD = "storage-move";
 
     static final String NO_CARD = "No microSD card is in this device.";
     static final String CARD_OUT = "This game's files are on a microSD card that isn't in the device. Put the card back in, then try again.";
@@ -145,8 +151,15 @@ final class GameStorage {
      * Blocking: a worker thread.
      */
     static void move(Context c, String id, boolean toCard, Progress progress) throws Exception {
+        // the save lock: the game's process holds it while it runs, so a game that hasn't ended yet stops the move here
+        try (SaveArchive.Guard saves = SaveArchive.lock(c.getFilesDir(), id)) { moveLocked(c, id, toCard, progress); }
+    }
+
+    private static void moveLocked(Context c, String id, boolean toCard, Progress progress) throws Exception {
         synchronized (MOVING) {
             stop = false;
+            // before the game's files are checked: a move cut short may have left its game file switched out
+            recover(c, id);
             File version = GameImport.active(c, id);
             List<Part> parts = parts(c, id, version);
             File folder;
@@ -162,8 +175,7 @@ final class GameStorage {
                 if (!folder.isDirectory()) throw new IOException(CARD_OUT);
                 free = internalFree(c);
             }
-            synchronized (GameImport.POINTER_LOCK) { recover(parts, folder); }
-            moveParts(parts, folder, toCard, free, progress);
+            moveParts(parts, folder, toCard, free, progress, new File(version, MOVING_RECORD));
         }
     }
 
@@ -171,7 +183,7 @@ final class GameStorage {
      * The move itself (move), given the game's parts, its folder on the card and the free space where they go. On the
      * card each part is linked from where it was on internal storage.
      */
-    static void moveParts(List<Part> parts, File folder, boolean toCard, long free, Progress progress) throws IOException {
+    static void moveParts(List<Part> parts, File folder, boolean toCard, long free, Progress progress, File record) throws IOException {
         if (toCard) for (Part p : parts) if (p.grows && !isLink(p.internal)) GameImport.mkdir(p.internal);
         GameImport.mkdir(folder);
         List<Part> moving = new ArrayList<>();
@@ -190,7 +202,7 @@ final class GameStorage {
         boolean copied = false;
         try {
             for (Part p : moving) {
-                File copy = toCard ? new File(folder, p.name + COPYING) : new File(p.internal.getParentFile(), p.internal.getName() + COPYING);
+                File copy = copy(p, folder, toCard);
                 GameImport.remove(copy);
                 copies.add(copy);
                 copyTree(p.internal, copy, done, total, progress);
@@ -200,47 +212,108 @@ final class GameStorage {
             if (!copied) for (File copy : copies) GameImport.remove(copy);
         }
 
-        // 2. switch each part over: from here the copies are complete, so a crash is put right by recover
-        synchronized (GameImport.POINTER_LOCK) {
-            for (int i = 0; i < moving.size(); i++) {
-                Part p = moving.get(i);
-                File copy = copies.get(i), old = switching(p);
-                rename(p.internal, old);
-                if (toCard) {
-                    File part = new File(folder, p.name);
-                    GameImport.remove(part); // one a failed move left
-                    rename(copy, part);
-                    Files.createSymbolicLink(p.internal.toPath(), part.getAbsoluteFile().toPath());
-                } else {
-                    rename(copy, p.internal);
-                }
-            }
-        }
+        // 2. switch each part over: from here the copies are complete, and recover finishes the move from the record
+        writeRecord(record, toCard, folder);
+        synchronized (GameImport.POINTER_LOCK) { finish(parts, folder, toCard, record); }
+    }
 
-        // 3. the old copies go
-        for (Part p : moving) {
+    private static void writeRecord(File record, boolean toCard, File folder) throws IOException {
+        File temp = new File(record.getPath() + ".new");
+        try (FileOutputStream out = new FileOutputStream(temp)) {
+            out.write(((toCard ? "card" : "internal") + "\n" + folder.getAbsolutePath() + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            out.getFD().sync();
+        }
+        rename(temp, record);
+    }
+
+    /**
+     * Switches every part whose copy is complete over to it, then deletes the old copies and the record. Each step
+     * checks what is there first, so it can run again on what an earlier, interrupted run left.
+     */
+    private static void finish(List<Part> parts, File folder, boolean toCard, File record) throws IOException {
+        for (Part p : parts) switchOver(p, folder, toCard);
+        // nothing old goes until every part is in its new place and whole
+        for (Part p : parts) {
+            if (!exists(switching(p))) continue;
+            if (toCard ? !(isLink(p.internal) && p.internal.isDirectory()) : !(p.internal.isDirectory() && !isLink(p.internal)))
+                throw new IOException("Moving the game's " + p.name + " didn't finish (" + p.internal + "). Nothing old was deleted.");
+        }
+        for (Part p : parts) {
             File old = switching(p);
+            if (!exists(old)) continue;
             File was = target(old);
             if (was != null) GameImport.remove(was);
             GameImport.remove(old);
         }
+        Files.deleteIfExists(record.toPath());
         String[] left = folder.list();
         if (!toCard && left != null && left.length == 0) folder.delete();
     }
 
+    private static void switchOver(Part p, File folder, boolean toCard) throws IOException {
+        File old = switching(p), copy = copy(p, folder, toCard);
+        boolean copied = exists(copy);
+        if (!exists(old)) {
+            if (!copied) return; // not moved by this move, or switched over already
+            rename(p.internal, old);
+        }
+        if (toCard) {
+            File part = new File(folder, p.name);
+            if (copied) {
+                GameImport.remove(part); // one a failed move left
+                rename(copy, part);
+            }
+            if (!part.isDirectory()) throw new IOException("The game's " + p.name + " is missing from the microSD card (" + part + "). Nothing old was deleted.");
+            if (!exists(p.internal)) Files.createSymbolicLink(p.internal.toPath(), part.getAbsoluteFile().toPath());
+        } else if (copied) {
+            rename(copy, p.internal);
+        }
+    }
+
+    private static File copy(Part p, File folder, boolean toCard) {
+        return toCard ? new File(folder, p.name + COPYING) : new File(p.internal.getParentFile(), p.internal.getName() + COPYING);
+    }
+
+    private static boolean exists(File f) { return Files.exists(f.toPath(), LinkOption.NOFOLLOW_LINKS); }
+
     private static File switching(Part p) { return new File(p.internal.getParentFile(), p.internal.getName() + SWITCHING); }
 
     /**
-     * Puts right what a move that stopped part way left (the app was closed or the device switched off): copies that
-     * were never switched in are deleted; a part caught between its old place and its new one is finished (when its
-     * new copy is in) or put back. folder: the game's folder on the card, or null.
+     * Puts right what a move that stopped part way left (the app was closed or the device switched off), for the game's
+     * active version. The caller holds the game's save lock (GameImport.recover).
      */
-    static void recover(List<Part> parts, File folder) throws IOException {
+    static void recover(Context c, String id) throws IOException {
+        File version;
+        try { version = GameImport.pointed(c, id); } catch (IOException none) { return; }
+        if (!version.isDirectory()) return;
+        File card = card(c);
+        synchronized (MOVING) {
+            synchronized (GameImport.POINTER_LOCK) {
+                recover(parts(c, id, version), card == null ? null : new File(card, id), new File(version, MOVING_RECORD));
+            }
+        }
+    }
+
+    /**
+     * With the record (every copy was complete): the move is finished. Without it: copies that were never switched in
+     * are deleted, and a part caught between its old place and its new one (a move by a build before the record) is
+     * finished when its new copy is in, or put back. folder: the game's folder on the card, or null.
+     */
+    static void recover(List<Part> parts, File folder, File record) throws IOException {
+        if (record.isFile()) {
+            String[] lines = new String(Files.readAllBytes(record.toPath()), java.nio.charset.StandardCharsets.UTF_8).split("\n", -1);
+            if (lines.length != 3 || !lines[2].isEmpty() || !(lines[0].equals("card") || lines[0].equals("internal")) || !new File(lines[1]).isAbsolute())
+                throw new IOException("The record of an interrupted move is damaged: " + record);
+            File moving = new File(lines[1]);
+            if (!moving.isDirectory()) throw new IOException(CARD_OUT);
+            finish(parts, moving, lines[0].equals("card"), record);
+            return;
+        }
         for (Part p : parts) {
             GameImport.remove(new File(p.internal.getParentFile(), p.internal.getName() + COPYING));
             File old = switching(p);
-            if (!Files.exists(old.toPath(), LinkOption.NOFOLLOW_LINKS)) continue;
-            if (!Files.exists(p.internal.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            if (!exists(old)) continue;
+            if (!exists(p.internal)) {
                 // switched out but nothing switched in: the old one is still whole
                 rename(old, p.internal);
                 continue;

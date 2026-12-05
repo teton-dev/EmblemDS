@@ -38,6 +38,8 @@ mod movie_codec;
 mod hd_import;
 #[cfg(target_os = "android")]
 mod setup;
+#[cfg(any(target_os = "android", test))]
+mod setup_game;
 #[cfg(target_os = "android")]
 mod runtime;
 #[cfg(target_os = "android")]

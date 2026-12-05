@@ -52,6 +52,7 @@ public final class ExaltHome extends Activity {
         entry = id != null ? EmblemGames.entry(id) : index >= 0 && index < EmblemGames.ALL.length ? EmblemGames.ALL[index] : null;
         setupOpen = id == null;
         build();
+        Work.attach(workPage, pageKey());
     }
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
@@ -139,7 +140,7 @@ public final class ExaltHome extends Activity {
         backdrop = logo = null;
     }
 
-    @Override protected void onDestroy() { releaseArt(); super.onDestroy(); }
+    @Override protected void onDestroy() { Work.detach(workPage); releaseArt(); super.onDestroy(); }
 
     private String name() { return entry != null ? entry.name : "a game"; }
     private boolean awakening() { return entry == null || entry.awakeningMods; }
@@ -295,7 +296,12 @@ public final class ExaltHome extends Activity {
         // which warned, or from the picker)
         android.content.Context app = getApplicationContext();
         new Thread(() -> {
-            GamePicker.endOtherGame(app, game);
+            try { GamePicker.endOtherGame(app, game); }
+            catch (java.io.IOException e) {
+                runOnUiThread(() -> { busy = false; status.setText(e.getMessage()); refresh(); });
+                return;
+            }
+            GameImport.recoverBeforeLaunch(app, game);
             runOnUiThread(() -> {
                 busy = false;
                 try {
@@ -325,31 +331,100 @@ public final class ExaltHome extends Activity {
         startActivityForResult(i, export ? EXPORT_SAVES : RESTORE_SAVES);
     }
 
-    private interface Job { String run() throws Exception; }
+    /**
+     * The page's job (setup, rebuild, saves), one per process: its worker outlives the page, so a page made again
+     * (turned, or back from the background) shows the job's progress and result, and no second job starts beside it.
+     * Its state changes on the main thread (ui); apart from the Activity so the host's tests can check it.
+     */
+    static final class Work implements ExaltSetup.Ui {
+        interface Task { String run(Work work) throws Exception; }
+        /** A page showing a job: called with its progress, then once with its result. */
+        interface Page { void show(Work work); }
+        private static Work current; // main thread only
+        /** the page that started it (pageKey) */
+        final String page;
+        private final java.util.concurrent.Executor ui;
+        private Page shown;
+        /** the latest progress; then the result, once done */
+        String status;
+        boolean done, succeeded;
+        /** a setup: the title it set up (written by the worker before its result is posted) */
+        volatile String made;
 
-    private void run(String working, Job job) {
-        busy = true; progress.setVisibility(View.VISIBLE); status.setText(working); refresh();
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        new Thread(() -> {
-            String done;
-            boolean ok = false;
-            try { done = job.run(); ok = true; } catch (Exception e) { done = "Failed: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()); }
-            String text = done;
-            boolean succeeded = ok;
-            runOnUiThread(() -> {
-                busy = false; progress.setVisibility(View.GONE);
-                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                if (succeeded && setupOpen) { setupOpen = false; game = null; dlc = null; }
-                status.setText(text); refresh();
-            });
-        }, "emblem-home").start();
+        private Work(String page, String status, java.util.concurrent.Executor ui) { this.page = page; this.status = status; this.ui = ui; }
+
+        /** Runs task on a worker thread for the page; null while another job runs. A result nobody saw is dropped. */
+        static Work start(Page shown, String page, String working, java.util.concurrent.Executor ui, Task task) {
+            if (current != null && !current.done) return null;
+            Work work = new Work(page, working, ui);
+            current = work;
+            work.shown = shown;
+            new Thread(() -> {
+                String result;
+                boolean ok = false;
+                try { result = task.run(work); ok = true; }
+                catch (Exception e) { result = "Failed: " + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()); }
+                String text = result;
+                boolean succeeded = ok;
+                ui.execute(() -> { work.done = true; work.succeeded = succeeded; work.status = text; work.update(); });
+            }, "emblem-home").start();
+            work.update();
+            return work;
+        }
+
+        /** Shows the job the page started, if one is running or finished unseen, on that page made again. */
+        static void attach(Page shown, String page) {
+            if (current == null || !current.page.equals(page)) return;
+            current.shown = shown;
+            current.update();
+        }
+
+        static void detach(Page shown) { if (current != null && current.shown == shown) current.shown = null; }
+
+        @Override public void say(String text) { ui.execute(() -> { status = text; update(); }); }
+
+        private void update() {
+            if (shown == null) return;
+            if (done && current == this) current = null; // seen
+            shown.show(this);
+        }
+    }
+
+    private final Work.Page workPage = this::show;
+
+    /** Which page this is, as it was opened: a page made again finds its job by it. */
+    private String pageKey() { return getIntent().getStringExtra(EXTRA_GAME) + "|" + getIntent().getIntExtra(EXTRA_ENTRY, -1); }
+
+    private void run(String working, Work.Task task) {
+        // the main thread's own handler, not this page's: the job may outlive the page
+        android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+        if (Work.start(workPage, pageKey(), working, main::post, task) == null) status.setText(ExaltSetup.BUSY);
+    }
+
+    /** The job's progress, or its result once done. */
+    private void show(Work work) {
+        if (isDestroyed()) return;
+        if (!work.done) {
+            status.setText(work.status);
+            if (busy) return;
+            busy = true; progress.setVisibility(View.VISIBLE);
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            refresh();
+            return;
+        }
+        busy = false; progress.setVisibility(View.GONE);
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (work.succeeded && work.made != null) { id = work.made; entry = EmblemGames.entry(id); loadArt(); }
+        if (work.succeeded && setupOpen) { setupOpen = false; game = null; dlc = null; }
+        status.setText(work.status); refresh();
     }
 
     private void rebuild() {
         if (busy) return;
         String rebuilt = id;
-        run("Starting the rebuild…", () -> {
-            ExaltSetup.rebuild(getApplicationContext(), rebuilt, text -> runOnUiThread(() -> status.setText(text)));
+        android.content.Context app = getApplicationContext();
+        run("Starting the rebuild…", work -> {
+            ExaltSetup.rebuild(app, rebuilt, work);
             return "The game's code is rebuilt for your mods. Press Play.";
         });
     }
@@ -360,12 +435,15 @@ public final class ExaltHome extends Activity {
         boolean n = naga && awakening();
         // set up again: where the game is now; new: as chosen (with a card in)
         boolean card = id != null ? GameStorage.place(this, id) != GameStorage.Place.INTERNAL : toCard && GameStorage.card(this) != null;
-        run("Starting setup…", () -> {
-            String made = ExaltSetup.run(getApplicationContext(), g, d, n, card, text -> runOnUiThread(() -> status.setText(text)));
+        // set up again: only this game's file is taken (another game's would replace it)
+        String again = id;
+        android.content.Context app = getApplicationContext();
+        run("Starting setup…", work -> {
+            String made = ExaltSetup.run(app, g, d, n, card, again, work);
             EmblemGames.Entry madeEntry = EmblemGames.entry(made);
-            runOnUiThread(() -> status.setText("Reading the game's pictures for the game list…"));
-            Backdrop.refresh(getApplicationContext(), made);
-            runOnUiThread(() -> { id = made; entry = madeEntry; loadArt(); });
+            work.say("Reading the game's pictures for the game list…");
+            Backdrop.refresh(app, made);
+            work.made = made;
             boolean nagaOn = n && madeEntry.awakeningMods;
             return madeEntry.name + " is set up. Press Play; the menu (Back in game) has the settings, mods and textures."
                     + (nagaOn ? "\n\nNaga's Tear is on (experimental): you'll receive it the next time you enter the world map." : "");
@@ -380,15 +458,17 @@ public final class ExaltHome extends Activity {
         if (request == PICK_DLC) { dlc = uri; refresh(); return; }
         String saves = id;
         if (saves == null) return;
-        if (request == EXPORT_SAVES || request == RESTORE_SAVES) run(request == EXPORT_SAVES ? "Exporting saves…" : "Restoring saves…", () -> {
-            try (SaveArchive.Guard ignored = SaveArchive.lock(getFilesDir(), saves)) {
-                SaveArchive.recover(getFilesDir(), saves);
-                if (request == EXPORT_SAVES) try (java.io.OutputStream out = getContentResolver().openOutputStream(uri, "w")) {
+        android.content.Context app = getApplicationContext();
+        if (request == EXPORT_SAVES || request == RESTORE_SAVES) run(request == EXPORT_SAVES ? "Exporting saves…" : "Restoring saves…", work -> {
+            java.io.File files = app.getFilesDir();
+            try (SaveArchive.Guard ignored = SaveArchive.lock(files, saves)) {
+                SaveArchive.recover(files, saves);
+                if (request == EXPORT_SAVES) try (java.io.OutputStream out = app.getContentResolver().openOutputStream(uri, "w")) {
                     if (out == null) throw new java.io.IOException("Cannot write the chosen file.");
-                    SaveArchive.exportZip(getFilesDir(), saves, out);
-                } else try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+                    SaveArchive.exportZip(files, saves, out);
+                } else try (java.io.InputStream in = app.getContentResolver().openInputStream(uri)) {
                     if (in == null) throw new java.io.IOException("Cannot read the chosen file.");
-                    SaveArchive.restoreZip(getFilesDir(), saves, in);
+                    SaveArchive.restoreZip(files, saves, in);
                 }
             }
             return request == EXPORT_SAVES ? "Saves exported." : "Saves restored. Your previous saves are kept as a recovery copy.";

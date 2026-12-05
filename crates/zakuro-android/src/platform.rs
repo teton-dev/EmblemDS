@@ -149,6 +149,8 @@ pub struct Launch {
     pub resolution: u32,
     pub advanced: crate::settings::Advanced,
     pub driver: Option<crate::driver::DriverSpec>,
+    /// whether Naga's Tear is switched on for this game, so Recall Fate saves its battles
+    pub recall_fate: bool,
 }
 
 pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
@@ -170,6 +172,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         driver_dir,
         driver_name,
         hooks,
+        recall_fate,
     ) = with_activity(app, |env, activity| {
         let intent = env
             .call_method(activity, "getIntent", "()Landroid/content/Intent;", &[])?
@@ -239,6 +242,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         } else {
             env.get_string(&JString::from(value))?.into()
         };
+        let recall_fate = env.call_method(activity, "recallFate", "()Z", &[])?.z()?;
         Ok((
             paths.0,
             paths.1,
@@ -249,6 +253,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
             driver_dir,
             driver_name,
             PathBuf::from(hooks),
+            recall_fate,
         ))
     })?;
     let advanced = crate::settings::Advanced::parse(&advanced_json)?;
@@ -298,6 +303,7 @@ pub fn launch(app: &AndroidApp) -> Result<Launch, String> {
         resolution,
         advanced,
         driver,
+        recall_fate,
     })
 }
 
@@ -348,10 +354,34 @@ pub fn pause_menu(app: &AndroidApp) {
             .map(|_| ())
     });
 }
-pub fn close_second_display(app: &AndroidApp) {
+/// The second display's surface `generation` failed for good (`reason`, shown to the player):
+/// Game closes it and tries again later, unless it has replaced that surface since.
+pub fn close_second_display(app: &AndroidApp, generation: i32, reason: &str) {
+    log::warn!("{reason}");
     let _ = with_activity(app, |env, activity| {
-        env.call_method(activity, "closeSecondDisplay", "()V", &[])
-            .map(|_| ())
+        let reason = env.new_string(reason)?;
+        env.call_method(
+            activity,
+            "closeSecondDisplay",
+            "(ILjava/lang/String;)V",
+            &[JValue::Int(generation), JValue::Object(&reason)],
+        )
+        .map(|_| ())
+    });
+}
+/// A state of `slot` was not loaded only because its open files now read other game, update,
+/// DLC or mod content (`why`): Game asks the player whether to load it anyway.
+pub fn ask_load_anyway(app: &AndroidApp, slot: u8, why: &str) {
+    log::warn!("state slot {slot} not loaded: {why}");
+    let _ = with_activity(app, |env, activity| {
+        let why = env.new_string(why)?;
+        env.call_method(
+            activity,
+            "askLoadAnyway",
+            "(ILjava/lang/String;)V",
+            &[JValue::Int(slot.into()), JValue::Object(&why)],
+        )
+        .map(|_| ())
     });
 }
 pub fn message(app: &AndroidApp, text: &str) {

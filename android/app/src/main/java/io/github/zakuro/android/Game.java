@@ -14,7 +14,7 @@ public final class Game extends NativeActivity {
     // Register bridge exports with ART as well as NativeActivity's native loader.
     static { System.loadLibrary("zakuro_android"); }
     // Shared with bridge.rs.
-    static final int PAUSE=0, SAVE=1, LOAD=2, RESTART=3, RECALIBRATE=4, SWAP=5, RESUME=6, EXIT=7, RECALL=8;
+    static final int PAUSE=0, SAVE=1, LOAD=2, RESTART=3, RECALIBRATE=4, SWAP=5, RESUME=6, EXIT=7, RECALL=8, LOAD_ANYWAY=9;
     private native void nativeCommand(int command);
     private native int nativeFrameTimes(int[] out);
     private native int nativeRecallTurns(int[] out);
@@ -97,33 +97,82 @@ public final class Game extends NativeActivity {
     private native void nativeButton(int keyCode, boolean pressed);
     private native void nativeStick(int stick, float x, float y);
     private native void nativeTouch(int mask, float x, float y);
-    private native void nativeSecondSurface(android.view.Surface surface);
+    private native void nativeSecondSurface(android.view.Surface surface, int generation);
     private native void nativeSecondTouch(boolean pressed, float x, float y, int width, int height);
     private native void nativeKeyboard(String text, int button);
     private android.hardware.display.DisplayManager displays;
     private android.app.Presentation secondDisplay;
-    private int failedSecondDisplay = -1;
-    public void closeSecondDisplay() { runOnUiThread(() -> {
-        if (secondDisplay != null) {
-            failedSecondDisplay=secondDisplay.getDisplay().getDisplayId();
-            android.util.Log.w("Zakuro", "Second display " + failedSecondDisplay + " closed after a failure; skipped until a display changes or the game restarts");
-            secondDisplay.dismiss(); secondDisplay=null;
-        }
-    }); }
+    /**
+     * The bottom screen's display after a failure (a lost Vulkan surface on a custom driver can be transient): the
+     * Presentation is made again a few times, further apart each time, while the game is on screen. A failure streak
+     * ends with a new foreground session (onStart) or when displays are added, removed or the failed one changes state;
+     * its message shows once. Each Presentation's surface has a generation, which native passes back with its failure,
+     * so a late failure of a replaced surface can't close the new one. Apart from Game (no native library) so the
+     * host's tests can check it. UI thread only.
+     */
+    static final class SecondDisplayRetry {
+        static final int RETRIES = 5;
+        static final long FIRST_DELAY_MS = 1000, MAX_DELAY_MS = 16000;
+        private int generation, failures;
+        private boolean told;
+        /** A new Presentation: its surface's generation. */
+        int next() { return ++generation; }
+        /** Whether a failure is of a surface since replaced: then it is ignored. */
+        boolean stale(int failed) { return failed != generation; }
+        /** Counts a failure: the delay before trying again, or -1 once the streak has had its tries. */
+        long failed() { failures++; return failures > RETRIES ? -1 : Math.min(MAX_DELAY_MS, FIRST_DELAY_MS << (failures - 1)); }
+        /** Whether to tell the player: the first failure of a streak. */
+        boolean tell() { boolean first = !told; told = true; return first; }
+        boolean givenUp() { return failures > RETRIES; }
+        void reset() { failures = 0; told = false; }
+    }
+    private final SecondDisplayRetry secondRetry = new SecondDisplayRetry();
+    /** the display the latest Presentation went to, and the state the failed one was in (a change ends the streak) */
+    private int secondTarget = -1, failedDisplay = -1, failedDisplayState;
+    /** the generation of the surface native was given last: only its own end clears native's window */
+    private int secondSurfaceGeneration;
+    private boolean secondRetryPending;
+    private final Runnable retrySecondDisplay = () -> { secondRetryPending = false; updateSecondDisplay(); };
+    /** JNI signature (ILjava/lang/String;)V: native gave up on surface generation; reason is for the player. */
+    public void closeSecondDisplay(int generation, String reason) { runOnUiThread(() -> secondDisplayFailed(generation, reason)); }
+    private void secondDisplayFailed(int generation, String reason) {
+        if (secondRetry.stale(generation)) { android.util.Log.i("Zakuro", "Ignored a failure of replaced second-display surface " + generation + ": " + reason); return; }
+        if (secondDisplay != null) { secondDisplay.dismiss(); secondDisplay = null; }
+        failedDisplay = secondTarget;
+        android.view.Display failed = displays == null ? null : displays.getDisplay(failedDisplay);
+        failedDisplayState = failed == null ? android.view.Display.STATE_UNKNOWN : failed.getState();
+        long delay = secondRetry.failed();
+        android.util.Log.w("Zakuro", "Second display " + failedDisplay + " closed after a failure (" + reason + "); "
+                + (delay < 0 ? "not tried again until the game is on screen again or a display changes" : "trying again in " + delay + " ms"));
+        if (secondRetry.tell()) showNativeMessage(reason);
+        if (delay >= 0 && visible) { secondRetryPending = true; hud.postDelayed(retrySecondDisplay, delay); }
+    }
+    /** A new failure streak: what failed before is tried again now. */
+    private void resetSecondDisplay() {
+        secondRetry.reset();
+        hud.removeCallbacks(retrySecondDisplay); secondRetryPending = false;
+    }
     private final android.hardware.display.DisplayManager.DisplayListener displayListener = new android.hardware.display.DisplayManager.DisplayListener() {
-        public void onDisplayAdded(int id) { failedSecondDisplay=-1; updateSecondDisplay(); }
-        public void onDisplayRemoved(int id) { failedSecondDisplay=-1; updateSecondDisplay(); }
-        public void onDisplayChanged(int id) { failedSecondDisplay=-1; updateSecondDisplay(); }
+        public void onDisplayAdded(int id) { resetSecondDisplay(); updateSecondDisplay(); }
+        public void onDisplayRemoved(int id) { resetSecondDisplay(); updateSecondDisplay(); }
+        // changes come often (and from showing the bottom screen itself): only the failed display's state ends a streak
+        public void onDisplayChanged(int id) {
+            android.view.Display changed = displays.getDisplay(id);
+            if (id == failedDisplay && changed != null && changed.getState() != failedDisplayState) resetSecondDisplay();
+            updateSecondDisplay();
+        }
     };
     /** True from onStart to onStop: the bottom screen only exists while the game is on screen, so Home frees that display. */
     private boolean visible;
     @Override protected void onStart() {
         super.onStart();
         visible = true;
+        resetSecondDisplay();
         updateSecondDisplay();
     }
     @Override protected void onStop() {
         visible = false;
+        hud.removeCallbacks(retrySecondDisplay); secondRetryPending = false;
         if (secondDisplay != null) { secondDisplay.dismiss(); secondDisplay = null; }
         super.onStop();
     }
@@ -143,14 +192,17 @@ public final class Game extends NativeActivity {
         if (secondDisplay != null && target != null && secondDisplay.getDisplay().getDisplayId() == target.getDisplayId() && target.isValid()) return;
         if (secondDisplay != null) { secondDisplay.dismiss(); secondDisplay = null; }
         if (target == null || !target.isValid()) { android.util.Log.i("Zakuro", "No second display for the bottom screen"); return; }
-        if (target.getDisplayId()==failedSecondDisplay) { android.util.Log.i("Zakuro", "Second display " + failedSecondDisplay + " failed before; not retried"); return; }
+        if (secondRetryPending || secondRetry.givenUp()) { android.util.Log.i("Zakuro", "Second display " + target.getDisplayId() + " failed; " + (secondRetryPending ? "tried again shortly" : "not tried again for now")); return; }
         android.util.Log.i("Zakuro", "Bottom screen goes to display " + target.getDisplayId() + " (" + target.getName() + ")");
         android.app.Presentation presentation = new android.app.Presentation(this,target);
+        int generation = secondRetry.next();
+        secondTarget = target.getDisplayId();
         android.view.SurfaceView surface = new android.view.SurfaceView(presentation.getContext());
         surface.getHolder().addCallback(new android.view.SurfaceHolder.Callback() {
-            public void surfaceCreated(android.view.SurfaceHolder holder) { nativeSecondSurface(holder.getSurface()); }
-            public void surfaceChanged(android.view.SurfaceHolder holder,int format,int width,int height) { nativeSecondSurface(holder.getSurface()); }
-            public void surfaceDestroyed(android.view.SurfaceHolder holder) { nativeSecondSurface(null); }
+            public void surfaceCreated(android.view.SurfaceHolder holder) { secondSurfaceGeneration = generation; nativeSecondSurface(holder.getSurface(), generation); }
+            public void surfaceChanged(android.view.SurfaceHolder holder,int format,int width,int height) { secondSurfaceGeneration = generation; nativeSecondSurface(holder.getSurface(), generation); }
+            // a replaced Presentation's surface ending late must not take the new one's away
+            public void surfaceDestroyed(android.view.SurfaceHolder holder) { if (generation == secondSurfaceGeneration) nativeSecondSurface(null, generation); }
         });
         // the bottom screen has no system back gesture of its own: a swipe in from either edge opens the menu
         EdgeSwipe back = new EdgeSwipe(getResources().getDisplayMetrics().density, () -> runOnUiThread(this::edgeSwipe));
@@ -188,7 +240,7 @@ public final class Game extends NativeActivity {
         try { presentation.show(); secondDisplay=presentation; }
         catch (WindowManager.InvalidDisplayException e) {
             android.util.Log.w("Zakuro", "Second display " + target.getDisplayId() + " refused the bottom screen", e);
-            presentation.dismiss(); showNativeMessage("The second display refused the bottom screen. Using the main display.");
+            presentation.dismiss(); secondDisplayFailed(generation, "The second display refused the bottom screen. Using the main display.");
         }
     }
     private android.content.Intent pendingRestart;
@@ -468,6 +520,20 @@ public final class Game extends NativeActivity {
                 .setPositiveButton("Load",(d,w) -> nativeCommand(LOAD)).setNegativeButton("Cancel",null)
                 .setOnDismissListener(d -> nativeCommand(RESUME)));
     }
+    /**
+     * Native: a state of slot was not loaded only because the game, update, DLC or mod files it had open changed since it
+     * was saved (why names one). The player may load it anyway; the game waits paused while they choose.
+     */
+    public void askLoadAnyway(int slot, String why) {
+        runOnUiThread(() -> {
+            nativeCommand(PAUSE);
+            confirm(new AlertDialog.Builder(this,palette.dialogTheme()).setTitle((slot==0 ? "Quick state" : "Slot "+slot)+" was saved with other game files")
+                .setMessage("The game, update, DLC or mods changed since this state was saved: "+why+".\n\n"
+                    +"Loading it anyway may crash the game or make it act strangely until you load an in-game save. Your in-game saves are not changed unless you save.")
+                .setPositiveButton("Load anyway",(d,w) -> nativeCommand(LOAD_ANYWAY | slot<<4)).setNegativeButton("Cancel",null)
+                .setOnDismissListener(d -> nativeCommand(RESUME)));
+        });
+    }
     /** Slot files sit beside the quick state (slot 0), named <n>.state; the native side builds the same path. */
     private java.io.File stateFile(int slot) {
         return new java.io.File(getIntent().getStringExtra("data"),"states/"+getIntent().getStringExtra("game_id")+"/"+slot+".state");
@@ -550,6 +616,11 @@ public final class Game extends NativeActivity {
                 }, () -> nativeCommand(RESUME),null,null,null);
         } catch(Exception e) { showNativeMessage(e.getMessage()); nativeCommand(RESUME); }
     }
+    /** Called by the native runtime at launch: Recall Fate saves battles only with this game's Naga's Tear layer on. */
+    public boolean recallFate() {
+        Exalt.Layer naga = Exalt.naga(this, getIntent().getStringExtra("game_id"));
+        return naga != null && naga.on;
+    }
     private String runtimeError;
     private volatile SaveArchive.Guard saveGuard;
     /** Called before the native runtime opens any save files. */
@@ -564,17 +635,25 @@ public final class Game extends NativeActivity {
             return "Cannot open saves. " + e.getMessage();
         }
     }
-    static java.io.File pendingSaves(android.content.Context c) { return new java.io.File(c.getFilesDir(), "pending-saves.zip"); }
-    /** A saves ZIP the sidebar's Import saves left; restored under the save lock before any save is opened. A refused file leaves the saves as they were. */
-    private void applyPendingSaves(String id) {
-        java.io.File pending = pendingSaves(this);
-        if (!pending.isFile()) return;
-        String note;
-        try (java.io.InputStream in = new java.io.FileInputStream(pending)) {
-            SaveArchive.restoreZip(getFilesDir(), id, in);
-            note = "Saves imported. Your previous saves are kept as a recovery copy.";
-        } catch (Exception e) { note = "Saves were not imported: " + e.getMessage(); }
-        pending.delete();
+    /**
+     * A saves ZIP the sidebar's Import saves confirmed; restored under the save lock before any save is opened. A refused
+     * file leaves the saves as they were. Throws only when the request itself can't be read or taken.
+     */
+    private void applyPendingSaves(String id) throws java.io.IOException {
+        // up to 0.1.6 the request was one file for every game, written before the player confirmed: never restore it
+        new java.io.File(getFilesDir(), "pending-saves.zip").delete();
+        String note = null;
+        if (SaveArchive.dropInterruptedImport(getFilesDir(), id))
+            note = "A save import was interrupted when the app closed. Check your saves; the copy from before it is kept as a recovery copy.";
+        java.nio.file.Path taken = SaveArchive.takeImport(getFilesDir(), id);
+        if (taken != null) {
+            try (java.io.InputStream in = java.nio.file.Files.newInputStream(taken)) {
+                SaveArchive.restoreZip(getFilesDir(), id, in);
+                note = "Saves imported. Your previous saves are kept as a recovery copy.";
+            } catch (Exception e) { note = "Saves were not imported: " + e.getMessage(); }
+            java.nio.file.Files.deleteIfExists(taken);
+        }
+        if (note == null) return;
         String shown = note;
         runOnUiThread(() -> android.widget.Toast.makeText(this, shown, android.widget.Toast.LENGTH_LONG).show());
     }
@@ -582,7 +661,6 @@ public final class Game extends NativeActivity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         exalt=Exalt.is(this);
-        if (exalt) GamePicker.setRunningGame(this, getIntent().getStringExtra("game_id")); // the picker warns before ending it
         palette=new Palette(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         fullscreen();
@@ -648,7 +726,7 @@ public final class Game extends NativeActivity {
         if (batteryRegistered) { unregisterReceiver(batteryReceiver); batteryRegistered=false; }
         if (displays != null) displays.unregisterDisplayListener(displayListener);
         if (secondDisplay != null) { secondDisplay.dismiss(); secondDisplay=null; }
-        nativeSecondSurface(null);
+        nativeSecondSurface(null, secondSurfaceGeneration);
         hud.removeCallbacksAndMessages(null);
         for (android.view.View view : panels) {
             try { getWindowManager().removeViewImmediate(view); } catch (RuntimeException e) { android.util.Log.w("Zakuro", "Removing a HUD window", e); }
@@ -660,7 +738,6 @@ public final class Game extends NativeActivity {
         if (errorDialog != null) { errorDialog.dismiss(); errorDialog = null; }
         // NativeActivity unload joins android_main; only then may a new native session start.
         super.onDestroy();
-        if (exalt && java.util.Objects.equals(GamePicker.runningGame(this), getIntent().getStringExtra("game_id"))) GamePicker.setRunningGame(this, null);
         if (saveGuard != null) {
             try { saveGuard.close(); } catch (java.io.IOException e) { android.util.Log.w("Zakuro", "Closing save lock", e); }
             saveGuard = null;

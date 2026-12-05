@@ -269,15 +269,129 @@ final class Exalt {
         GameImport.mkdir(parent);
         File stage = new File(parent, "movies.exalt-new"), target = new File(parent, "movies");
         GameImport.remove(stage);
-        long[] done = {0, 0};
+        long[] done;
         try {
-            copy(source, movies, stage, done, progress, 0);
+            GameImport.mkdir(stage);
+            List<Copy> copies = new ArrayList<>();
+            collect(source, movies, stage, copies, 0);
+            done = copyAll(source, copies, stage, progress);
+            // the copy is what gets installed, so it is what is checked
+            checkMovies(stage);
             synchronized (GameImport.POINTER_LOCK) {
                 GameImport.remove(target);
                 Files.move(stage.toPath(), target.toPath());
             }
         } finally { GameImport.remove(stage); }
         return "HD movies imported (" + done[1] + " files). They play from the next start of the game.";
+    }
+
+    // ---- HD movies' index, as zakuro_gpu::movie reads it: refused at import unless the player can use all of it safely ----
+
+    /** movies.json's largest size, and all movies' thumbnails together, which the player holds in memory (Fates' are 30 MB). */
+    static final long MOVIE_INDEX_BYTES = 16 << 20, MOVIE_THUMBS_BYTES = 128 << 20;
+    /** A frame's thumbnail (20x12 luma, movie.rs THUMB) and a clip's index word (video.rs), in bytes. */
+    static final int MOVIE_THUMB = 240, MOVIE_UNIT = 8;
+    static final int MAX_MOVIES = 256, MAX_MOVIE_SCALE = 8;
+    private static final java.util.regex.Pattern MOVIE_NAME = java.util.regex.Pattern.compile("[A-Za-z0-9_-]{1,64}");
+
+    /** A movie as movies.json lists it. */
+    static final class MovieEntry {
+        final String name; final long frames; final int hdPairs;
+        MovieEntry(String name, long frames, int hdPairs) { this.name = name; this.frames = frames; this.hdPairs = hdPairs; }
+    }
+
+    /** Refuses the HD movie folder dir unless its movies.json, and the files it names, are what the player can use. */
+    static void checkMovies(File dir) throws IOException {
+        File index = new File(dir, "movies.json");
+        if (!index.isFile()) throw badMovies("movies.json is missing");
+        if (index.length() > MOVIE_INDEX_BYTES) throw badMovies("movies.json is larger than " + (MOVIE_INDEX_BYTES >> 20) + " MB");
+        int[] canvas, picture; List<MovieEntry> movies = new ArrayList<>();
+        try {
+            org.json.JSONObject json = new org.json.JSONObject(new String(Files.readAllBytes(index.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+            canvas = moviePair(json.get("canvas"), "canvas"); picture = moviePair(json.get("picture"), "picture");
+            org.json.JSONArray list = json.getJSONArray("movies");
+            if (list.length() > MAX_MOVIES) throw badMovies("movies.json lists more than " + MAX_MOVIES + " movies");
+            for (int i = 0; i < list.length(); i++) {
+                org.json.JSONObject movie = list.getJSONObject(i);
+                Object name = movie.get("name"), hd = movie.get("hd");
+                // org.json would turn "4" or 4.5 into a number and "true" into a boolean; the player's serde does not
+                if (!(name instanceof String)) throw badMovies("a movie's name is not text");
+                if (!(hd instanceof org.json.JSONArray)) throw badMovies(name + "'s hd is not a list");
+                org.json.JSONArray pairs = (org.json.JSONArray) hd;
+                for (int j = 0; j < pairs.length(); j++) if (!(pairs.get(j) instanceof Boolean)) throw badMovies(name + "'s hd holds something other than true or false");
+                movies.add(new MovieEntry((String) name, movieNumber(movie.get("frames"), name + "'s frames"), pairs.length()));
+            }
+        } catch (org.json.JSONException e) { throw badMovies("movies.json is not readable (" + e.getMessage() + ")"); }
+        checkMovies(dir, canvas, picture, movies);
+    }
+
+    /**
+     * The rules zakuro_gpu::movie relies on: a picture of 400x240 times scale (1 to MAX_MOVIE_SCALE) in a canvas of 512x256
+     * times it; 1 to MAX_MOVIES movies with distinct plain names (MOVIE_NAME, not reserved on Windows), at least a frame
+     * each and MOVIE_THUMBS_BYTES of thumbnails in all; each name.thumbs exactly frames * MOVIE_THUMB bytes; hd no longer than the movie's pairs of frames; and a clip, if there is one, both
+     * name.h264 and name.units, its units in order from a key frame and ending at the video's length.
+     */
+    static void checkMovies(File dir, int[] canvas, int[] picture, List<MovieEntry> movies) throws IOException {
+        int scale = picture[0] / 400;
+        if (scale < 1 || scale > MAX_MOVIE_SCALE || picture[0] != 400 * scale || picture[1] != 240 * scale
+                || canvas[0] != 512 * scale || canvas[1] != 256 * scale)
+            throw badMovies("pictures of " + picture[0] + "x" + picture[1] + " in " + canvas[0] + "x" + canvas[1] + " are not a frame's size times 1 to " + MAX_MOVIE_SCALE);
+        if (movies.isEmpty()) throw badMovies("movies.json lists no movies");
+        if (movies.size() > MAX_MOVIES) throw badMovies("movies.json lists more than " + MAX_MOVIES + " movies");
+        long frames = 0;
+        for (MovieEntry movie : movies) {
+            if (movie.frames < 1) throw badMovies(movie.name + " has " + movie.frames + " frames");
+            frames += movie.frames;
+            // checked as declared, before any file is looked at; each count is at most MOVIE_THUMBS_BYTES, so the sum can't wrap
+            if (frames > MOVIE_THUMBS_BYTES / MOVIE_THUMB) throw badMovies("the movies have more than " + MOVIE_THUMBS_BYTES / MOVIE_THUMB + " frames in all");
+        }
+        Set<String> names = new HashSet<>();
+        for (MovieEntry movie : movies) {
+            if (!MOVIE_NAME.matcher(movie.name).matches() || ImportPlan.windowsReserved(movie.name))
+                throw badMovies("a movie is named \"" + movie.name + "\"; names are 1 to 64 letters, digits, _ and -");
+            if (!names.add(movie.name.toLowerCase(Locale.ROOT))) throw badMovies(movie.name + " is listed twice");
+            File thumbs = new File(dir, movie.name + ".thumbs");
+            if (!thumbs.isFile() || thumbs.length() != movie.frames * MOVIE_THUMB)
+                throw badMovies(movie.name + ".thumbs is missing or not " + movie.frames * MOVIE_THUMB + " bytes");
+            long pairs = (movie.frames + 1) / 2;
+            if (movie.hdPairs > pairs) throw badMovies(movie.name + "'s hd lists more than its " + pairs + " pairs of frames");
+            File video = new File(dir, movie.name + ".h264"), units = new File(dir, movie.name + ".units");
+            if (video.exists() || units.exists()) checkClip(movie.name, video, units, pairs);
+        }
+    }
+
+    private static void checkClip(String name, File video, File units, long pairs) throws IOException {
+        if (!video.isFile() || !units.isFile()) throw badMovies(name + " needs both its .h264 and its .units, or neither");
+        long words = units.length() / MOVIE_UNIT;
+        if (units.length() % MOVIE_UNIT != 0 || words < 2 || words > pairs + 1)
+            throw badMovies(name + ".units is " + units.length() + " bytes, not 2 to " + (pairs + 1) + " words of " + MOVIE_UNIT);
+        java.nio.ByteBuffer index = java.nio.ByteBuffer.wrap(Files.readAllBytes(units.toPath())).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        long previous = 0;
+        for (int i = 0; i < words; i++) {
+            long word = index.getLong(), start = word >>> 1;
+            if (i == 0 && (word & 1) == 0) throw badMovies(name + ".units doesn't start on a key frame");
+            if (start < previous) throw badMovies(name + ".units is out of order");
+            previous = start;
+        }
+        // the last word is where the video ends: every unit then lies inside the file, as the player reads it
+        if (previous != video.length()) throw badMovies(name + ".units ends at " + previous + ", not at the video's " + video.length() + " bytes");
+    }
+
+    private static int[] moviePair(Object value, String what) throws IOException {
+        if (!(value instanceof org.json.JSONArray) || ((org.json.JSONArray) value).length() != 2) throw badMovies(what + " is not two numbers");
+        org.json.JSONArray pair = (org.json.JSONArray) value;
+        long width = movieNumber(pair.opt(0), what), height = movieNumber(pair.opt(1), what);
+        if (width > 1 << 16 || height > 1 << 16) throw badMovies(what + " is too large");
+        return new int[]{(int) width, (int) height};
+    }
+
+    private static long movieNumber(Object value, String what) throws IOException {
+        if (!(value instanceof Integer || value instanceof Long) || ((Number) value).longValue() < 0) throw badMovies(what + " is not a whole number");
+        return ((Number) value).longValue();
+    }
+
+    private static IOException badMovies(String why) {
+        return new IOException("These HD movies can't be used: " + why + ". Make them again with the HD movie importer.");
     }
 
     private static boolean hasPng(ImportPlan.Source s, ImportPlan.Entry at, int depth) throws IOException {
@@ -367,16 +481,18 @@ final class Exalt {
         GameImport.remove(stage); GameImport.mkdir(stage);
         List<String> names = new ArrayList<>();
         Set<String> used = new HashSet<>();
-        long[] done = {0, 0};
+        List<Copy> copies = new ArrayList<>();
+        long[] done;
         boolean code = false;
         try {
             for (ModLayout.Layer layer : mod.layers) {
                 String name = safeName(layer.name);
                 if (!used.add(name.toLowerCase(Locale.ROOT))) throw new IOException("Two parts of this mod are both called “" + name + "”.");
-                for (ModLayout.Item item : layer.files) copyFile(source, item.source, new File(new File(stage, name), item.destination), done, progress);
+                for (ModLayout.Item item : layer.files) copies.add(new Copy(item.source, new File(new File(stage, name), item.destination)));
                 code |= layer.changesCode();
                 names.add(name);
             }
+            done = copyAll(source, copies, stage, progress);
             if (done[1] == 0) throw new IOException("The mod's folders are empty.");
             for (String name : names) {
                 File target = new File(home, name);
@@ -392,30 +508,63 @@ final class Exalt {
         return text.toString();
     }
 
-    /** Copies a folder's files and folders into to (HD movies). */
-    private static void copy(ImportPlan.Source s, ImportPlan.Entry from, File to, long[] done, GameImport.Progress progress, int depth) throws IOException {
+    /** A file to copy from an import source, and its size once known. */
+    static final class Copy {
+        final ImportPlan.Entry from; final File to; long size;
+        Copy(ImportPlan.Entry from, File to) { this.from = from; this.to = to; size = from.size; }
+    }
+
+    /** Lists a folder's files, in its folders too, as copies into to (HD movies). */
+    private static void collect(ImportPlan.Source s, ImportPlan.Entry from, File to, List<Copy> copies, int depth) throws IOException {
         if (depth > 16) throw new IOException("The folders nest too deeply.");
-        GameImport.mkdir(to);
         for (ImportPlan.Entry d : s.children(from.id)) {
             ImportPlan.safeName(d.name);
             File out = new File(to, d.name);
-            if (d.directory) copy(s, d, out, done, progress, depth + 1); else copyFile(s, d, out, done, progress);
+            if (d.directory) collect(s, d, out, copies, depth + 1); else copies.add(new Copy(d, out));
         }
     }
 
-    private static void copyFile(ImportPlan.Source s, ImportPlan.Entry from, File out, long[] done, GameImport.Progress progress) throws IOException {
-        GameImport.mkdir(out.getParentFile());
+    /**
+     * Copies files from an import source into stage, which exists: first the bytes they need must be free there, with
+     * GameImport.margin left over, and then no file may give more bytes than its size said, so a pack can't fill the storage.
+     * Returns {bytes, files} copied.
+     */
+    static long[] copyAll(ImportPlan.Source s, List<Copy> copies, File stage, GameImport.Progress progress) throws IOException {
+        long total = 0;
+        try {
+            for (Copy copy : copies) {
+                // a folder picked through Android's documents may not say a file's size; its file does
+                if (copy.size < 0) try (java.nio.channels.SeekableByteChannel in = s.open(copy.from.id)) { copy.size = in.size(); }
+                total = Math.addExact(total, copy.size);
+            }
+        } catch (ArithmeticException e) { throw new IOException("The files to import are too large.", e); }
+        long free = stage.getUsableSpace();
+        if (!GameImport.fits(free, total, 0))
+            throw new IOException("Not enough free space: this needs " + (total >> 20) + " MB and " + (GameImport.margin(total) >> 20)
+                    + " MB must stay free, but only " + (free >> 20) + " MB are. Nothing was imported.");
+        long[] done = {0, 0};
+        try { for (Copy copy : copies) copyFile(s, copy, done, progress); }
+        catch (IOException e) { if (GameImport.outOfSpace(e)) throw new IOException(GameImport.NO_SPACE, e); throw e; }
+        return done;
+    }
+
+    private static void copyFile(ImportPlan.Source s, Copy copy, long[] done, GameImport.Progress progress) throws IOException {
+        GameImport.mkdir(copy.to.getParentFile());
         java.nio.ByteBuffer buffer = java.nio.ByteBuffer.allocate(1 << 16);
-        try (java.nio.channels.SeekableByteChannel in = s.open(from.id); java.io.FileOutputStream o = new java.io.FileOutputStream(out)) {
+        long copied = 0;
+        try (java.nio.channels.SeekableByteChannel in = s.open(copy.from.id); java.io.FileOutputStream o = new java.io.FileOutputStream(copy.to)) {
             for (;;) {
                 buffer.clear(); int n = in.read(buffer);
                 if (n < 0) break;
-                if (n == 0) throw new IOException("Cannot read " + from.name);
+                if (n == 0) throw new IOException("Cannot read " + copy.from.name);
+                copied += n;
+                if (copied > copy.size) throw new IOException("A file grew while it was imported: " + copy.from.name);
                 o.write(buffer.array(), 0, n); done[0] += n;
             }
         }
+        if (copied != copy.size) throw new IOException("A file changed or was cut short while it was imported: " + copy.from.name);
         done[1]++;
-        if (progress != null && done[1] % 16 == 0) progress.update(done[0], (int) done[1], from.name);
+        if (progress != null && done[1] % 16 == 0) progress.update(done[0], (int) done[1], copy.from.name);
     }
 
     // ---- settings the sidebar changes (saved; they apply when the game restarts) ----

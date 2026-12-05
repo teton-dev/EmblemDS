@@ -553,9 +553,11 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut second_join_tried = false;
     // how often this second-display window's surface was rebuilt after a present error
     let mut second_rebuilds = 0u32;
+    // which of Game's second-display surfaces `second` draws to (closeSecondDisplay names it)
+    let mut second_generation = 0i32;
     // development A/B switch: adb shell setprop debug.zakuro.second_readback 1
     let force_second_readback = platform::system_property(c"debug.zakuro.second_readback").as_deref() == Some("1");
-    let mut recall = crate::recall::Recall::new();
+    let mut recall = crate::recall::Recall::new(launch.recall_fate);
     // The main presenter while Android has taken its window away (app switch).
     let mut parked: Option<Surface> = None;
     let mut system: Option<System> = None;
@@ -795,8 +797,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         next_frame = Instant::now();
                     }
                 }
-                Command::Save(slot) | Command::Load(slot) => {
-                    if matches!(command, Command::Load(_)) {
+                Command::Save(slot) | Command::Load(slot) | Command::LoadAnyway(slot) => {
+                    let loading = !matches!(command, Command::Save(_));
+                    if loading {
                         recall.reset();
                     }
                     if let Some(system) = &mut system {
@@ -806,26 +809,33 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                             .map(|title| title.program_id())
                             .unwrap_or(0);
                         let path = crate::storage::state_path(&launch.data, id, slot);
-                        let result = if matches!(command, Command::Save(_)) {
+                        let files = if matches!(command, Command::LoadAnyway(_)) {
+                            zakuro_core::state::Files::Trust
+                        } else {
+                            zakuro_core::state::Files::Check
+                        };
+                        let result = if loading {
+                            crate::storage::load(&path)
+                                .map_err(zakuro_core::state::LoadError::Refused)
+                                .and_then(|bytes| system.load_state_with(&bytes, files))
+                        } else {
                             system
                                 .save_state()
                                 .and_then(|bytes| crate::storage::save(&path, &bytes))
-                        } else {
-                            crate::storage::load(&path).and_then(|bytes| system.load_state(&bytes))
+                                .map_err(zakuro_core::state::LoadError::Refused)
                         };
                         match result {
                             Ok(()) => platform::message(
                                 app,
-                                &format!(
-                                    "{} slot {slot}",
-                                    if matches!(command, Command::Save(_)) {
-                                        "Saved"
-                                    } else {
-                                        "Loaded"
-                                    }
-                                ),
+                                &format!("{} slot {slot}", if loading { "Loaded" } else { "Saved" }),
                             ),
-                            Err(error) => platform::message(app, &error),
+                            // the player decides: Game asks, and sends LoadAnyway(slot) on yes
+                            Err(zakuro_core::state::LoadError::FilesChanged(why)) => {
+                                platform::ask_load_anyway(app, slot, &why)
+                            }
+                            Err(zakuro_core::state::LoadError::Refused(error)) => {
+                                platform::message(app, &error)
+                            }
                         }
                         audio = None;
                         input = Input::default();
@@ -859,8 +869,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 _ => {}
             }
         }
-        if let Some(window) = bridge::second_surface() {
+        if let Some((window, generation)) = bridge::second_surface() {
             second = None;
+            second_generation = generation;
             second_join_tried = false;
             second_rebuilds = 0;
             if settings.dual_display {
@@ -886,8 +897,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     match made {
                         Ok(external) => second = Some(external),
                         Err(error) => {
-                            platform::message(app, &format!("Second display unavailable: {error}"));
-                            platform::close_second_display(app);
+                            platform::close_second_display(app, second_generation, &format!("Second display unavailable: {error}"));
                         }
                     }
                 }
@@ -920,8 +930,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                             match Surface::new(window, &external_settings, driver.entry.clone()) {
                                 Ok(again) => second = Some(again),
                                 Err(error) => {
-                                    platform::message(app, &format!("Second display unavailable: {error}"));
-                                    platform::close_second_display(app);
+                                    platform::close_second_display(app, second_generation, &format!("Second display unavailable: {error}"));
                                     if let Some(main) = &mut surface {
                                         main.configure(&geometry::display(&settings, false, false));
                                     }
@@ -1217,10 +1226,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                                 Some(Err(rebuild)) => format!("{error}; rebuilding it failed: {rebuild}"),
                                 _ => error.to_string(),
                             };
-                            platform::message(app, &format!("Second display disconnected: {reason}"));
                             s.configure(&geometry::display(&settings, false, false));
                             bridge::clear_input();
-                            platform::close_second_display(app);
+                            platform::close_second_display(app, second_generation, &format!("Second display disconnected: {reason}"));
                         }
                     }
                 }

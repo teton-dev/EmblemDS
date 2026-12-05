@@ -49,6 +49,20 @@ final class SaveArchive {
         }
     }
 
+    /**
+     * Whether another process holds a title's save lock: the game's own (Game holds it while the game runs). False when
+     * nobody does or this process does (a setup, move or export), which lock alone can't tell apart. The probe takes the
+     * lock for a moment, under HELD so no thread of this process takes it in between.
+     */
+    static boolean heldElsewhere(File filesDir, String titleId) throws IOException {
+        Path path = parent(filesDir, titleId).resolve("save.lock");
+        synchronized (HELD) {
+            if (HELD.contains(path) || !Files.exists(path, NOFOLLOW)) return false;
+            try (Guard ignored = lock(filesDir, titleId)) { return false; }
+            catch (IOException e) { if (IN_USE.equals(e.getMessage())) return true; throw e; }
+        }
+    }
+
     static void recover(File filesDir, String titleId) throws IOException {
         Path parent = parent(filesDir, titleId), user = parent.resolve("user"), previous = parent.resolve("user.previous");
         checkDirectory(user); checkDirectory(previous);
@@ -122,6 +136,49 @@ final class SaveArchive {
             // Commit succeeded. A cleanup failure leaves an extra backup, not a failed restore.
             if (retired != null) cleanup(retired);
         } finally { cleanup(work); }
+    }
+
+    // An import picked while the game runs is restored at the game's next start, before any save opens. The picked ZIP
+    // is a draft until the player confirms; only a confirmed request is restored, and at most once: the start that
+    // takes it renames it first, so a kill mid-restore can't replay it and rotate the real saves out of user.previous.
+    private static final String IMPORT_DRAFT = "import.zip.part", IMPORT_REQUEST = "import.zip", IMPORT_TAKEN = "import.zip.taken";
+
+    /** Where Import saves copies the picked ZIP until the player confirms it. */
+    static Path importDraft(File filesDir, String titleId) throws IOException {
+        Path draft = parent(filesDir, titleId).resolve(IMPORT_DRAFT);
+        checkFile(draft);
+        return draft;
+    }
+
+    /** The player confirmed: the game's next start restores the draft. */
+    static void confirmImport(File filesDir, String titleId) throws IOException {
+        Path parent = parent(filesDir, titleId), request = parent.resolve(IMPORT_REQUEST);
+        checkFile(request);
+        Files.move(parent.resolve(IMPORT_DRAFT), request, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    static void discardImport(File filesDir, String titleId) throws IOException {
+        Files.deleteIfExists(importDraft(filesDir, titleId));
+    }
+
+    /**
+     * At the game's start, under the Guard: deletes drafts no one confirmed (their dialog is gone) and requests an
+     * earlier start took but didn't finish, and returns whether there was such an unfinished one.
+     */
+    static boolean dropInterruptedImport(File filesDir, String titleId) throws IOException {
+        Path parent = parent(filesDir, titleId);
+        for (String name : new String[]{IMPORT_DRAFT, IMPORT_TAKEN}) checkFile(parent.resolve(name));
+        Files.deleteIfExists(parent.resolve(IMPORT_DRAFT));
+        return Files.deleteIfExists(parent.resolve(IMPORT_TAKEN));
+    }
+
+    /** Takes the confirmed import for restoring (the caller deletes the returned file afterwards), or null when none waits. */
+    static Path takeImport(File filesDir, String titleId) throws IOException {
+        Path parent = parent(filesDir, titleId), request = parent.resolve(IMPORT_REQUEST), taken = parent.resolve(IMPORT_TAKEN);
+        checkFile(request); checkFile(taken);
+        if (!exists(request)) return null;
+        Files.move(request, taken, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        return taken;
     }
 
     /** A file or folder of a game's in-game saves, by its path below user/; refuses paths that leave it or pass a link. */
@@ -276,7 +333,7 @@ final class SaveArchive {
             for (int i = 0; i < part.length(); i++)
                 if (part.charAt(i) < 32 || ":*?\"<>|".indexOf(part.charAt(i)) >= 0)
                     throw new IOException("Unsafe ZIP character");
-            if (part.matches("(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\..*)?"))
+            if (ImportPlan.windowsReserved(part))
                 throw new IOException("Reserved ZIP component");
         }
     }
@@ -376,11 +433,12 @@ final class SaveArchive {
             for (CentralEntry expected : entries) {
                 ZipEntry entry = zip.getNextEntry();
                 if (entry == null || !entry.getName().equals(expected.raw)) throw new IOException("ZIP headers disagree");
-                if (expected.skip) { zip.closeEntry(); continue; }
-                boolean isManifest = expected.name.equals(MANIFEST);
+                // a skipped entry (macOS metadata, the wrapper folder) is still read through the size and checksum checks
+                // below, with nowhere to go: closeEntry() would inflate it unchecked
+                boolean isManifest = !expected.skip && expected.name.equals(MANIFEST);
                 ByteArrayOutputStream metadata = isManifest ? new ByteArrayOutputStream() : null;
                 FileOutputStream output = null;
-                if (!isManifest) {
+                if (!isManifest && !expected.skip) {
                     String relative = expected.name.substring(5);
                     Path target = staged.resolve(relative).normalize();
                     if (!target.startsWith(staged)) throw new IOException("Unsafe ZIP destination");

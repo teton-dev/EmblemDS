@@ -9,6 +9,8 @@ import java.util.zip.CRC32;
 
 /** Read-only source inspection. No destination or staging directory exists here. */
 final class ImportPlan {
+    /** The most folders an import walks into below the picked one (ZipSource and the 7z extractor bound names by it too). */
+    static final int MAX_DEPTH = 64;
     static final class Entry {
         final String id, name;
         final boolean directory;
@@ -60,7 +62,11 @@ final class ImportPlan {
                 || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf('\0') >= 0
                 || name.getBytes(StandardCharsets.UTF_8).length > 255)
             throw new IOException("Unsafe or unsupported document name");
+        if (windowsReserved(name)) throw new IOException("Unsupported document name (reserved on Windows): " + name);
     }
+    private static final java.util.regex.Pattern RESERVED = java.util.regex.Pattern.compile("(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\..*)?");
+    /** Whether Windows refuses name for a file or folder (CON, aux.txt...): a pack holding one can't be copied to a PC. */
+    static boolean windowsReserved(String name) { return RESERVED.matcher(name).matches(); }
     private static final class Scan {
         final boolean includeTextures;
         Scan(boolean includeTextures) { this.includeTextures = includeTextures; }
@@ -68,7 +74,7 @@ final class ImportPlan {
         final List<Item> assets = new ArrayList<>();
         int documents, textures, sysdata;
         void walk(Source source, String id, String kind, String relative, Set<String> ancestors, int depth) throws IOException {
-            if (id == null || id.isEmpty() || depth > 64 || !ancestors.add(id)) throw new IOException("Folder nesting or cycle limit");
+            if (id == null || id.isEmpty() || depth > MAX_DEPTH || !ancestors.add(id)) throw new IOException("Folder nesting or cycle limit");
             try {
                 List<Entry> entries = source.children(id);
                 if (entries == null) throw new IOException("Cannot read selected folder");

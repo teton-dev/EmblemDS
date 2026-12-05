@@ -63,25 +63,55 @@ pub(super) struct Clip {
 }
 
 impl Clip {
-    pub(super) fn open(dir: &Path, name: &str) -> Option<Clip> {
+    /// the clip of a movie of pairs pairs of frames whose pictures are of
+    /// size picture: none when the movie has none (its pictures are PNGs),
+    /// an error when its files say what can't be so. every unit is checked
+    /// to lie in the video and be no larger than a picture can encode to
+    /// before anything is read into a buffer that size.
+    pub(super) fn open(dir: &Path, name: &str, pairs: usize, picture: (u32, u32)) -> Result<Option<Clip>, String> {
         let path = dir.join(format!("{name}.h264"));
-        let index = std::fs::read(dir.join(format!("{name}.units"))).ok()?;
-        if !path.exists() || index.len() < 16 || index.len() % 8 != 0 {
-            return None;
+        let index_path = dir.join(format!("{name}.units"));
+        let (video, index) = (std::fs::metadata(&path), std::fs::metadata(&index_path));
+        let (video_len, index_len) = match (video, index) {
+            (Err(_), Err(_)) => return Ok(None),
+            (Ok(video), Ok(index)) => (video.len(), index.len()),
+            (Err(error), _) => return Err(format!("{}: {error}", path.display())),
+            (_, Err(error)) => return Err(format!("{}: {error}", index_path.display())),
+        };
+        // a unit for each pair at most, then the end
+        let most = (pairs as u64).saturating_add(1).saturating_mul(8);
+        if index_len < 16 || index_len % 8 != 0 || index_len > most {
+            return Err(format!("{name}.units is {index_len} bytes, not a whole number of 8-byte words from 16 to {most}"));
+        }
+        let index = std::fs::read(&index_path).map_err(|e| format!("{}: {e}", index_path.display()))?;
+        if index.len() as u64 != index_len {
+            return Err(format!("{name}.units changed while it was read"));
         }
         let units: Vec<(u64, bool)> = index
-            .chunks_exact(8)
-            .map(|word| u64::from_le_bytes(word.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| u64::from_le_bytes(*word))
             .map(|word| (word >> 1, word & 1 == 1))
             .collect();
         if units.windows(2).any(|pair| pair[1].0 < pair[0].0) || !units[0].1 {
-            log::warn!("HD movies: {name}.units is out of order or doesn't start on a key frame");
-            return None;
+            return Err(format!("{name}.units is out of order or doesn't start on a key frame"));
         }
-        Some(Clip { path, units })
+        // the units index exactly the stream, so the last word is its end
+        let end = units[units.len() - 1].0;
+        if end > video_len {
+            return Err(format!("{name}.units reaches byte {end} of a {video_len}-byte {name}.h264"));
+        }
+        // H.264's largest coding of a picture is uncompressed (I_PCM), 1.5
+        // bytes a pixel at 4:2:0: twice the pixels leaves room for headers
+        let largest = picture.0 as u64 * picture.1 as u64 * 2;
+        if let Some(at) = units.windows(2).position(|pair| pair[1].0 - pair[0].0 > largest) {
+            return Err(format!("{name}.units has a {}-byte unit {at}, more than a {}x{} picture codes to", units[at + 1].0 - units[at].0, picture.0, picture.1));
+        }
+        Ok(Some(Clip { path, units }))
     }
 
-    /// how many access units, pictures, it has.
+    /// how many access units, pictures, it has: open made sure of one at least.
     pub(super) fn len(&self) -> usize {
         self.units.len() - 1
     }
@@ -234,12 +264,14 @@ fn play(shared: &Arc<(Mutex<Wanted>, Condvar)>, movies: &Weak<Movies>) -> Result
             log::debug!("HD movies: {} from unit {next} for pair {pair}", movies.movies[movie].name);
             playing = Some(Playing { movie, file, next, decoded: None });
         }
+        // a seek is made whenever nothing is playing
         let at = playing.as_mut().expect("playing after a seek");
         if at.next >= clip.len() {
             // past the end, the last pictures are out
             at.decoded = Some(clip.len() as u32 - 1);
             continue;
         }
+        // open checked the unit lies in the video and is of a size a picture can be
         let (start, end) = (clip.units[at.next].0, clip.units[at.next + 1].0);
         let mut unit = vec![0u8; (end - start) as usize];
         at.file.seek(SeekFrom::Start(start)).and_then(|_| at.file.read_exact(&mut unit)).map_err(|e| e.to_string())?;
@@ -448,11 +480,38 @@ mod tests {
             .flat_map(|&(at, key)| (at << 1 | key as u64).to_le_bytes())
             .collect();
         std::fs::write(dir.join("M.units"), words).unwrap();
-        let clip = Clip::open(&dir, "M").unwrap();
+        let clip = Clip::open(&dir, "M", 4, (400, 240)).unwrap().unwrap();
         assert_eq!(clip.len(), 4);
         assert_eq!(clip.key_before(1), 0);
         assert_eq!(clip.key_before(3), 2);
         assert_eq!(clip.key_before(9), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clips_that_claim_more_than_they_hold_are_refused() {
+        let dir = std::env::temp_dir().join(format!("zakuro-bad-clip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |words: &[(u64, bool)], video: usize, pairs: usize| {
+            std::fs::write(dir.join("M.h264"), vec![0u8; video]).unwrap();
+            let words: Vec<u8> = words.iter().flat_map(|&(at, key)| (at << 1 | key as u64).to_le_bytes()).collect();
+            std::fs::write(dir.join("M.units"), words).unwrap();
+            Clip::open(&dir, "M", pairs, (400, 240)).map(|clip| clip.map(|clip| clip.len()))
+        };
+        assert_eq!(open(&[(0, true), (10, false), (40, false)], 40, 2), Ok(Some(2)));
+        // a unit far larger than the video, as the review's pack had: refused before any read
+        assert!(open(&[(0, true), (1 << 40, false)], 40, 1).unwrap_err().contains("reaches byte"));
+        // in the video, but larger than any 400x240 picture codes to
+        let big = 400 * 240 * 2 + 1;
+        assert!(open(&[(0, true), (big, false)], big as usize, 1).unwrap_err().contains("more than"));
+        // more units than the movie has pairs
+        assert!(open(&[(0, true), (10, false), (20, false), (40, false)], 40, 2).unwrap_err().contains("bytes"));
+        assert!(open(&[(10, true), (0, false)], 40, 1).unwrap_err().contains("out of order"));
+        // half a clip is a damaged one, none at all is a movie of PNGs
+        std::fs::remove_file(dir.join("M.units")).unwrap();
+        assert!(Clip::open(&dir, "M", 1, (400, 240)).is_err());
+        std::fs::remove_file(dir.join("M.h264")).unwrap();
+        assert_eq!(Clip::open(&dir, "M", 1, (400, 240)).map(|clip| clip.is_some()), Ok(false));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -202,6 +202,12 @@ impl Material {
         }
     }
 
+    /// the picture read now on this thread, apart from the one the GPU
+    /// gets: for a picture shown outside the game, such as the picker's logo.
+    pub fn read_now(&self, kept: u32) -> Result<Picture, String> {
+        read_png(&self.path, self.flipped, kept)
+    }
+
     fn read(&self, kept: u32) {
         // A panic in a reader task would leave the texture in Reading for good (and rayon aborts on one in a spawned task).
         let read = std::panic::catch_unwind(|| read_png(&self.path, self.flipped, kept)).unwrap_or_else(|_| Err("the decoder panicked".into()));

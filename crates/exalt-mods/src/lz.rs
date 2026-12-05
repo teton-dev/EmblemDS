@@ -1,17 +1,23 @@
 // Vendored unchanged from the Fire Emblem: Awakening recompilation project 1.0.17
 // (https://github.com/Zelkin1/fe-awakening-recomp, source/zakuro/crates/zakuro/src/lz.rs), MIT License,
 // Copyright (c) 2026 the authors of the Fire Emblem: Awakening recompilation project. See NOTICE.md.
+// Changed since: unpacking refuses short headers and impossible sizes instead of panicking or
+// reserving whatever a damaged header claims.
 //! Packs and unpacks the LZ compression of the files of the game.
 //! The game uses the LZ10 and LZ11 formats, and the LZ13 wrapper around LZ11.
 
 use std::collections::HashMap;
+
+/// The most a file may unpack to. A 3DS game has at most 124 MiB of memory to unpack into, so a
+/// header claiming more is damage, and must not reserve it.
+const MAX_UNPACKED: usize = 128 << 20;
 
 /// Unpacks a file of the game by the first byte of its header.
 /// Data that does not start with a known compression byte is returned unchanged.
 pub fn unpack(data: &[u8]) -> Result<Vec<u8>, String> {
     match data.first() {
         // LZ13 is a four byte header in front of an LZ11 stream.
-        Some(0x13) => lz11_unpack(&data[4..]),
+        Some(0x13) => lz11_unpack(data.get(4..).ok_or("an LZ13 header ends early")?),
         Some(0x10 | 0x11) => lz11_unpack(data),
         _ => Ok(data.to_vec()),
     }
@@ -20,13 +26,17 @@ pub fn unpack(data: &[u8]) -> Result<Vec<u8>, String> {
 /// Unpacks one LZ10 or LZ11 stream, where the first byte of the stream names the format.
 fn lz11_unpack(src: &[u8]) -> Result<Vec<u8>, String> {
     let short = || "an LZ stream ends early".to_owned();
-    let kind = src[0];
+    let header = src.get(..4).ok_or_else(short)?;
+    let kind = header[0];
     // The unpacked size is three bytes, little endian.
-    let (mut length, mut at) = (src[1] as usize | (src[2] as usize) << 8 | (src[3] as usize) << 16, 4);
+    let (mut length, mut at) = (header[1] as usize | (header[2] as usize) << 8 | (header[3] as usize) << 16, 4);
     // A size of zero means that the real size follows as four more bytes.
     if length == 0 {
         length = u32::from_le_bytes(src.get(4..8).ok_or_else(short)?.try_into().unwrap()) as usize;
         at = 8;
+    }
+    if length > MAX_UNPACKED {
+        return Err(format!("an LZ stream claims to unpack to {length} bytes, more than a game holds"));
     }
     let mut out = Vec::with_capacity(length);
     let byte = |at: usize| src.get(at).copied().ok_or_else(short);
@@ -181,5 +191,15 @@ mod tests {
         let packed = lz13(&data);
         assert!(packed.len() < data.len() / 4);
         assert_eq!(unpack(&packed).unwrap(), data);
+    }
+
+    /// Damaged headers are errors, not panics or a reservation of what they claim.
+    #[test]
+    fn damaged_headers_are_refused() {
+        for short in [&[0x13][..], &[0x13, 1, 0], &[0x13, 0, 0, 0, 0x11, 4], &[0x11, 4], &[0x10]] {
+            assert!(unpack(short).is_err(), "{short:?}");
+        }
+        // a size of zero, then 0xFFFFFFFF in the four bytes after it
+        assert!(unpack(&[0x11, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0]).unwrap_err().contains("more than a game holds"));
     }
 }

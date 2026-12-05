@@ -10,7 +10,11 @@ param(
     [ValidateSet('zakuroishi','exalt')][string]$Flavor = 'zakuroishi',
     # FFmpeg for arm64 Android (android/scripts/build-ffmpeg.sh's prefix): ships libexalt_ffmpeg.so and FFmpeg's
     # libraries, which HD movie import decodes with; without it the import says it isn't available
-    [string]$FFmpeg = ''
+    [string]$FFmpeg = '',
+    # a release build ("1.0" or "v1.0", the release's tag): needs -Flavor exalt and the release key, and android/exalt's
+    # manifest must already carry this versionName (with a raised versionCode), or players would be offered an update
+    # the in-app updater can't install
+    [string]$ReleaseVersion = ''
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -23,6 +27,19 @@ if (!$Ndk) { $Ndk = Join-Path $repo 'build/toolchain/android-ndk-r27c' }
 if (!$CMake) { $CMake = Join-Path $repo 'build/toolchain/cmake-3.31.6-windows-x86_64/bin/cmake.exe' }
 if (!$OutputDirectory) { $OutputDirectory = Join-Path $repo 'build/android-windows' }
 $out = [IO.Path]::GetFullPath($OutputDirectory)
+if ($ReleaseVersion) {
+    $version = $ReleaseVersion -replace '^v',''
+    if ($Flavor -ne 'exalt') { throw "-ReleaseVersion $ReleaseVersion needs -Flavor exalt" }
+    $releaseKey = Join-Path $out 'private-signing/exaltds-release.p12'
+    if (!(Test-Path -LiteralPath $releaseKey)) { throw "Release $version must be signed with the release key, and $releaseKey is missing" }
+    $releaseManifest = Join-Path $repo 'android/exalt/AndroidManifest.xml'
+    $manifestRoot = ([xml](Get-Content -Raw -LiteralPath $releaseManifest)).DocumentElement
+    $androidNs = 'http://schemas.android.com/apk/res/android'
+    $manifestVersion = $manifestRoot.GetAttribute('versionName',$androidNs)
+    if ($manifestVersion -ne $version) {
+        throw "Release $version, but $releaseManifest has versionName $manifestVersion (versionCode $($manifestRoot.GetAttribute('versionCode',$androidNs))): raise versionName and versionCode there first"
+    }
+}
 $ndkBin = Join-Path $Ndk 'toolchains/llvm/prebuilt/windows-x86_64/bin'
 $tools = Join-Path $Sdk "build-tools/$BuildTools"
 $androidJar = Join-Path $Sdk "platforms/$Platform/android.jar"

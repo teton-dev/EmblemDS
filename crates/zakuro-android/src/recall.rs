@@ -66,7 +66,9 @@ const WIN_RULE: u32 = 0x7_0000;
 const CHANGING_PHASE: u32 = 0x8000_0000;
 /// the turns Recall Fate can go back over (the oldest turn goes first, whole)
 const MAX_TURNS: usize = 5;
-/// and at most this many bytes of checkpoints, however few turns that is
+/// and at most this many bytes, counting the checkpoints (those still compressing by what their
+/// threads hold), the copy of memory kept for the next key and the page hashes. Past it the oldest
+/// turn goes; with only one turn left, its oldest actions (see `pages::next_trim`)
 const MAX_BYTES: usize = 512 << 20;
 const WATCH_WORDS: usize = 0x30 / 4;
 const FRAME_COUNTER_WORD: usize = 0x18 / 4;
@@ -213,6 +215,19 @@ struct Checkpoint {
     packed: pages::Packed,
     /// the units when it was taken
     units: HashMap<u32, Seen>,
+    /// what its thread holds while compressing: the memory and console it copied
+    pending_bytes: usize,
+}
+
+impl Checkpoint {
+    /// the bytes it holds now: compressed once ready, else what its thread copied
+    fn held(&self) -> pages::Held {
+        match self.packed {
+            pages::Packed::Packing(_) => pages::Held { turn: self.turn, bytes: self.pending_bytes, ready: false },
+            pages::Packed::Ready { .. } => pages::Held { turn: self.turn, bytes: self.packed.bytes(), ready: true },
+            pages::Packed::Failed => pages::Held { turn: self.turn, bytes: 0, ready: false },
+        }
+    }
 }
 
 pub struct Recall {
@@ -233,8 +248,10 @@ pub struct Recall {
     /// (a key's once its thread is done)
     hashes: Option<pages::Hashes>,
     /// the copy of memory the last key was made from, kept for the next key's copy (~135 MB, so
-    /// a turn's start need not touch new memory)
+    /// a turn's start need not touch new memory); freed when no battle is under way
     snapshot: Option<pages::Memories>,
+    /// the memories' lengths, for merging deltas
+    sizes: [usize; pages::MEMORIES],
     /// actions, oldest first: (entry, the checkpoint id before it)
     actions: Vec<Entry>,
     next_id: u32,
@@ -249,10 +266,15 @@ pub struct Recall {
 }
 
 impl Recall {
-    pub fn new() -> Recall {
+    /// `enabled`: whether Naga's Tear is switched on for this game (Game.recallFate); when it is
+    /// not, nothing is saved and the game's menu has nothing to go back to
+    pub fn new(enabled: bool) -> Recall {
+        if !enabled {
+            log::info!("Recall Fate: off, Naga's Tear is not switched on for this game");
+        }
         let watch = crate::platform::system_property(c"debug.zakuro.recall_watch").as_deref() == Some("1");
         let recall = Recall {
-            on: true,
+            on: enabled,
             checked_title: false,
             watch,
             battle: 0,
@@ -263,6 +285,7 @@ impl Recall {
             actions: Vec::new(),
             hashes: None,
             snapshot: None,
+            sizes: [0; pages::MEMORIES],
             max_turns: crate::platform::system_property(c"debug.zakuro.recall_turns")
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .filter(|n| (1..=20).contains(n))
@@ -334,6 +357,8 @@ impl Recall {
         }
         self.state_loaded = false;
         if battle == 0 {
+            // no battle, so no key to come soon: the copy kept for one goes
+            self.snapshot = None;
             return;
         }
         let flags = system.memory.peek32(battle + FLAGS);
@@ -403,27 +428,32 @@ impl Recall {
         let saved = start.elapsed();
         let phys = &system.memory.phys;
         let memories: [&[u8]; pages::MEMORIES] = [&phys.fcram, &phys.vram, &phys.dsp_ram, &phys.axi_wram];
+        self.sizes = memories.map(<[u8]>::len);
         let same_turn = self.checkpoints.last().is_some_and(|c| c.turn == turn);
         let id = self.next_id;
         self.next_id += 1;
-        let (work, what): (Box<dyn FnOnce() -> pages::Packing + Send>, String) = match (&mut self.hashes, same_turn) {
+        let (work, what, pending_bytes): (Box<dyn FnOnce() -> pages::Packing + Send>, String, usize) = match (&mut self.hashes, same_turn) {
             (Some(hashes), true) => {
                 let changed = pages::delta(memories, hashes);
                 let what = format!("delta of {:.2} MB copied", changed.bytes() as f64 / 1048576.0);
-                (Box::new(move || pages::Packing { state: lz4_flex::compress_prepend_size(&core), pages: changed.compress(), key: None }), what)
+                let pending_bytes = core.len() + changed.bytes();
+                (Box::new(move || pages::Packing { state: lz4_flex::compress_prepend_size(&core), pages: changed.compress(), key: None }), what, pending_bytes)
             }
             _ => {
                 // the next delta goes by the key's hashes, which its thread works out
                 self.hashes = None;
                 let mut snapshot = self.snapshot.take().unwrap_or_default();
                 pages::copy(memories, &mut snapshot);
-                let what = format!("key, {:.2} MB of memory copied", snapshot.iter().map(Vec::len).sum::<usize>() as f64 / 1048576.0);
+                let copied = snapshot.iter().map(Vec::len).sum::<usize>();
+                let what = format!("key, {:.2} MB of memory copied", copied as f64 / 1048576.0);
+                let pending_bytes = core.len() + copied;
                 (
                     Box::new(move || {
                         let (pages, hashes) = pages::key(pages::refs(&snapshot));
                         pages::Packing { state: lz4_flex::compress_prepend_size(&core), pages, key: Some((hashes, snapshot)) }
                     }),
                     what,
+                    pending_bytes,
                 )
             }
         };
@@ -445,7 +475,7 @@ impl Recall {
                 return;
             }
         };
-        self.checkpoints.push(Checkpoint { id, turn, packed, units: self.units.clone() });
+        self.checkpoints.push(Checkpoint { id, turn, packed, units: self.units.clone(), pending_bytes });
         self.trim();
         self.publish();
         log::info!(
@@ -474,10 +504,16 @@ impl Recall {
         }
     }
 
-    /// what the checkpoints keep, those still compressing not counted (they are, at the next
-    /// checkpoint's trim)
+    /// what the checkpoints hold, those still compressing by what their threads copied
     fn kept_bytes(&self) -> usize {
-        self.checkpoints.iter().map(|c| c.packed.bytes()).sum()
+        self.checkpoints.iter().map(|c| c.held().bytes).sum()
+    }
+
+    /// what is kept beside the checkpoints for the next ones: the copy of memory and the hashes
+    fn scratch_bytes(&self) -> usize {
+        let snapshot = self.snapshot.as_ref().map_or(0, |s| s.iter().map(Vec::len).sum());
+        let hashes = self.hashes.as_ref().map_or(0, |h| h.iter().map(|m| m.len() * std::mem::size_of::<u64>()).sum());
+        snapshot + hashes
     }
 
     fn turns_kept(&self) -> usize {
@@ -486,15 +522,53 @@ impl Recall {
         turns.len()
     }
 
-    /// keeps the newest MAX_TURNS turns (and under MAX_BYTES), dropping the oldest turn whole, so
-    /// every turn kept starts with its key and lists all its actions
+    /// keeps the newest MAX_TURNS turns and MAX_BYTES (next_trim): the oldest turn goes whole, so
+    /// every turn kept starts with its key; in the only turn left, its oldest actions go
     fn trim(&mut self) {
-        while self.turns_kept() > self.max_turns || (self.kept_bytes() > MAX_BYTES && self.turns_kept() > 1) {
-            let oldest = self.checkpoints[0].turn;
-            let gone: Vec<u32> = self.checkpoints.iter().take_while(|c| c.turn == oldest).map(|c| c.id).collect();
-            self.checkpoints.drain(..gone.len());
-            self.actions.retain(|a| !gone.contains(&a.id));
+        loop {
+            let held: Vec<pages::Held> = self.checkpoints.iter().map(Checkpoint::held).collect();
+            match pages::next_trim(&held, self.scratch_bytes(), self.max_turns, MAX_BYTES) {
+                None => return,
+                Some(pages::Trim::OldestTurn) => {
+                    let oldest = self.checkpoints[0].turn;
+                    let gone: Vec<u32> = self.checkpoints.iter().take_while(|c| c.turn == oldest).map(|c| c.id).collect();
+                    self.checkpoints.drain(..gone.len());
+                    self.actions.retain(|a| !gone.contains(&a.id));
+                }
+                Some(pages::Trim::MergeAction(at)) => {
+                    if let Err(error) = self.merge_into_next(at) {
+                        log::error!("Recall Fate: over {} MB in turn {}, and checkpoint {} cannot be merged away: {error}", MAX_BYTES >> 20, self.checkpoints[at].turn, self.checkpoints[at].id);
+                        return;
+                    }
+                }
+                Some(pages::Trim::Over) => {
+                    log::warn!(
+                        "Recall Fate: {:.1} MB kept (and {:.1} MB beside them), over {} MB, but only turn {}'s start and newest checkpoint are left",
+                        self.kept_bytes() as f64 / 1048576.0,
+                        self.scratch_bytes() as f64 / 1048576.0,
+                        MAX_BYTES >> 20,
+                        self.checkpoints[0].turn
+                    );
+                    return;
+                }
+            }
         }
+    }
+
+    /// drops the checkpoint at `at` (an action's), its pages merged into the next one's so the
+    /// chain from the turn's key still rebuilds it; the action that started there can no longer
+    /// be gone back to
+    fn merge_into_next(&mut self, at: usize) -> Result<(), String> {
+        let start = std::time::Instant::now();
+        let (_, older) = self.checkpoints[at].packed.ready()?;
+        let (_, newer) = self.checkpoints[at + 1].packed.ready()?;
+        let merged = pages::merge(older, newer, self.sizes)?;
+        let pages::Packed::Ready { pages, .. } = &mut self.checkpoints[at + 1].packed else { unreachable!("read above") };
+        *pages = merged;
+        let gone = self.checkpoints.remove(at).id;
+        self.actions.retain(|a| a.id != gone);
+        log::info!("Recall Fate: checkpoint {gone} merged into the next to keep under {} MB, in {:.0} ms", MAX_BYTES >> 20, start.elapsed().as_secs_f64() * 1000.0);
+        Ok(())
     }
 
     fn clear(&mut self) {

@@ -53,6 +53,16 @@ public final class GameStorageCheck {
         require(read(new File(parts.get(3).internal, "Feet/romfs/x.bin")).equals("feet"), "the layer reads through its link");
     }
 
+    /** Where a move keeps its record: the game's version folder. */
+    static File record(List<GameStorage.Part> parts) { return new File(parts.get(0).internal.getParentFile(), GameStorage.MOVING_RECORD); }
+
+    static void copyDir(File from, File to) throws IOException {
+        if (from.isDirectory()) {
+            GameImport.mkdir(to);
+            for (File k : from.listFiles()) copyDir(k, new File(to, k.getName()));
+        } else Files.copy(from.toPath(), to.toPath());
+    }
+
     static boolean linksWork(File root) {
         try {
             File target = new File(root, "probe-target");
@@ -70,7 +80,7 @@ public final class GameStorageCheck {
             // stopped while copying: nothing changes and no copy is left
             List<GameStorage.Part> parts = game(new File(root, "stopped"));
             GameStorage.stop = true;
-            try { GameStorage.moveParts(parts, card, true, Long.MAX_VALUE, null); throw new AssertionError("a stopped move finished"); }
+            try { GameStorage.moveParts(parts, card, true, Long.MAX_VALUE, null, record(parts)); throw new AssertionError("a stopped move finished"); }
             catch (IOException expected) { require(expected.getMessage().startsWith("Stopped"), "says it stopped: " + expected.getMessage()); }
             finally { GameStorage.stop = false; }
             requireInternal(parts);
@@ -78,7 +88,7 @@ public final class GameStorageCheck {
             require(left == null || left.length == 0, "no copy is left on the card: " + Arrays.toString(left));
 
             // not enough room: refused before anything is copied
-            try { GameStorage.moveParts(parts, card, true, 0, null); throw new AssertionError("moved without room"); }
+            try { GameStorage.moveParts(parts, card, true, 0, null, record(parts)); throw new AssertionError("moved without room"); }
             catch (IOException expected) { require(expected.getMessage().startsWith("Moving needs"), "says how much room: " + expected.getMessage()); }
             requireInternal(parts);
 
@@ -89,43 +99,61 @@ public final class GameStorageCheck {
 
             // there and back
             parts = game(new File(root, "moved"));
-            GameStorage.moveParts(parts, card, true, Long.MAX_VALUE, null);
+            GameStorage.moveParts(parts, card, true, Long.MAX_VALUE, null, record(parts));
             requireOnCard(parts, card);
             require(!new File(parts.get(0).internal.getParentFile(), "game.emblem-switching").exists(), "the old internal copy went");
-            GameStorage.moveParts(parts, card, true, Long.MAX_VALUE, null); // again: nothing to do
+            GameStorage.moveParts(parts, card, true, Long.MAX_VALUE, null, record(parts)); // again: nothing to do
             requireOnCard(parts, card);
-            GameStorage.moveParts(parts, card, false, Long.MAX_VALUE, null);
+            GameStorage.moveParts(parts, card, false, Long.MAX_VALUE, null, record(parts));
             requireInternal(parts);
             require(!card.exists(), "the card's folder went with the last part");
 
             // a crash after a part was switched out and before its new copy was in: put back
             File game = parts.get(0).internal, switching = new File(game.getParentFile(), "game.emblem-switching");
             Files.move(game.toPath(), switching.toPath());
-            GameStorage.recover(parts, null);
+            GameStorage.recover(parts, null, record(parts));
             requireInternal(parts);
 
             // a crash after moving to the card, before the old internal copy went: it goes now
-            GameStorage.moveParts(parts, card, true, Long.MAX_VALUE, null);
+            GameStorage.moveParts(parts, card, true, Long.MAX_VALUE, null, record(parts));
             write(new File(switching, "game.3ds"), "old");
-            GameStorage.recover(parts, card);
+            GameStorage.recover(parts, card, record(parts));
             require(!switching.exists(), "the old internal copy went");
             requireOnCard(parts, card);
 
             // a crash after moving back, before the card's copy went: the card's copy goes, not the internal one
             File cardGame = new File(card, "game");
-            GameStorage.moveParts(parts, card, false, Long.MAX_VALUE, null);
+            GameStorage.moveParts(parts, card, false, Long.MAX_VALUE, null, record(parts));
             GameImport.mkdir(cardGame);
             write(new File(cardGame, "game.3ds"), "old");
             Files.createSymbolicLink(switching.toPath(), cardGame.toPath());
-            GameStorage.recover(parts, card);
+            GameStorage.recover(parts, card, record(parts));
             require(!Files.exists(switching.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) && !cardGame.exists(), "the card's old copy went");
             requireInternal(parts);
 
             // copies a stopped move left are deleted
             write(new File(card, "mods.emblem-copying/x"), "partial");
             write(new File(parts.get(2).internal.getParentFile(), "mods.emblem-copying/x"), "partial");
-            GameStorage.recover(parts, card);
+            GameStorage.recover(parts, card, record(parts));
             require(!new File(card, "mods.emblem-copying").exists() && !new File(parts.get(2).internal.getParentFile(), "mods.emblem-copying").exists(), "partial copies went");
+            // closed while switching over to the card, after every copy was complete (the record is there): the
+            // move finishes, so no part stays behind on internal storage while others are on the card
+            require(!record(parts).exists(), "a finished move leaves no record");
+            for (GameStorage.Part p : parts) copyDir(p.internal, new File(card, p.name + ".emblem-copying"));
+            Files.write(record(parts).toPath(), ("card\n" + card.getAbsolutePath() + "\n").getBytes(StandardCharsets.UTF_8));
+            File gameSwitching = new File(game.getParentFile(), "game.emblem-switching");
+            Files.move(game.toPath(), gameSwitching.toPath());
+            Files.move(new File(card, "game.emblem-copying").toPath(), new File(card, "game").toPath());
+            GameStorage.recover(parts, card, record(parts));
+            requireOnCard(parts, card);
+            require(!record(parts).exists() && !gameSwitching.exists(), "the record and the old copies went");
+
+            // the same back to internal storage, closed before the first part switched
+            for (GameStorage.Part p : parts) copyDir(p.internal, new File(p.internal.getParentFile(), p.internal.getName() + ".emblem-copying"));
+            Files.write(record(parts).toPath(), ("internal\n" + card.getAbsolutePath() + "\n").getBytes(StandardCharsets.UTF_8));
+            GameStorage.recover(parts, card, record(parts));
+            requireInternal(parts);
+            require(!record(parts).exists() && !card.exists(), "the card's copies went");
             System.out.println("GameStorageCheck: all passed");
         } finally {
             GameImport.remove(root);

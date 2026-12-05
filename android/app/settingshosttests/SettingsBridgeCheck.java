@@ -34,11 +34,21 @@ public final class SettingsBridgeCheck {
                     || !Pattern.compile("\\b"+i+"\\s*=>\\s*Command::"+commands[i]+"\\b").matcher(rust).find())
                 throw new AssertionError("Java/Rust command mismatch: "+commands[i]);
         }
-        for(String callback:new String[]{"updateNativeStats","showNativeMessage","showNativeError","showPauseMenu","closeSecondDisplay","showKeyboard"})
+        if(!Pattern.compile("\\bLOAD_ANYWAY\\s*=\\s*9\\b").matcher(java).find() || !Pattern.compile("\\b9\\s*=>\\s*Command::LoadAnyway\\b").matcher(rust).find())
+            throw new AssertionError("Java/Rust command mismatch: LoadAnyway");
+        // a wrong descriptor fails silently on the device (platform.rs discards the call's error)
+        if(!java.contains("void askLoadAnyway(int slot, String why)") || !platform.contains("\"askLoadAnyway\","))
+            throw new AssertionError("Load-anyway callback out of step: askLoadAnyway(int, String)");
+        for(String callback:new String[]{"updateNativeStats","showNativeMessage","showNativeError","showPauseMenu","closeSecondDisplay","showKeyboard","askLoadAnyway"})
             if(!java.contains("void "+callback+"(") || !platform.contains("\""+callback+"\""))
                 throw new AssertionError("Missing callback: "+callback);
         if (!java.contains("String prepareSaves()") || !platform.contains("\"prepareSaves\", \"()Ljava/lang/String;\""))
             throw new AssertionError("Missing save-access startup callback");
+        // a wrong descriptor fails silently on the device (platform.rs discards the call's error)
+        if (!java.contains("void closeSecondDisplay(int generation, String reason)") || !platform.contains("\"closeSecondDisplay\",")
+                || !platform.contains("\"(ILjava/lang/String;)V\"") || !java.contains("void nativeSecondSurface(android.view.Surface surface, int generation)")
+                || !Pattern.compile("surface: JObject<'_>,\\s*generation: jint,").matcher(rust).find())
+            throw new AssertionError("Second-display callbacks out of step: closeSecondDisplay(int, String) and nativeSecondSurface(Surface, int)");
         if (!java.contains("void startPerformanceHints(int[] tids, long targetNanos)")
                 || !platform.contains("\"([IJ)V\"") || !platform.contains("JValue::Long(target_nanos)"))
             throw new AssertionError("Performance hint target signature mismatch");

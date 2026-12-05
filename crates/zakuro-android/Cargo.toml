@@ -25,6 +25,10 @@ zakuro-core = { path = "../zakuro-core" }
 # cart_art's real_dumps test reads dumps as setup and the picker do
 zakuro-fs = { path = "../zakuro-fs" }
 exalt-mods = { path = "../exalt-mods" }
+# backdrop's texture-pack look-up logs what it found
+log = "0.4"
+# backdrop's tests write a texture pack's picture
+png = "0.18.1"
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
