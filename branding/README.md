@@ -15,3 +15,10 @@ The visible app name is Zakuroishi. Package `io.github.zakuro.android`, JNI name
 deep links, frontend reference identifiers, backup formats and existing export
 folder names stay stable so upgrades retain installed games and saves. Credits
 to the upstream Zakuro project retain its original name.
+
+## EmblemDS
+
+`emblemds-banner.svg` (the README banner, 1600×400) and `emblemds-icon.svg` (a 512×512 icon) are the EmblemDS logo:
+an ember on a heraldic shield. The lettering is Noto Serif Bold (SIL Open Font License), converted to outlines, so the
+SVGs need no font. `docs/screenshots/emblemds-banner.png` and `emblemds-icon.png` are renders of them reduced to 256
+colours. The app's launcher icon is unchanged.
