@@ -16,6 +16,7 @@ $sources += "$PSScriptRoot/FrontendReferenceCheck.java"
 $sources += "$PSScriptRoot/IisuConfigCheck.java"
 $sources += "$PSScriptRoot/DebugSettingsCheck.java"
 $sources += "$repo/android/app/tests/NativeFixture.java"
+$sources += "$repo/android/app/tests/SetupRecoveryCheck.java"
 $sources += "$repo/android/app/tests/GameImportCheck.java"
 $sources += "$repo/android/app/tests/ImportPlanCheck.java"
 $sources += "$repo/android/app/tests/NativeLibraryCheck.java"
@@ -29,6 +30,7 @@ $checks = @(
     @('DriverPackageCheck', $null, 'Driver package checks failed'),
     @('FrontendReferenceCheck', $null, 'Frontend reference checks failed'),
     @('DebugSettingsCheck', $null, 'Debug settings checks failed'),
+    @('SetupRecoveryCheck', $null, 'Setup recovery checks failed'),
     @('GameImportCheck', $null, 'Game import checks failed'),
     @('ImportPlanCheck', $null, 'Import plan checks failed'),
     @('NativeLibraryCheck', $null, 'Native library checks failed'),

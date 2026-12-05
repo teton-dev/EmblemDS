@@ -817,6 +817,8 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     }
 
     private void launchNow(String id) {
+        // also the auto-start's way in; on this thread, as it is a few file checks unless a setup or move was cut short
+        GameImport.recoverBeforeLaunch(this, id);
         try {
             EmblemGames.setCurrent(this, id);
             GameLaunch.start(this, GameLaunch.intent(this, id));

@@ -296,6 +296,7 @@ public final class ExaltHome extends Activity {
         android.content.Context app = getApplicationContext();
         new Thread(() -> {
             GamePicker.endOtherGame(app, game);
+            GameImport.recoverBeforeLaunch(app, game);
             runOnUiThread(() -> {
                 busy = false;
                 try {
