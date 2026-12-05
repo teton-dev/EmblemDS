@@ -85,7 +85,7 @@ It's still experimental, so keep regular saves as you normally would.
 <p align="center"><img src="docs/screenshots/hd-awakening.jpg" alt="Awakening: a conversation with the original textures and with an HD texture pack" width="900"></p>
 <p align="center"><img src="docs/screenshots/hd-echoes.jpg" alt="Shadows of Valentia: a conversation with the original textures and with an HD texture pack" width="900"></p>
 <p align="center"><img src="docs/screenshots/hd-fates.jpg" alt="Fates: a conversation with the original textures and with an HD texture pack" width="900"></p>
-<p align="center"><sub>Left: the original textures. Right: an HD texture pack. Both at 4× resolution on the AYN Thor.</sub></p>
+<p align="center"><sub>The same moment with the original textures and with an HD texture pack, at 4× resolution on the AYN Thor; below each, one face enlarged.</sub></p>
 
 Every game takes an HD texture pack made for Citra or Azahar. In the sidebar, open **Mods / textures** and choose
 **Import texture pack…**, then pick the pack's folder, ZIP or 7z. On the Retroid Pocket Duo, a pack with 6,700 pictures had no measurable cost in
@@ -134,7 +134,7 @@ option removes it, so characters and grass stay crisp without a halo and without
   and GPU drivers.
 - **Updates from inside the app.**
 
-<sub>The screenshots here use HD texture packs that are not included: the [AAHD texture pack](https://gamebanana.com/mods/400809) for Awakening, and community packs for Shadows of Valentia and Fates.</sub>
+<sub>The screenshots here use HD texture packs that are not included: the [AAHD texture pack](https://gamebanana.com/mods/400809) for Awakening, mikeyX's texture pack for Shadows of Valentia, and the Combined HD Pack for Fates.</sub>
 
 ## Where it's going
 
