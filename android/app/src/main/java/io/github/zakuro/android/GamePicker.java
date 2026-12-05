@@ -537,7 +537,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
 
     // --- the strip: which game is chosen ---------------------------------------------------------------
 
-    /** [ the game before | the chosen game, at half the width, its logo and name | the game after ], going round. */
+    /** [ the game before | the chosen game, at half the width, its logo (its name without one) | the game after ], going round. */
     private View strip(Context context) {
         LinearLayout strip = new LinearLayout(context);
         strip.setOrientation(LinearLayout.HORIZONTAL);
@@ -546,7 +546,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         int count = EmblemGames.ALL.length;
         int before = (game - 1 + count) % count, after = (game + 1) % count;
         strip.addView(stripCell(context, before, false), new LinearLayout.LayoutParams(0, dp(context, 72), 1));
-        LinearLayout.LayoutParams middle = new LinearLayout.LayoutParams(0, dp(context, 96), 2);
+        LinearLayout.LayoutParams middle = new LinearLayout.LayoutParams(0, dp(context, 72), 2);
         middle.setMargins(dp(context, 8), dp(context, 6), dp(context, 8), dp(context, 6));
         strip.addView(stripCell(context, game, true), middle);
         strip.addView(stripCell(context, after, false), new LinearLayout.LayoutParams(0, dp(context, 72), 1));
@@ -575,24 +575,27 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         // the logo from the game's title screen (Backdrop), else its banner's (CartArt)
         Bitmap logo = !chosen || id == null ? null : logos.containsKey(id) ? logos.get(id) : CartArt.logo(context, id);
         Bitmap icon = id == null ? null : CartArt.icon(context, id);
-        int size = dp(context, chosen ? 44 : 32);
+        int size = dp(context, 32);
         if (logo != null) {
+            // the logo alone: it names the game, and the strip stays as low as its neighbours
             picture.setImageBitmap(logo);
             picture.setAdjustViewBounds(true);
-            cell.addView(picture, new LinearLayout.LayoutParams(-2, size));
+            cell.addView(picture, new LinearLayout.LayoutParams(-2, dp(context, 56)));
         } else if (icon != null) {
             picture.setImageBitmap(icon);
             picture.getDrawable().setFilterBitmap(false);
             cell.addView(picture, new LinearLayout.LayoutParams(size, size));
         }
-        TextView name = new TextView(context);
-        name.setText(chosen ? entry.name : EmblemGames.shortName(entry));
-        name.setTextColor(chosen ? Glass.INK : Glass.MUTED);
-        name.setTextSize(TypedValue.COMPLEX_UNIT_SP, chosen ? 14 : 12);
-        name.setTypeface(chosen ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
-        name.setGravity(Gravity.CENTER);
-        name.setSingleLine(true); name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        cell.addView(name, new LinearLayout.LayoutParams(-2, -2));
+        if (logo == null) {
+            TextView name = new TextView(context);
+            name.setText(chosen ? entry.name : EmblemGames.shortName(entry));
+            name.setTextColor(chosen ? Glass.INK : Glass.MUTED);
+            name.setTextSize(TypedValue.COMPLEX_UNIT_SP, chosen ? 14 : 12);
+            name.setTypeface(chosen ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            name.setGravity(Gravity.CENTER);
+            name.setSingleLine(true); name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            cell.addView(name, new LinearLayout.LayoutParams(-2, -2));
+        }
         cell.setAlpha(id != null ? (chosen ? 1f : 0.75f) : (chosen ? 0.8f : 0.45f));
         if (!chosen) cell.setOnClickListener(v -> chooseGame(index));
         return cell;
