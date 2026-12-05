@@ -79,7 +79,7 @@ Recall Fate (Naga's Tear) is on by default. You can turn it off during setup, or
 
 The same moment with the original textures and with an HD texture pack, at 4× resolution on the AYN Thor; below each, one face enlarged.
 
-Every game takes an HD texture pack made for Citra or Azahar. One for each game, on GameBanana:
+Every game takes an HD texture pack made for Citra or Azahar. These are the packs shown above, all on GameBanana:
 
 - **Awakening:** [Amateur Awakening HD](https://gamebanana.com/mods/400809) by L498
 - **Shadows of Valentia:** [FE Echoes: SoV HD Texture Pack](https://gamebanana.com/mods/506672) by ilikepizza107
