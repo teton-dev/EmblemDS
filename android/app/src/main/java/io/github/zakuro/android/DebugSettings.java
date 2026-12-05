@@ -4,6 +4,8 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -76,7 +78,9 @@ public final class DebugSettings extends BroadcastReceiver {
      * {@code --es transfer out} copies the game's in-game saves and save states to this app's external files
      * (Android/data/<package>/files/transfer/<id>/{user,states}), where adb can pull them; {@code in} copies them back
      * from there, replacing the current ones. Moves a game's saves between Zakuroishi and ExaltDS. Close the game first.
-     * {@code movies} copies HD movies (transfer/<id>/movies, made by tools/hd-movies) into the game's mods folder alone.
+     * Each folder is replaced only once its copy is complete (replaceTree); the saves replaced by {@code in} are kept as
+     * user.previous, the recovery copy SaveArchive keeps. {@code movies} copies HD movies (transfer/<id>/movies, made by
+     * tools/hd-movies) into the game's mods folder alone.
      */
     private static String transfer(Context context, String id, String direction) {
         try (SaveArchive.Guard ignored = SaveArchive.lock(context.getFilesDir(), id)) {
@@ -84,24 +88,96 @@ public final class DebugSettings extends BroadcastReceiver {
             File user = new File(context.getFilesDir(), "savedata/" + id + "/user");
             File states = new File(GameImport.active(context, id), "data/states/" + id);
             if (direction.equals("out")) {
-                GameImport.remove(outside);
-                if (user.isDirectory()) GameImport.copyTree(user, new File(outside, "user"));
-                if (states.isDirectory()) GameImport.copyTree(states, new File(outside, "states"));
+                // a folder with nothing to export loses its old export, which would pass for the current one
+                File outUser = new File(outside, "user"), outStates = new File(outside, "states");
+                if (user.isDirectory()) replaceTree(user, outUser, false); else clear(outUser);
+                if (states.isDirectory()) replaceTree(states, outStates, false); else clear(outStates);
                 readable(outside); // copies keep the private files' 0600, which adb cannot read
             } else if (direction.equals("in")) {
                 File inUser = new File(outside, "user"), inStates = new File(outside, "states");
-                if (inUser.isDirectory()) { GameImport.remove(user); GameImport.copyTree(inUser, user); }
-                if (inStates.isDirectory()) { GameImport.remove(states); GameImport.copyTree(inStates, states); }
+                if (inUser.isDirectory()) replaceTree(inUser, user, true);
+                if (inStates.isDirectory()) replaceTree(inStates, states, false);
             } else if (direction.equals("movies")) {
                 File inMovies = new File(outside, "movies");
                 if (!new File(inMovies, "movies.json").isFile()) throw new IllegalArgumentException("no movies.json in " + inMovies);
                 File movies = new File(GameImport.modsDir(GameImport.active(context, id), id), "movies");
+                // replaced in place (two copies of the movies may not fit), but a short copy is reported
+                Map<String, Long> expected = files(inMovies);
                 GameImport.remove(movies);
                 GameImport.copyTree(inMovies, movies);
+                same(expected, files(movies), inMovies);
             } else throw new IllegalArgumentException("transfer must be out, in or movies");
             return "{\"transfer\":\"" + direction + "\",\"path\":\"" + outside + "\"}";
         } catch (IllegalArgumentException e) { throw e; }
         catch (Exception e) { throw new IllegalArgumentException("transfer failed: " + e); }
+    }
+    /**
+     * Replaces {@code to} with a copy of {@code from}, never leaving it missing or partial: the copy goes to
+     * {@code to}.staging beside it and must match the source (the same files, the same sizes) before renames swap it
+     * in. The old copy waits as {@code to}.previous until the new one is in place, and is kept there with
+     * keepPrevious. A swap cut short (by a kill) is undone first: {@code to} missing with a .previous beside it.
+     */
+    static void replaceTree(File from, File to, boolean keepPrevious) throws IOException {
+        File parent = to.getParentFile();
+        File staging = new File(parent, to.getName() + ".staging"), previous = new File(parent, to.getName() + ".previous");
+        if (!to.exists() && previous.exists()) Files.move(previous.toPath(), to.toPath());
+        Map<String, Long> expected = files(from);
+        clear(staging);
+        GameImport.mkdir(parent);
+        try {
+            GameImport.copyTree(from, staging);
+            same(expected, files(staging), from);
+        } catch (IOException failure) {
+            try { clear(staging); } catch (IOException cleanup) { failure.addSuppressed(cleanup); }
+            throw failure;
+        }
+        // as SaveArchive.restoreZip swaps: an older .previous is set aside until the new copy is in
+        File retired = previous.exists() ? new File(parent, to.getName() + ".retired-" + UUID.randomUUID()) : null;
+        if (retired != null) Files.move(previous.toPath(), retired.toPath());
+        boolean movedOld = false;
+        try {
+            if (to.exists()) { Files.move(to.toPath(), previous.toPath()); movedOld = true; }
+            Files.move(staging.toPath(), to.toPath());
+        } catch (IOException failure) {
+            try {
+                if (movedOld && !to.exists()) Files.move(previous.toPath(), to.toPath());
+                if (retired != null && !previous.exists()) Files.move(retired.toPath(), previous.toPath());
+            } catch (IOException rollback) { failure.addSuppressed(rollback); }
+            throw failure;
+        }
+        if (retired != null) clear(retired);
+        if (!keepPrevious) clear(previous);
+    }
+    /** Every file under a folder (as copyTree copies them: links left out) by its path there, with its size. */
+    static Map<String, Long> files(File root) throws IOException {
+        if (!root.isDirectory() || Files.isSymbolicLink(root.toPath())) throw new IOException("Not a folder: " + root);
+        Map<String, Long> out = new TreeMap<>();
+        files(root, "", out);
+        return out;
+    }
+    private static void files(File dir, String path, Map<String, Long> out) throws IOException {
+        File[] children = dir.listFiles();
+        if (children == null) throw new IOException("Cannot read the folder " + dir);
+        for (File child : children) {
+            if (Files.isSymbolicLink(child.toPath())) continue;
+            String name = path + child.getName();
+            if (child.isDirectory()) files(child, name + "/", out); else out.put(name, child.length());
+        }
+    }
+    /** Fails unless a copy holds the same files, with the same sizes, as its source. */
+    private static void same(Map<String, Long> expected, Map<String, Long> copied, File from) throws IOException {
+        if (copied.equals(expected)) return;
+        for (Map.Entry<String, Long> file : expected.entrySet()) {
+            Long size = copied.get(file.getKey());
+            if (!file.getValue().equals(size))
+                throw new IOException("The copy of " + from + " is incomplete: " + file.getKey() + " has " + size + " of " + file.getValue() + " bytes");
+        }
+        throw new IOException("The copy of " + from + " has files its source does not: " + copied.size() + " files for " + expected.size());
+    }
+    /** Removes a file or folder; fails if any of it is left. */
+    private static void clear(File file) throws IOException {
+        GameImport.remove(file);
+        if (file.exists()) throw new IOException("Cannot remove " + file);
     }
     private static void readable(File f) {
         f.setReadable(true, false);
