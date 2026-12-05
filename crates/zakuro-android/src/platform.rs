@@ -369,6 +369,21 @@ pub fn close_second_display(app: &AndroidApp, generation: i32, reason: &str) {
         .map(|_| ())
     });
 }
+/// A state of `slot` was not loaded only because its open files now read other game, update,
+/// DLC or mod content (`why`): Game asks the player whether to load it anyway.
+pub fn ask_load_anyway(app: &AndroidApp, slot: u8, why: &str) {
+    log::warn!("state slot {slot} not loaded: {why}");
+    let _ = with_activity(app, |env, activity| {
+        let why = env.new_string(why)?;
+        env.call_method(
+            activity,
+            "askLoadAnyway",
+            "(ILjava/lang/String;)V",
+            &[JValue::Int(slot.into()), JValue::Object(&why)],
+        )
+        .map(|_| ())
+    });
+}
 pub fn message(app: &AndroidApp, text: &str) {
     log::info!("{text}");
     java_text(app, "showNativeMessage", text);

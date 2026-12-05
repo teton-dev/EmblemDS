@@ -34,7 +34,12 @@ public final class SettingsBridgeCheck {
                     || !Pattern.compile("\\b"+i+"\\s*=>\\s*Command::"+commands[i]+"\\b").matcher(rust).find())
                 throw new AssertionError("Java/Rust command mismatch: "+commands[i]);
         }
-        for(String callback:new String[]{"updateNativeStats","showNativeMessage","showNativeError","showPauseMenu","closeSecondDisplay","showKeyboard"})
+        if(!Pattern.compile("\\bLOAD_ANYWAY\\s*=\\s*9\\b").matcher(java).find() || !Pattern.compile("\\b9\\s*=>\\s*Command::LoadAnyway\\b").matcher(rust).find())
+            throw new AssertionError("Java/Rust command mismatch: LoadAnyway");
+        // a wrong descriptor fails silently on the device (platform.rs discards the call's error)
+        if(!java.contains("void askLoadAnyway(int slot, String why)") || !platform.contains("\"askLoadAnyway\","))
+            throw new AssertionError("Load-anyway callback out of step: askLoadAnyway(int, String)");
+        for(String callback:new String[]{"updateNativeStats","showNativeMessage","showNativeError","showPauseMenu","closeSecondDisplay","showKeyboard","askLoadAnyway"})
             if(!java.contains("void "+callback+"(") || !platform.contains("\""+callback+"\""))
                 throw new AssertionError("Missing callback: "+callback);
         if (!java.contains("String prepareSaves()") || !platform.contains("\"prepareSaves\", \"()Ljava/lang/String;\""))

@@ -797,8 +797,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                         next_frame = Instant::now();
                     }
                 }
-                Command::Save(slot) | Command::Load(slot) => {
-                    if matches!(command, Command::Load(_)) {
+                Command::Save(slot) | Command::Load(slot) | Command::LoadAnyway(slot) => {
+                    let loading = !matches!(command, Command::Save(_));
+                    if loading {
                         recall.reset();
                     }
                     if let Some(system) = &mut system {
@@ -808,26 +809,33 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                             .map(|title| title.program_id())
                             .unwrap_or(0);
                         let path = crate::storage::state_path(&launch.data, id, slot);
-                        let result = if matches!(command, Command::Save(_)) {
+                        let files = if matches!(command, Command::LoadAnyway(_)) {
+                            zakuro_core::state::Files::Trust
+                        } else {
+                            zakuro_core::state::Files::Check
+                        };
+                        let result = if loading {
+                            crate::storage::load(&path)
+                                .map_err(zakuro_core::state::LoadError::Refused)
+                                .and_then(|bytes| system.load_state_with(&bytes, files))
+                        } else {
                             system
                                 .save_state()
                                 .and_then(|bytes| crate::storage::save(&path, &bytes))
-                        } else {
-                            crate::storage::load(&path).and_then(|bytes| system.load_state(&bytes))
+                                .map_err(zakuro_core::state::LoadError::Refused)
                         };
                         match result {
                             Ok(()) => platform::message(
                                 app,
-                                &format!(
-                                    "{} slot {slot}",
-                                    if matches!(command, Command::Save(_)) {
-                                        "Saved"
-                                    } else {
-                                        "Loaded"
-                                    }
-                                ),
+                                &format!("{} slot {slot}", if loading { "Loaded" } else { "Saved" }),
                             ),
-                            Err(error) => platform::message(app, &error),
+                            // the player decides: Game asks, and sends LoadAnyway(slot) on yes
+                            Err(zakuro_core::state::LoadError::FilesChanged(why)) => {
+                                platform::ask_load_anyway(app, slot, &why)
+                            }
+                            Err(zakuro_core::state::LoadError::Refused(error)) => {
+                                platform::message(app, &error)
+                            }
                         }
                         audio = None;
                         input = Input::default();

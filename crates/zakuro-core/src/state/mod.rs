@@ -96,6 +96,37 @@ fn images(system: &System) -> Images {
 /// the rest (a card's NCSD and NCCH headers, a CIA's TMD), and hashing a whole dump is too slow.
 const IMAGE_MARK_SPAN: usize = 0x1_0000;
 
+/// whether loading a state compares its marks (Check) or loads it whatever its open files read
+/// now (Trust: the player chose to, after a FilesChanged).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Files {
+    Check,
+    Trust,
+}
+
+/// why a state was not loaded. Nothing changed in either case.
+#[derive(Debug)]
+pub enum LoadError {
+    /// its open files now read other game, update, DLC or mod content than when it was saved
+    FilesChanged(String),
+    /// anything else: not a state, another game or Zakuro, damaged
+    Refused(String),
+}
+
+/// restore's error, FilesChanged only from the marks; the rest converts from the String errors.
+enum Restore {
+    FilesChanged(String),
+    Refused(String),
+}
+
+impl From<String> for Restore {
+    fn from(why: String) -> Restore { Restore::Refused(why) }
+}
+
+impl From<&str> for Restore {
+    fn from(why: &str) -> Restore { Restore::Refused(why.into()) }
+}
+
 /// a mark of each image's and layer's content, in the order a state names them by. A saved open
 /// file names its image by its place: set up again without a DLC, or with another in its place,
 /// the place reads other bytes than were saved, so loading compares the marks first.
@@ -229,6 +260,21 @@ impl System {
     /// puts the console back as a saved state had it. nothing changes when
     /// the state is not one this game and this Zakuro can take.
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.load_state_with(bytes, Files::Check).map_err(|error| match error {
+            LoadError::FilesChanged(why) | LoadError::Refused(why) => why,
+        })
+    }
+
+    /// load_state, telling apart a state whose only problem is that its open files now read
+    /// other game, update, DLC or mod content (the player may load it anyway, Files::Trust).
+    pub fn load_state_with(&mut self, bytes: &[u8], files: Files) -> Result<(), LoadError> {
+        self.read_state(bytes, files).map_err(|error| match error {
+            Restore::FilesChanged(why) => LoadError::FilesChanged(why),
+            Restore::Refused(why) => LoadError::Refused(why),
+        })
+    }
+
+    fn read_state(&mut self, bytes: &[u8], files: Files) -> Result<(), Restore> {
         let mut reader = Reader(bytes);
         if reader.take(MAGIC.len())? != MAGIC {
             return Err("it is not a saved state".into());
@@ -236,7 +282,7 @@ impl System {
         let length = reader.u32()? as usize;
         let version = String::from_utf8_lossy(reader.take(length)?).into_owned();
         if version != VERSION {
-            return Err(format!("it was saved by Zakuro {version}, and this is {VERSION}"));
+            return Err(format!("it was saved by Zakuro {version}, and this is {VERSION}").into());
         }
         if reader.u64()? != self.kernel.program_id {
             return Err("it was saved from another game".into());
@@ -249,18 +295,24 @@ impl System {
         } else {
             Some(postcard::from_bytes::<Marks>(&reader.section()?).map_err(|error| format!("the state could not be read, {error}"))?)
         };
-        self.restore(&state, [&memories[0], &memories[1], &memories[2], &memories[3]], marks.as_ref())
+        let marks = match files {
+            Files::Check => marks.as_ref(),
+            Files::Trust => None,
+        };
+        self.restore(&state, [&memories[0], &memories[1], &memories[2], &memories[3]], marks)
     }
 
     /// puts the console back from what save_core gave and the four memories as they were then.
     /// Nothing changes when they do not fit this console.
     pub fn load_core(&mut self, state: &[u8], memories: [&[u8]; 4]) -> Result<(), String> {
-        self.restore(state, memories, None)
+        self.restore(state, memories, None).map_err(|error| match error {
+            Restore::FilesChanged(why) | Restore::Refused(why) => why,
+        })
     }
 
     /// load_core, and with marks, nothing changes either when the state's open files read
     /// images or layers other than the ones they did.
-    fn restore(&mut self, state: &[u8], memories: [&[u8]; 4], marks: Option<&Marks>) -> Result<(), String> {
+    fn restore(&mut self, state: &[u8], memories: [&[u8]; 4], marks: Option<&Marks>) -> Result<(), Restore> {
         self.idle_interrupted(true);
         self.spin.forget();
         let saved: Saved = postcard::from_bytes(state).map_err(|error| format!("the state could not be read, {error}"))?;
@@ -276,7 +328,7 @@ impl System {
             files.insert(handle, file);
         }
         if let Some(marks) = marks {
-            marks.check(&files, (&images, &layers))?;
+            marks.check(&files, (&images, &layers)).map_err(Restore::FilesChanged)?;
         }
 
         // all of it read, the console takes it
@@ -449,6 +501,24 @@ mod tests {
         assert!(system.load_state(&state).is_err());
         assert!(system.load_state(b"nothing").is_err());
         assert_eq!(system.cpu.regs[0], 5);
+    }
+
+    /// loading anyway (Files::Trust) only skips the marks: a state of another game, or not a
+    /// state, is still turned down as Refused and nothing changes; a good state loads.
+    #[test]
+    fn loading_anyway_skips_only_the_marks() {
+        use super::{Files, LoadError};
+        let (mut system, _) = system_with_thread();
+        system.cpu.regs[2] = 4;
+        let state = system.save_state().unwrap();
+        system.cpu.regs[2] = 6;
+        system.load_state_with(&state, Files::Trust).unwrap();
+        assert_eq!(system.cpu.regs[2], 4);
+        assert!(matches!(system.load_state_with(b"nothing", Files::Trust), Err(LoadError::Refused(_))));
+        system.kernel.program_id = 0x0004_0000_0000_1234;
+        system.cpu.regs[2] = 6;
+        assert!(matches!(system.load_state_with(&state, Files::Trust), Err(LoadError::Refused(_))));
+        assert_eq!(system.cpu.regs[2], 6);
     }
 
     /// a state from before the marks, which ends at the memories, still loads.

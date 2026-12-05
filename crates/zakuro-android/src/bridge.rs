@@ -15,6 +15,9 @@ pub enum Command {
     /// Slot 0 is the quick state; 1 to 9 are the numbered slots.
     Save(u8),
     Load(u8),
+    /// Load, whatever the state's open files read now: the player chose to after being told
+    /// they changed (Game.askLoadAnyway)
+    LoadAnyway(u8),
     Recalibrate,
     Swap,
     Exit,
@@ -127,6 +130,7 @@ fn decode(command: i32) -> Option<Command> {
         5 => Command::Swap,
         6 => Command::Resume,
         7 => Command::Exit,
+        9 => Command::LoadAnyway(slot),
         _ => return None,
     })
 }
@@ -320,6 +324,7 @@ mod tests {
         assert!(matches!(decode(2), Some(Command::Load(0))));
         assert!(matches!(decode(1 | 3 << 4), Some(Command::Save(3))));
         assert!(matches!(decode(2 | 9 << 4), Some(Command::Load(9))));
+        assert!(matches!(decode(9 | 4 << 4), Some(Command::LoadAnyway(4))));
         assert!(decode(1 | 10 << 4).is_none() && decode(8).is_none() && decode(-1).is_none());
         assert!(matches!(decode(7), Some(Command::Exit)));
         assert!(matches!(decode(8 | 12 << 4), Some(Command::Recall(12))));

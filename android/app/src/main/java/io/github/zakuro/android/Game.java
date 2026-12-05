@@ -14,7 +14,7 @@ public final class Game extends NativeActivity {
     // Register bridge exports with ART as well as NativeActivity's native loader.
     static { System.loadLibrary("zakuro_android"); }
     // Shared with bridge.rs.
-    static final int PAUSE=0, SAVE=1, LOAD=2, RESTART=3, RECALIBRATE=4, SWAP=5, RESUME=6, EXIT=7, RECALL=8;
+    static final int PAUSE=0, SAVE=1, LOAD=2, RESTART=3, RECALIBRATE=4, SWAP=5, RESUME=6, EXIT=7, RECALL=8, LOAD_ANYWAY=9;
     private native void nativeCommand(int command);
     private native int nativeFrameTimes(int[] out);
     private native int nativeRecallTurns(int[] out);
@@ -519,6 +519,20 @@ public final class Game extends NativeActivity {
         confirm(new AlertDialog.Builder(this,palette.dialogTheme()).setTitle("Load quick state?").setMessage("Progress since it was saved is lost.")
                 .setPositiveButton("Load",(d,w) -> nativeCommand(LOAD)).setNegativeButton("Cancel",null)
                 .setOnDismissListener(d -> nativeCommand(RESUME)));
+    }
+    /**
+     * Native: a state of slot was not loaded only because the game, update, DLC or mod files it had open changed since it
+     * was saved (why names one). The player may load it anyway; the game waits paused while they choose.
+     */
+    public void askLoadAnyway(int slot, String why) {
+        runOnUiThread(() -> {
+            nativeCommand(PAUSE);
+            confirm(new AlertDialog.Builder(this,palette.dialogTheme()).setTitle((slot==0 ? "Quick state" : "Slot "+slot)+" was saved with other game files")
+                .setMessage("The game, update, DLC or mods changed since this state was saved: "+why+".\n\n"
+                    +"Loading it anyway may crash the game or make it act strangely until you load an in-game save. Your in-game saves are not changed unless you save.")
+                .setPositiveButton("Load anyway",(d,w) -> nativeCommand(LOAD_ANYWAY | slot<<4)).setNegativeButton("Cancel",null)
+                .setOnDismissListener(d -> nativeCommand(RESUME)));
+        });
     }
     /** Slot files sit beside the quick state (slot 0), named <n>.state; the native side builds the same path. */
     private java.io.File stateFile(int slot) {
