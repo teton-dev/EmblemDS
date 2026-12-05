@@ -25,13 +25,15 @@
 
 use std::ffi::{c_char, c_double, c_int, c_void, CString};
 use std::io::Write;
+use std::marker::PhantomData;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use jni::objects::{JClass, JString};
-use jni::sys::jstring;
+use jni::sys::{jint, jstring};
 use jni::JNIEnv;
 use ndk::media::media_codec::{DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec, MediaCodecDirection};
 use ndk::media::media_format::MediaFormat;
@@ -66,11 +68,11 @@ fn cancelled() -> Result<(), String> {
 
 // ---- FFmpeg, through libexalt_ffmpeg.so ----
 
-type InfoFn = unsafe extern "C" fn(*const c_char, *mut c_int, *mut c_int, *mut c_double, *mut c_int, *mut c_double, *mut c_char, c_int) -> c_int;
-type OpenFn = unsafe extern "C" fn(*const c_char, c_double, *const c_char, c_int, c_int, c_int, *mut c_char, c_int) -> *mut c_void;
+type InfoFn = unsafe extern "C" fn(c_int, *mut c_int, *mut c_int, *mut c_double, *mut c_int, *mut c_double, *mut c_char, c_int) -> c_int;
+type OpenFn = unsafe extern "C" fn(c_int, c_double, *const c_char, c_int, c_int, c_int, *mut c_char, c_int) -> *mut c_void;
 type NextFn = unsafe extern "C" fn(*mut c_void, *mut u8, *mut c_double) -> c_int;
 type CloseFn = unsafe extern "C" fn(*mut c_void);
-type IdetFn = unsafe extern "C" fn(*const c_char, c_double, c_int, *mut c_double, *mut c_double, *mut c_int, *mut c_double, *mut c_char, c_int) -> c_int;
+type IdetFn = unsafe extern "C" fn(c_int, c_double, c_int, *mut c_double, *mut c_double, *mut c_int, *mut c_double, *mut c_char, c_int) -> c_int;
 
 struct Ffmpeg {
     _library: libloading::Library,
@@ -100,10 +102,6 @@ fn ffmpeg() -> Result<&'static Ffmpeg, String> {
         .map_err(Clone::clone)
 }
 
-fn c_path(path: &Path) -> Result<CString, String> {
-    CString::new(path.to_string_lossy().as_bytes()).map_err(|_| "a path with a NUL in it".to_string())
-}
-
 fn error_text(buffer: &[u8]) -> String {
     let end = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
     String::from_utf8_lossy(&buffer[..end]).into_owned()
@@ -119,28 +117,28 @@ struct Info {
 }
 
 /// size, rate and length, and whether it is interlaced: flagged so, and idet agrees.
-fn info(path: &Path) -> Result<Info, String> {
+fn info(video: BorrowedFd) -> Result<Info, String> {
     let ff = ffmpeg()?;
     let (mut w, mut h, mut fps, mut interlaced, mut seconds) = (0, 0, 0.0, 0, 0.0);
     let mut error = [0u8; 256];
     // SAFETY: plain out-parameters and a buffer of the length given
-    let code = unsafe { (ff.info)(c_path(path)?.as_ptr(), &mut w, &mut h, &mut fps, &mut interlaced, &mut seconds, error.as_mut_ptr().cast(), error.len() as c_int) };
+    let code = unsafe { (ff.info)(video.as_raw_fd(), &mut w, &mut h, &mut fps, &mut interlaced, &mut seconds, error.as_mut_ptr().cast(), error.len() as c_int) };
     if code != 0 {
         return Err(format!("The video can't be read: {}", error_text(&error)));
     }
-    let interlaced = interlaced != 0 && combed(path, seconds, fps)?;
+    let interlaced = interlaced != 0 && combed(video, seconds, fps)?;
     Ok(Info { width: w as usize, height: h as usize, fps: if interlaced { 2.0 * fps } else { fps }, interlaced, seconds })
 }
 
 /// whether video flagged as interlaced really is: idet over IDET_PICTURES pictures from its middle. a Blu-ray of
 /// progressive pictures stored as interlaced (PsF) says progressive, and bobbing it would only soften it.
-fn combed(path: &Path, seconds: f64, fps: f64) -> Result<bool, String> {
+fn combed(video: BorrowedFd, seconds: f64, fps: f64) -> Result<bool, String> {
     let ff = ffmpeg()?;
     let (mut interlaced, mut progressive, mut pictures, mut span) = (0.0, 0.0, 0, 0.0);
     let mut error = [0u8; 256];
     // SAFETY: plain out-parameters and a buffer of the length given
     let code = unsafe {
-        (ff.idet)(c_path(path)?.as_ptr(), seconds / 2.0, IDET_PICTURES, &mut interlaced, &mut progressive, &mut pictures, &mut span, error.as_mut_ptr().cast(), error.len() as c_int)
+        (ff.idet)(video.as_raw_fd(), seconds / 2.0, IDET_PICTURES, &mut interlaced, &mut progressive, &mut pictures, &mut span, error.as_mut_ptr().cast(), error.len() as c_int)
     };
     if code != 0 {
         return Err(format!("The video can't be checked for interlacing: {}", error_text(&error)));
@@ -156,28 +154,30 @@ fn combed(path: &Path, seconds: f64, fps: f64) -> Result<bool, String> {
     Ok(interlaced > progressive)
 }
 
-/// a video's pictures from a time on, through a filter chain ending at width x height, RGB24 or NV12.
-struct Pictures {
+/// a video's pictures from a time on, through a filter chain ending at width x height, RGB24 or NV12. Reads through
+/// the video's descriptor, which must stay open while it does.
+struct Pictures<'fd> {
     handle: *mut c_void,
     next: NextFn,
     close: CloseFn,
     pub picture: Vec<u8>,
+    _video: PhantomData<BorrowedFd<'fd>>,
 }
 
-impl Pictures {
-    fn open(path: &Path, start: f64, filters: &str, width: usize, height: usize, nv12: bool) -> Result<Pictures, String> {
+impl<'fd> Pictures<'fd> {
+    fn open(video: BorrowedFd<'fd>, start: f64, filters: &str, width: usize, height: usize, nv12: bool) -> Result<Pictures<'fd>, String> {
         let ff = ffmpeg()?;
         let filters = CString::new(filters).map_err(|_| "bad filters")?;
         let mut error = [0u8; 256];
         // SAFETY: as hd_open takes them
         let handle = unsafe {
-            (ff.open)(c_path(path)?.as_ptr(), start, filters.as_ptr(), width as c_int, height as c_int, nv12 as c_int, error.as_mut_ptr().cast(), error.len() as c_int)
+            (ff.open)(video.as_raw_fd(), start, filters.as_ptr(), width as c_int, height as c_int, nv12 as c_int, error.as_mut_ptr().cast(), error.len() as c_int)
         };
         if handle.is_null() {
             return Err(format!("The video can't be decoded: {}", error_text(&error)));
         }
         let size = if nv12 { width * height * 3 / 2 } else { width * height * 3 };
-        Ok(Pictures { handle, next: ff.next, close: ff.close, picture: vec![0; size] })
+        Ok(Pictures { handle, next: ff.next, close: ff.close, picture: vec![0; size], _video: PhantomData })
     }
 
     /// the next picture into self.picture, and its time; none at the end.
@@ -192,7 +192,7 @@ impl Pictures {
     }
 }
 
-impl Drop for Pictures {
+impl Drop for Pictures<'_> {
     fn drop(&mut self) {
         // SAFETY: opened by hd_open, closed once
         unsafe { (self.close)(self.handle) };
@@ -300,12 +300,14 @@ fn game_movies(rom: &Path, cache: &Path) -> Result<(Vec<String>, Vec<Vec<Thumb>>
         let bytes = title.read_romfs(entry, 0, entry.data_size as usize).ok_or("The game file is cut short.")?;
         let file = cache.join(format!("{name}.moflex"));
         std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
-        let mut pictures = Pictures::open(&file, 0.0, "scale=400:240:flags=area", 400, 240, false)?;
+        let opened = std::fs::File::open(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let mut pictures = Pictures::open(opened.as_fd(), 0.0, "scale=400:240:flags=area", 400, 240, false)?;
         let mut thumbs = Vec::new();
         while pictures.next()?.is_some() {
             thumbs.push(thumb(&pictures.picture));
         }
         drop(pictures);
+        drop(opened);
         let _ = std::fs::remove_file(&file);
         if thumbs.is_empty() {
             return Err(format!("The game's {name} has no pictures."));
@@ -325,7 +327,7 @@ struct Located {
     rect: (f64, f64, f64, f64),
 }
 
-fn locate(names: &[String], game: &[Vec<Thumb>], video: &Path, pre: &str, v: &Info) -> Result<Located, String> {
+fn locate(names: &[String], game: &[Vec<Thumb>], video: BorrowedFd, pre: &str, v: &Info) -> Result<Located, String> {
     let (cw, ch) = (COARSE_WIDTH, ((v.height as f64 * COARSE_WIDTH as f64 / v.width as f64 / 2.0).round() as usize * 2).max(2));
     let mut pictures = Pictures::open(video, 0.0, &format!("{pre}scale={cw}:{ch}:flags=area"), cw, ch, false)?;
     let (mut planes, mut times) = (Vec::new(), Vec::new());
@@ -425,7 +427,7 @@ fn locate(names: &[String], game: &[Vec<Thumb>], video: &Path, pre: &str, v: &In
 }
 
 /// the rectangle within a few percent of the first guess that matches the game's frames best.
-fn refine(game: &[Vec<Thumb>], video: &Path, pre: &str, v: &Info, located: &Located) -> Result<(f64, f64, f64, f64), String> {
+fn refine(game: &[Vec<Thumb>], video: BorrowedFd, pre: &str, v: &Info, located: &Located) -> Result<(f64, f64, f64, f64), String> {
     let (x, y, sw, sh) = located.rect;
     let steps = [-0.01, -0.005, 0.0, 0.005, 0.01];
     let mut tries: Vec<(f64, f64, f64)> = Vec::new();
@@ -762,7 +764,7 @@ impl Encoder {
 
 // ---- the whole import ----
 
-fn import(rom: &Path, video: &Path, out: &Path, cache: &Path) -> Result<String, String> {
+fn import(rom: &Path, video: BorrowedFd, out: &Path, cache: &Path) -> Result<String, String> {
     let started = std::time::Instant::now();
     ffmpeg()?;
     status("Reading your video…");
@@ -873,7 +875,8 @@ fn import(rom: &Path, video: &Path, out: &Path, cache: &Path) -> Result<String, 
 /// decodes a clip back: how many pictures, and the share of HD pairs whose picture is nearest its own pair's frame
 /// (or as near as the pairs either side, as still pictures are).
 fn check(clip: &Path, g: &[Thumb], hd: &[bool], pairs: usize, fit: (f32, f32)) -> Result<(usize, f64), String> {
-    let mut pictures = Pictures::open(clip, 0.0, "scale=400:240:flags=area", 400, 240, false)?;
+    let opened = std::fs::File::open(clip).map_err(|e| format!("{}: {e}", clip.display()))?;
+    let mut pictures = Pictures::open(opened.as_fd(), 0.0, "scale=400:240:flags=area", 400, 240, false)?;
     let (mut count, mut right, mut checked) = (0usize, 0usize, 0usize);
     while pictures.next()?.is_some() {
         let i = count;
@@ -907,21 +910,28 @@ fn answer(env: &mut JNIEnv, text: &str) -> jstring {
     env.new_string(text).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
-/// Makes the HD movies into `out` from the game in `rom` and the player's `video`, working in `cache`. Returns
-/// "ok:" and a summary, or "error:" and what went wrong.
+/// Makes the HD movies into `out` from the game in `rom` and the player's video, read through the descriptor `video`
+/// (the caller's, open for the whole call), working in `cache`. Returns "ok:" and a summary, or "error:" and what
+/// went wrong.
 #[no_mangle]
 pub extern "system" fn Java_io_github_zakuro_android_ExaltMovies_nativeImport<'a>(
     mut env: JNIEnv<'a>,
     _: JClass<'a>,
     rom: JString<'a>,
-    video: JString<'a>,
+    video: jint,
     out: JString<'a>,
     cache: JString<'a>,
 ) -> jstring {
     crate::platform::init_log();
     CANCEL.store(false, Ordering::Release);
-    let [rom, video, out, cache] = [&rom, &video, &out, &cache].map(|s| PathBuf::from(string(&mut env, s)));
-    let result = std::panic::catch_unwind(|| import(&rom, &video, &out, &cache)).unwrap_or_else(|_| Err("the import failed unexpectedly".into()));
+    let [rom, out, cache] = [&rom, &out, &cache].map(|s| PathBuf::from(string(&mut env, s)));
+    let result = if video < 0 {
+        Err(format!("The video can't be read: no file descriptor ({video})."))
+    } else {
+        // SAFETY: ExaltMovies keeps the descriptor open until this call returns, and nothing here closes it
+        let video = unsafe { BorrowedFd::borrow_raw(video) };
+        std::panic::catch_unwind(|| import(&rom, video, &out, &cache)).unwrap_or_else(|_| Err("the import failed unexpectedly".into()))
+    };
     let text = match result {
         Ok(summary) => format!("ok:{summary}"),
         Err(error) => {

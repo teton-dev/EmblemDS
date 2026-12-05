@@ -17,7 +17,8 @@ import java.nio.file.Files;
 final class ExaltMovies {
     static { System.loadLibrary("zakuro_android"); }
 
-    private static native String nativeImport(String rom, String video, String out, String cache);
+    /** video: a descriptor, open until this returns, that the video is read through (never by a path). */
+    private static native String nativeImport(String rom, int video, String out, String cache);
     private static native String nativeStatus();
     private static native void nativeCancel();
     private static native String nativeAvailable();
@@ -42,12 +43,22 @@ final class ExaltMovies {
     static String importFrom(Context c, String id, Uri video) throws Exception {
         try (ParcelFileDescriptor fd = c.getContentResolver().openFileDescriptor(video, "r")) {
             if (fd == null) throw new java.io.IOException("The video can't be opened.");
-            return importPath(c, id, "/proc/self/fd/" + fd.getFd());
+            return importFrom(c, id, fd);
         }
     }
 
     /** The same from a file the app can read by its path (DebugSettings: one in its transfer folder). */
     static String importPath(Context c, String id, String video) throws Exception {
+        try (ParcelFileDescriptor fd = ParcelFileDescriptor.open(new File(video), ParcelFileDescriptor.MODE_READ_ONLY)) {
+            return importFrom(c, id, fd);
+        }
+    }
+
+    /**
+     * Both read the video through its descriptor: the picker's grant is to that descriptor only, and reopening it by a
+     * path (/proc/self/fd) is refused for another app's or a cloud provider's file (the likely cause of GitHub #4).
+     */
+    private static String importFrom(Context c, String id, ParcelFileDescriptor video) throws Exception {
         File version = GameImport.active(c, id);
         File rom = new File(version, "game/game.3ds");
         if (!rom.isFile()) throw new java.io.IOException("The game isn't set up.");
@@ -57,7 +68,7 @@ final class ExaltMovies {
         GameImport.remove(stage);
         GameImport.remove(cache);
         try {
-            String result = nativeImport(rom.getPath(), video, stage.getPath(), cache.getPath());
+            String result = nativeImport(rom.getPath(), video.getFd(), stage.getPath(), cache.getPath());
             if (result == null || !result.startsWith("ok:")) throw new java.io.IOException(result == null ? "The import failed." : result.substring(result.indexOf(':') + 1));
             synchronized (GameImport.POINTER_LOCK) {
                 GameImport.remove(target);
