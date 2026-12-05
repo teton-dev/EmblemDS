@@ -806,6 +806,92 @@ fn compute_pushed(pushed: &mut [Option<[u64; 3]>; BINDINGS]) {
     *pushed = [None; BINDINGS];
 }
 
+/// whether descriptors are pushed (VK_KHR_push_descriptor) rather than written into
+/// descriptor sets. Qualcomm's own driver (the Adreno 740's 0676.53) frees memory inside
+/// vkCmdPushDescriptorSetKHR and writes to it later, about once a push, whole sets or
+/// some bindings alike (Android malloc_debug free_track, Fire Emblem Awakening and Echoes),
+/// which corrupted the heap until Echoes crashed (B09). DuckStation and yuzu turn push
+/// descriptors off on that driver too. ZAKURO_PUSH_DESCRIPTORS=1 or 0 overrides the choice.
+fn pushes_descriptors(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    if let Ok(value) = std::env::var("ZAKURO_PUSH_DESCRIPTORS") {
+        return value != "0";
+    }
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+    // SAFETY: the physical device came from this instance, which is Vulkan 1.3
+    unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+    driver.driver_id != vk::DriverId::QUALCOMM_PROPRIETARY
+}
+
+/// a descriptor set layout's flags: pushed, or for sets from a pool.
+fn set_layout_flags(pushes: bool) -> vk::DescriptorSetLayoutCreateFlags {
+    if pushes {
+        vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR
+    } else {
+        vk::DescriptorSetLayoutCreateFlags::empty()
+    }
+}
+
+/// the sets a pool holds, and the descriptors of each kind, enough for that many of the
+/// biggest set: a draw's (3 samplers, a uniform buffer, 4 storage buffers) or a dispatch's.
+const SETS_PER_POOL: u32 = 1024;
+
+/// the descriptor sets of a batch where descriptors are not pushed: pools, added as the
+/// batch needs more, all reset once the GPU is done with it.
+#[derive(Default)]
+struct SetPools {
+    pools: Vec<vk::DescriptorPool>,
+    /// the pool sets come from, the ones before it full.
+    current: usize,
+}
+
+impl SetPools {
+    /// a set of the layout, from the current pool or the next, made if there is none.
+    fn allocate(&mut self, device: &ash::Device, layout: vk::DescriptorSetLayout) -> Result<vk::DescriptorSet, String> {
+        let layouts = [layout];
+        loop {
+            let fresh = self.current == self.pools.len();
+            if fresh {
+                let sizes = [
+                    (vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 3),
+                    (vk::DescriptorType::UNIFORM_BUFFER, 1),
+                    (vk::DescriptorType::STORAGE_BUFFER, 4),
+                    (vk::DescriptorType::STORAGE_IMAGE, 3),
+                ]
+                .map(|(kind, count)| vk::DescriptorPoolSize::default().ty(kind).descriptor_count(count * SETS_PER_POOL));
+                let info = vk::DescriptorPoolCreateInfo::default().max_sets(SETS_PER_POOL).pool_sizes(&sizes);
+                // SAFETY: a valid create info
+                let pool = unsafe { device.create_descriptor_pool(&info, None) }.map_err(vk_error("create a descriptor pool"))?;
+                self.pools.push(pool);
+            }
+            let info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.pools[self.current]).set_layouts(&layouts);
+            // SAFETY: the pool is ours and only this thread allocates from it
+            match unsafe { device.allocate_descriptor_sets(&info) } {
+                Ok(sets) => return Ok(sets[0]),
+                Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) if !fresh => self.current += 1,
+                Err(error) => return Err(vk_error("allocate a descriptor set")(error)),
+            }
+        }
+    }
+
+    /// frees every set, once the GPU is done with the batch that used them.
+    fn reset(&mut self, device: &ash::Device) -> Result<(), String> {
+        for &pool in &self.pools[..(self.current + 1).min(self.pools.len())] {
+            // SAFETY: the batch that used the sets is done
+            unsafe { device.reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty()) }.map_err(vk_error("reset a descriptor pool"))?;
+        }
+        self.current = 0;
+        Ok(())
+    }
+
+    fn destroy(&self, device: &ash::Device) {
+        for &pool in &self.pools {
+            // SAFETY: the GPU is done with every batch
+            unsafe { device.destroy_descriptor_pool(pool, None) };
+        }
+    }
+}
+
 /// the format, the uses and the aspects of the image a surface of a kind
 /// draws into, depth buffers in the depth format given.
 fn surface_image(kind: Kind, depth_format: vk::Format) -> (vk::Format, vk::ImageUsageFlags, vk::ImageAspectFlags) {
@@ -1351,6 +1437,7 @@ struct Frame {
     commands: vk::CommandBuffer,
     fence: vk::Fence,
     ring: Buffer,
+    sets: SetPools,
     /// the batch it holds while the GPU may still be running it.
     pending: Option<u64>,
 }
@@ -2148,6 +2235,13 @@ pub struct Hardware {
     direct: bool,
     device: ash::Device,
     push: ash::khr::push_descriptor::Device,
+    /// whether descriptors are pushed or written into sets, see pushes_descriptors.
+    pushes: bool,
+    /// the batch's descriptor sets where they are not pushed.
+    sets: SetPools,
+    /// why a draw could not get its descriptor set, its batch then failing to submit: the
+    /// draws are recorded where nothing can return an error.
+    unbound: Option<String>,
     queue: vk::Queue,
     memory_types: vk::PhysicalDeviceMemoryProperties,
     uniform_alignment: u64,
@@ -2368,6 +2462,10 @@ impl Hardware {
         let properties = unsafe { instance.get_physical_device_properties(physical) };
         let name = properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let push = ash::khr::push_descriptor::Device::new(&instance, &device);
+        let pushes = pushes_descriptors(&instance, physical);
+        if !pushes {
+            log::info!("descriptors are written into sets, not pushed: this driver mishandles pushes (B09)");
+        }
 
         // SAFETY: everything below is made from the device just created,
         // with create infos that live as long as each call
@@ -2414,9 +2512,7 @@ impl Hardware {
                 .collect();
             let set_layout = device
                 .create_descriptor_set_layout(
-                    &vk::DescriptorSetLayoutCreateInfo::default()
-                        .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
-                        .bindings(&bindings),
+                    &vk::DescriptorSetLayoutCreateInfo::default().flags(set_layout_flags(pushes)).bindings(&bindings),
                     None,
                 )
                 .map_err(vk_error("create a descriptor set layout"))?;
@@ -2469,13 +2565,16 @@ impl Hardware {
             let logic_op_state = dynamic.logic_op.then(|| ash::ext::extended_dynamic_state2::Device::new(&instance, &device));
             let mut hardware = Hardware {
                 ring: unmade(),
+                sets: SetPools::default(),
                 in_flight: VecDeque::with_capacity(IN_FLIGHT),
-                free: spares.into_iter().map(|(commands, fence)| Frame { commands, fence, ring: unmade(), pending: None }).collect(),
+                free: spares.into_iter().map(|(commands, fence)| Frame { commands, fence, ring: unmade(), sets: SetPools::default(), pending: None }).collect(),
                 blank: Image { image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), pooled: None },
                 _shared: shared,
                 direct,
                 device,
                 push,
+                pushes,
+                unbound: None,
                 queue,
                 memory_types,
                 uniform_alignment: properties.limits.min_uniform_buffer_offset_alignment.max(16),
@@ -5485,6 +5584,11 @@ impl Hardware {
                 *slot = Some([vk::Handle::as_raw(info.buffer), info.offset, info.range]);
             }
         }
+        // a set holds only what it was written, so without pushes a change writes every binding
+        // the draw has, and forgets the ones it lacks
+        if !self.pushes && bound.iter().zip(&self.pushed).any(|(key, pushed)| key.is_some() && key != pushed) {
+            self.pushed = [None; BINDINGS];
+        }
         let mut writes = [vk::WriteDescriptorSet::default(); BINDINGS];
         let mut count = 0;
         for (binding, (key, pushed)) in bound.into_iter().zip(self.pushed.iter_mut()).enumerate() {
@@ -5581,8 +5685,14 @@ impl Hardware {
                 }
             }
             if !writes.is_empty() {
-                self.push.cmd_push_descriptor_set(commands, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, writes);
+                if let Err(error) = self.bind_descriptors(commands, vk::PipelineBindPoint::GRAPHICS, self.layout, writes) {
+                    // drawn with another draw's descriptors would be wrong: left out, and the
+                    // batch fails
+                    self.unbound.get_or_insert(error);
+                    return;
+                }
             }
+            let device = &self.device;
             self.draws += 1;
             if let Some(target) = self.timing.as_ref().and_then(|timing| timing.current_target) {
                 if let Some(timing) = &mut self.timing {
@@ -6572,7 +6682,7 @@ impl Hardware {
         // layout made for storage
         unsafe {
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
+            self.bind_descriptors(self.commands, vk::PipelineBindPoint::COMPUTE, layout, &writes)?;
             compute_pushed(&mut self.pushed);
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
             self.unfenced = true;
@@ -6884,7 +6994,7 @@ impl Hardware {
             self.device.cmd_copy_image_to_buffer(self.commands, image, vk::ImageLayout::GENERAL, samples, &regions);
             self.barrier();
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
+            self.bind_descriptors(self.commands, vk::PipelineBindPoint::COMPUTE, layout, &writes)?;
             compute_pushed(&mut self.pushed);
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
             self.unfenced = true;
@@ -6966,8 +7076,8 @@ impl Hardware {
         self.end_rendering();
         self.barrier();
         let batch = self.batch;
-        let surface = &mut self.surfaces[index];
-        let Some(screen) = surface.screen.as_mut() else { unreachable!("made above") };
+        let surface = &self.surfaces[index];
+        let Some(screen) = surface.screen.as_ref() else { unreachable!("made above") };
         let source = [vk::DescriptorImageInfo::default().image_view(surface.image.view).image_layout(vk::ImageLayout::GENERAL)];
         let pixels = [vk::DescriptorBufferInfo::default().buffer(screen.buffer.buffer).offset(0).range(size)];
         let writes = [
@@ -6991,13 +7101,14 @@ impl Hardware {
         // only once this batch is done
         unsafe {
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
+            self.bind_descriptors(self.commands, vk::PipelineBindPoint::COMPUTE, layout, &writes)?;
             compute_pushed(&mut self.pushed);
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
             self.unfenced = true;
             self.device.cmd_dispatch(self.commands, width.div_ceil(8), height.div_ceil(8), 1);
             self.device.cmd_pipeline_barrier2(self.commands, &vk::DependencyInfo::default().memory_barriers(&to_host));
         }
+        let Some(screen) = self.surfaces[index].screen.as_mut() else { unreachable!("made above") };
         screen.batch = batch;
         screen.current = true;
         Ok(())
@@ -7059,7 +7170,7 @@ impl Hardware {
         // submission, behind a barrier of its own
         unsafe {
             self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
-            self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
+            self.bind_descriptors(self.commands, vk::PipelineBindPoint::COMPUTE, layout, &writes)?;
             compute_pushed(&mut self.pushed);
             self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &constants);
             self.unfenced = true;
@@ -7118,7 +7229,7 @@ impl Hardware {
             // storage, each stage after a barrier on what the last wrote
             unsafe {
                 self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::COMPUTE, pipeline);
-                self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
+                self.bind_descriptors(self.commands, vk::PipelineBindPoint::COMPUTE, layout, &writes)?;
                 compute_pushed(&mut self.pushed);
                 self.device.cmd_push_constants(self.commands, layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
                 self.unfenced = true;
@@ -7417,9 +7528,7 @@ impl Hardware {
             let set_layout = self
                 .device
                 .create_descriptor_set_layout(
-                    &vk::DescriptorSetLayoutCreateInfo::default()
-                        .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
-                        .bindings(&bindings),
+                    &vk::DescriptorSetLayoutCreateInfo::default().flags(set_layout_flags(self.pushes)).bindings(&bindings),
                     None,
                 )
                 .map_err(vk_error("create a descriptor set layout"))?;
@@ -7487,6 +7596,9 @@ impl Hardware {
             return Ok(());
         }
         self.end_rendering();
+        if let Some(error) = self.unbound.take() {
+            return Err(error);
+        }
         self.mark(Work::Other, true);
         if let Some(&pool) = self.timing.as_ref().and_then(|timing| timing.statistics.as_ref()?.get(&self.commands)) {
             // SAFETY: begun when the batch began, outside rendering
@@ -7512,6 +7624,7 @@ impl Hardware {
             commands: std::mem::replace(&mut self.commands, next.commands),
             fence: std::mem::replace(&mut self.fence, next.fence),
             ring: std::mem::replace(&mut self.ring, next.ring),
+            sets: std::mem::replace(&mut self.sets, next.sets),
             pending: Some(self.batch),
         };
         self.in_flight.push_back(submitted);
@@ -7649,6 +7762,45 @@ impl Hardware {
         Ok(())
     }
 
+    /// binds the descriptors the writes describe for the dispatches or draws recorded next:
+    /// pushed, or written into a new set of the batch's where pushes are off. a set gets only
+    /// what the writes hold, so draws then write every binding they use.
+    fn bind_descriptors(
+        &mut self,
+        commands: vk::CommandBuffer,
+        point: vk::PipelineBindPoint,
+        layout: vk::PipelineLayout,
+        writes: &[vk::WriteDescriptorSet],
+    ) -> Result<(), String> {
+        if self.pushes {
+            // SAFETY: recording, the writes match the layout's pushed set
+            unsafe { self.push.cmd_push_descriptor_set(commands, point, layout, 0, writes) };
+            return Ok(());
+        }
+        let set_layout = if layout == self.layout {
+            self.set_layout
+        } else {
+            [&self.transfer, &self.depth, &self.upright, &self.upright_image, &self.tone]
+                .into_iter()
+                .flatten()
+                .find(|compute| compute.layout == layout)
+                .map(|compute| compute.set_layout)
+                .ok_or("descriptors for a pipeline layout that isn't ours")?
+        };
+        let set = self.sets.allocate(&self.device, set_layout)?;
+        let mut into = [vk::WriteDescriptorSet::default(); BINDINGS];
+        assert!(writes.len() <= BINDINGS, "{} descriptor writes, at most {BINDINGS}", writes.len());
+        for (into, write) in into.iter_mut().zip(writes) {
+            *into = write.dst_set(set);
+        }
+        // SAFETY: a new set of this batch, recording, the writes match its layout
+        unsafe {
+            self.device.update_descriptor_sets(&into[..writes.len()], &[]);
+            self.device.cmd_bind_descriptor_sets(commands, point, layout, 0, &[set], &[]);
+        }
+        Ok(())
+    }
+
     /// waits for the oldest batch in flight and frees what it used.
     fn retire_oldest(&mut self) -> Result<(), String> {
         let Some(mut frame) = self.in_flight.pop_front() else { return Ok(()) };
@@ -7664,6 +7816,7 @@ impl Hardware {
                 .reset_command_buffer(frame.commands, vk::CommandBufferResetFlags::empty())
                 .map_err(vk_error("reset a command buffer"))?;
         }
+        frame.sets.reset(&self.device)?;
         let batch = frame.pending.take();
         self.add_times(frame.commands)?;
         self.free.push(frame);
@@ -8073,8 +8226,10 @@ impl Drop for Hardware {
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_descriptor_set_layout(self.set_layout, None);
             self.device.destroy_fence(self.fence, None);
+            self.sets.destroy(&self.device);
             for frame in self.free.iter().chain(&self.in_flight) {
                 self.device.destroy_fence(frame.fence, None);
+                frame.sets.destroy(&self.device);
             }
             self.device.destroy_command_pool(self.pool, None);
             // the device goes with the last of the presenter and this
