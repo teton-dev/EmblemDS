@@ -59,6 +59,11 @@ fn plain(name: &str, attributes: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// how many of dir and the folders above it, up to folder, don't exist yet: those making dir would create.
+fn missing_folders(folder: &Path, dir: &Path) -> usize {
+    dir.ancestors().take_while(|at| *at != folder && !at.exists()).count()
+}
+
 /// unpacks the 7z archive into folder (which exists), at most max_bytes of files and max_files
 /// files and folders.
 pub fn extract(archive: &Path, folder: &Path, max_bytes: u64, max_files: usize) -> Result<(), String> {
@@ -71,8 +76,9 @@ pub fn extract(archive: &Path, folder: &Path, max_bytes: u64, max_files: usize) 
             }
             plain(entry.name(), entry.windows_attributes()).map_err(refuse)?;
             let path = target(folder, entry.name()).map_err(refuse)?;
-            // folders count too, before any is made: an archive of empty folders is bounded like one of files
-            entries += 1;
+            // folders count too, those a name only implies included, before any is made: an archive of
+            // empty or deeply nested folders is bounded like one of files
+            entries += 1 + path.parent().map_or(0, |parent| missing_folders(folder, parent));
             if entries > max_files {
                 return Err(refuse(format!("The archive has more than {max_files} files and folders.")));
             }
@@ -148,6 +154,18 @@ mod tests {
         let deep = |folders: usize| format!("{}f", "d/".repeat(folders));
         assert!(target(folder, &deep(MAX_DEPTH)).is_ok());
         assert!(target(folder, &deep(MAX_DEPTH + 1)).unwrap_err().contains("nest more than"));
+    }
+
+    #[test]
+    fn implied_folders_are_counted() {
+        let folder = std::env::temp_dir().join(format!("zakuro-7z-count-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("a")).unwrap();
+        assert_eq!(missing_folders(&folder, &folder), 0);
+        assert_eq!(missing_folders(&folder, &folder.join("a")), 0);
+        assert_eq!(missing_folders(&folder, &folder.join("a/b/c")), 2);
+        assert_eq!(missing_folders(&folder, &folder.join("x/y/z")), 3);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
