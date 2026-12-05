@@ -333,7 +333,7 @@ final class SaveArchive {
             for (int i = 0; i < part.length(); i++)
                 if (part.charAt(i) < 32 || ":*?\"<>|".indexOf(part.charAt(i)) >= 0)
                     throw new IOException("Unsafe ZIP character");
-            if (part.matches("(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\..*)?"))
+            if (ImportPlan.windowsReserved(part))
                 throw new IOException("Reserved ZIP component");
         }
     }
@@ -433,11 +433,12 @@ final class SaveArchive {
             for (CentralEntry expected : entries) {
                 ZipEntry entry = zip.getNextEntry();
                 if (entry == null || !entry.getName().equals(expected.raw)) throw new IOException("ZIP headers disagree");
-                if (expected.skip) { zip.closeEntry(); continue; }
-                boolean isManifest = expected.name.equals(MANIFEST);
+                // a skipped entry (macOS metadata, the wrapper folder) is still read through the size and checksum checks
+                // below, with nowhere to go: closeEntry() would inflate it unchecked
+                boolean isManifest = !expected.skip && expected.name.equals(MANIFEST);
                 ByteArrayOutputStream metadata = isManifest ? new ByteArrayOutputStream() : null;
                 FileOutputStream output = null;
-                if (!isManifest) {
+                if (!isManifest && !expected.skip) {
                     String relative = expected.name.substring(5);
                     Path target = staged.resolve(relative).normalize();
                     if (!target.startsWith(staged)) throw new IOException("Unsafe ZIP destination");

@@ -22,6 +22,11 @@ final class GameImport {
     static final String NO_SPACE = "Ran out of free space while copying. No game files were changed.";
     /** Free space that must remain after an import or replacement: the larger of 256 MiB and 5% of what is copied. */
     static long margin(long bytes) { return Math.max(256L << 20, bytes / 20); }
+    /** Whether bytes, and extra bytes needed beside them (a backup), fit in available while leaving margin(bytes) free. */
+    static boolean fits(long available, long bytes, long extra) {
+        long budget = Math.max(0, available - margin(bytes));
+        return bytes >= 0 && extra >= 0 && extra <= budget && bytes <= budget - extra;
+    }
     /** Android reports a full disk as "write failed: ENOSPC (No space left on device)", sometimes wrapped. */
     static boolean outOfSpace(Throwable error) {
         for (int depth = 0; error != null && depth < 8; depth++, error = error.getCause()) {
@@ -386,8 +391,7 @@ final class GameImport {
         File parent = card != null ? new File(card, "imports") : new File(context.getFilesDir(), "component-imports");
         File stage = new File(parent, UUID.randomUUID().toString()); plan.checkDestination(stage);
         long available = new StatFs((card != null ? card : context.getFilesDir()).getAbsolutePath()).getAvailableBytes();
-        long budget = Math.max(0, available - margin(plan.bytes));
-        if (backupBytes < 0 || backupBytes > budget || plan.bytes > budget - backupBytes) throw new IOException("Not enough free space for the replacement and backup. No files were copied.");
+        if (!fits(available, plan.bytes, backupBytes)) throw new IOException("Not enough free space for the replacement and backup. No files were copied.");
         mkdir(parent); Files.createDirectory(stage.toPath()); return stage;
     }
     private static void validId(String id) throws IOException {
