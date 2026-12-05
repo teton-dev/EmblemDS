@@ -24,42 +24,8 @@ static DONE: AtomicU32 = AtomicU32::new(0);
 static TOTAL: AtomicU32 = AtomicU32::new(0);
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
-/// The games setup accepts. EmblemGames.java lists the same games with what the picker shows.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Game {
-    /// Fire Emblem Awakening, USA: the only one with EmblemDS's own mods.
-    Awakening,
-    /// Fire Emblem Echoes: Shadows of Valentia, USA (CTR-P-AJJE).
-    Echoes,
-    /// Fire Emblem Fates Special Edition, USA: all three paths on one card. Recognised by its
-    /// product code, CTR-P-BFZE, until a dump confirms its title ID.
-    FatesSpecial,
-}
+use crate::setup_game::Game;
 
-const FATES_SPECIAL_CODE: &str = "CTR-P-BFZE";
-
-impl Game {
-    fn of(title: &zakuro_fs::Title) -> Result<Game, String> {
-        match title.program_id() {
-            exalt_mods::USA => return Ok(Game::Awakening),
-            exalt_mods::ECHOES_USA => return Ok(Game::Echoes),
-            exalt_mods::EUR => return Err("This is the European release of Fire Emblem Awakening. EmblemDS supports the US release (00040000000A0500) for now.".into()),
-            _ => {}
-        }
-        if title.ncch.product_code.trim_end_matches('\0') == FATES_SPECIAL_CODE {
-            return Ok(Game::FatesSpecial);
-        }
-        Err(format!(
-            "EmblemDS doesn't support this game ({:016X}, {}). It plays the US releases of Fire Emblem Awakening, Fire Emblem Echoes: Shadows of Valentia and Fire Emblem Fates Special Edition.",
-            title.program_id(),
-            title.ncch.product_code.trim_end_matches('\0')
-        ))
-    }
-
-    /// Whether EmblemDS's Awakening layers (feet, Naga's Tear) apply; its overrides come from
-    /// exalt_mods::overrides by title.
-    fn has_awakening_mods(self) -> bool { self == Game::Awakening }
-}
 /// clang's target: the API level EmblemDS starts at (Android 11)
 const TARGET: &str = "--target=aarch64-linux-android30";
 

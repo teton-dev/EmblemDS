@@ -49,6 +49,20 @@ final class SaveArchive {
         }
     }
 
+    /**
+     * Whether another process holds a title's save lock: the game's own (Game holds it while the game runs). False when
+     * nobody does or this process does (a setup, move or export), which lock alone can't tell apart. The probe takes the
+     * lock for a moment, under HELD so no thread of this process takes it in between.
+     */
+    static boolean heldElsewhere(File filesDir, String titleId) throws IOException {
+        Path path = parent(filesDir, titleId).resolve("save.lock");
+        synchronized (HELD) {
+            if (HELD.contains(path) || !Files.exists(path, NOFOLLOW)) return false;
+            try (Guard ignored = lock(filesDir, titleId)) { return false; }
+            catch (IOException e) { if (IN_USE.equals(e.getMessage())) return true; throw e; }
+        }
+    }
+
     static void recover(File filesDir, String titleId) throws IOException {
         Path parent = parent(filesDir, titleId), user = parent.resolve("user"), previous = parent.resolve("user.previous");
         checkDirectory(user); checkDirectory(previous);

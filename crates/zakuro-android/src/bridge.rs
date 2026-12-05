@@ -27,6 +27,8 @@ struct State {
     input: VirtualInput,
     waker: Option<AndroidAppWaker>,
     second_window: Option<ndk::native_window::NativeWindow>,
+    /// which of Game's second-display surfaces second_window is (Game passes it back with a failure)
+    second_generation: i32,
     second_changed: bool,
     second_touch: Option<(f32, f32, u32, u32)>,
     /// the software keyboard's text and the button pressed, once typed.
@@ -42,6 +44,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     },
     waker: None,
     second_window: None,
+    second_generation: 0,
     second_changed: false,
     second_touch: None,
     keyboard: None,
@@ -201,14 +204,16 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeButton(
     }
 }
 
-/// Replacing a surface retains an ANativeWindow reference until android_main consumes it.
-pub fn second_surface() -> Option<Option<ndk::native_window::NativeWindow>> {
+/// Replacing a surface retains an ANativeWindow reference until android_main consumes it. With
+/// the window, its generation: closeSecondDisplay names it, so Game ignores a failure of a
+/// surface it has already replaced.
+pub fn second_surface() -> Option<(Option<ndk::native_window::NativeWindow>, i32)> {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if !state.second_changed {
         return None;
     }
     state.second_changed = false;
-    Some(state.second_window.take())
+    Some((state.second_window.take(), state.second_generation))
 }
 pub fn second_touch() -> Option<(f32, f32, u32, u32)> {
     STATE.lock().unwrap_or_else(|e| e.into_inner()).second_touch
@@ -218,6 +223,7 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeSecondSurface(
     env: JNIEnv<'_>,
     _: JObject<'_>,
     surface: JObject<'_>,
+    generation: jint,
 ) {
     let window = if surface.is_null() {
         None
@@ -231,6 +237,7 @@ pub extern "system" fn Java_io_github_zakuro_android_Game_nativeSecondSurface(
     };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     state.second_window = window;
+    state.second_generation = generation;
     state.second_changed = true;
     state.second_touch = None;
     if let Some(waker) = &state.waker {

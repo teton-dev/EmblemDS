@@ -644,7 +644,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
                 text = String.format(java.util.Locale.ROOT, "Moves %.1f GB of the game's files (the game file, DLC, textures, HD movies and mods) to %s, which has %.1f GB free. "
                         + "Its code and saves stay on internal storage.", size / 1e9, toCard ? "the microSD card" : "internal storage", free / 1e9);
                 String running = runningGame(app);
-                if (id.equals(running)) text += "\n\n" + EmblemGames.entry(id).name + " is running: moving its files ends it. Unsaved progress will be lost; in-game saves and save states are kept.";
+                if (id.equals(running)) text += "\n\n" + name(id) + " is running: moving its files ends it. Unsaved progress will be lost; in-game saves and save states are kept.";
             } catch (Exception e) { text = e.getMessage(); }
             String measured = text;
             handler.post(() -> {
@@ -790,7 +790,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         String running = runningGame(this);
         if (running != null && !running.equals(id)) {
             new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Switch games?")
-                    .setMessage(EmblemGames.entry(running).name + " is still running. Unsaved progress in it will be lost; in-game saves and save states are kept.")
+                    .setMessage(name(running) + " is still running. Unsaved progress in it will be lost; in-game saves and save states are kept.")
                     .setPositiveButton("Switch", (d, w) -> start(id))
                     .setNegativeButton("Cancel", null).show();
             return;
@@ -808,7 +808,12 @@ public final class GamePicker extends Activity implements DisplayManager.Display
             launched[0] = true;
             Context app = getApplicationContext();
             new Thread(() -> {
-                endOtherGame(app, id);
+                try { endOtherGame(app, id); }
+                catch (java.io.IOException e) {
+                    Log.w(TAG, "Ending the game's process to start " + id, e);
+                    handler.post(() -> { starting = false; showNote(e.getMessage()); });
+                    return;
+                }
                 handler.post(() -> launchNow(id));
             }, "emblem-start").start();
         };
@@ -835,15 +840,22 @@ public final class GamePicker extends Activity implements DisplayManager.Display
 
     // --- the game's process -----------------------------------------------------------------------
 
-    /** The game whose screen (Game) is open in the game's process, or null. Game keeps this up to date. */
-    static String runningGame(Context c) {
-        String id = Exalt.prefs(c).getString("running_game", null);
-        return id != null && processId(c) != -1 ? id : null;
-    }
+    /** A title's name, or its ID where EmblemDS has no entry for it. */
+    private static String name(String id) { EmblemGames.Entry e = EmblemGames.entry(id); return e != null ? e.name : id; }
 
-    static void setRunningGame(Context c, String id) {
-        if (id == null) Exalt.prefs(c).edit().remove("running_game").commit();
-        else Exalt.prefs(c).edit().putString("running_game", id).commit();
+    /**
+     * The game open in the game's process, or null: the title whose save lock that process holds (Game takes it before
+     * the game opens a save and keeps it until the game closes). Asked of the system and the lock, not a preference:
+     * a preference the other process writes can be stale here. A game still starting has no lock yet and counts as none.
+     */
+    static String runningGame(Context c) {
+        if (processId(c) == -1) return null;
+        for (String id : EmblemGames.installed(c)) {
+            try { if (SaveArchive.heldElsewhere(c.getFilesDir(), id)) return id; }
+            // a lock that can't be checked: the launch that follows reports it (GameImport.recoverBeforeLaunch, Game)
+            catch (java.io.IOException e) { Log.w(TAG, "Checking whether " + id + " is running", e); }
+        }
+        return null;
     }
 
     private static int processId(Context c) {
@@ -857,24 +869,35 @@ public final class GamePicker extends Activity implements DisplayManager.Display
 
     /**
      * Ends the game's process unless it is running this very game (then the game just comes back to the front), so
-     * that another game starts in a fresh process with nothing of the last one's code loaded. Blocking (up to a
-     * second): a worker thread. The callers warned about unsaved progress where a game was open.
+     * that another game starts in a fresh process with nothing of the last one's code loaded. Blocking (up to
+     * END_TIMEOUT_MS): a worker thread. The callers warned about unsaved progress where a game was open.
      */
-    static void endOtherGame(Context c, String id) {
-        String running = Exalt.prefs(c).getString("running_game", null);
-        if (processId(c) == -1 || id.equals(running)) return;
-        Log.i(TAG, "Ending the game's process (" + running + ") to start " + id);
+    static void endOtherGame(Context c, String id) throws java.io.IOException {
+        if (processId(c) == -1) return;
+        String running = runningGame(c);
+        if (id.equals(running)) return;
+        Log.i(TAG, "Ending the game's process (" + (running != null ? running : "no game open") + ") to start " + id);
         endGame(c);
     }
 
-    /** Ends the game's process, whichever game it runs. Blocking (up to a second): a worker thread. */
-    static void endGame(Context c) {
+    static final long END_TIMEOUT_MS = 5000;
+
+    /**
+     * Ends the game's process, whichever game it runs, and returns once it is gone. Blocking (up to END_TIMEOUT_MS): a
+     * worker thread. Throws when it is still there then: what was to follow (a launch, a move) must not.
+     */
+    static void endGame(Context c) throws java.io.IOException {
         int pid = processId(c);
         if (pid == -1) return;
         android.os.Process.killProcess(pid);
-        setRunningGame(c, null);
-        for (int i = 0; i < 20 && processId(c) != -1; i++) {
-            try { Thread.sleep(50); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+        long deadline = android.os.SystemClock.uptimeMillis() + END_TIMEOUT_MS;
+        // Android has no wait for another process's end: look until the system no longer lists it
+        while (processId(c) == pid) {
+            if (android.os.SystemClock.uptimeMillis() >= deadline)
+                throw new java.io.IOException("The open game didn't close (process " + pid + " still running after " + END_TIMEOUT_MS / 1000
+                        + " s). Close EmblemDS from the recent apps, then try again.");
+            try { Thread.sleep(50); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new java.io.IOException("Stopped waiting for the open game to close.", e); }
         }
     }
 

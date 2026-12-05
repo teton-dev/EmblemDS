@@ -39,6 +39,11 @@ public final class SettingsBridgeCheck {
                 throw new AssertionError("Missing callback: "+callback);
         if (!java.contains("String prepareSaves()") || !platform.contains("\"prepareSaves\", \"()Ljava/lang/String;\""))
             throw new AssertionError("Missing save-access startup callback");
+        // a wrong descriptor fails silently on the device (platform.rs discards the call's error)
+        if (!java.contains("void closeSecondDisplay(int generation, String reason)") || !platform.contains("\"closeSecondDisplay\",")
+                || !platform.contains("\"(ILjava/lang/String;)V\"") || !java.contains("void nativeSecondSurface(android.view.Surface surface, int generation)")
+                || !Pattern.compile("surface: JObject<'_>,\\s*generation: jint,").matcher(rust).find())
+            throw new AssertionError("Second-display callbacks out of step: closeSecondDisplay(int, String) and nativeSecondSurface(Surface, int)");
         if (!java.contains("void startPerformanceHints(int[] tids, long targetNanos)")
                 || !platform.contains("\"([IJ)V\"") || !platform.contains("JValue::Long(target_nanos)"))
             throw new AssertionError("Performance hint target signature mismatch");

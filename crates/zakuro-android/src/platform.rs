@@ -354,10 +354,19 @@ pub fn pause_menu(app: &AndroidApp) {
             .map(|_| ())
     });
 }
-pub fn close_second_display(app: &AndroidApp) {
+/// The second display's surface `generation` failed for good (`reason`, shown to the player):
+/// Game closes it and tries again later, unless it has replaced that surface since.
+pub fn close_second_display(app: &AndroidApp, generation: i32, reason: &str) {
+    log::warn!("{reason}");
     let _ = with_activity(app, |env, activity| {
-        env.call_method(activity, "closeSecondDisplay", "()V", &[])
-            .map(|_| ())
+        let reason = env.new_string(reason)?;
+        env.call_method(
+            activity,
+            "closeSecondDisplay",
+            "(ILjava/lang/String;)V",
+            &[JValue::Int(generation), JValue::Object(&reason)],
+        )
+        .map(|_| ())
     });
 }
 pub fn message(app: &AndroidApp, text: &str) {
