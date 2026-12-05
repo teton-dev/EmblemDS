@@ -56,6 +56,13 @@ const MISSES: u32 = 12;
 /// HD pictures kept read, and how many ahead of the one drawn are read.
 const KEPT: usize = 16;
 const READ_AHEAD: u32 = 6;
+/// the largest movies.json read; a real one is tens of KiB.
+const MAX_INDEX_BYTES: u64 = 16 << 20;
+/// the largest multiple of the movies' 400x240 the HD pictures may be,
+/// 3200x1920: the importers make 4, and each picture kept is its size.
+const MAX_SCALE: u32 = 8;
+/// the longest movie name, see plain_name.
+const MAX_NAME: usize = 64;
 
 /// one HD picture, ready for the GPU, told apart by id: the picture alone,
 /// which the renderer puts in the top-left of an image the size of canvas.
@@ -158,7 +165,13 @@ pub fn frame_for(texels: &Arc<[[u8; 4]]>, width: u32, height: u32) -> Option<Arc
 impl Movies {
     /// the movies in dir, none when there are none or they can't be read.
     pub fn open(dir: &Path) -> Option<Movies> {
-        let text = std::fs::read_to_string(dir.join("movies.json")).ok()?;
+        let index_path = dir.join("movies.json");
+        let size = std::fs::metadata(&index_path).ok()?.len();
+        if size > MAX_INDEX_BYTES {
+            log::warn!("HD movies: {} is {size} bytes, more than {MAX_INDEX_BYTES}", index_path.display());
+            return None;
+        }
+        let text = std::fs::read_to_string(&index_path).ok()?;
         let index: Index = match serde_json::from_str(&text) {
             Ok(index) => index,
             Err(error) => {
@@ -167,19 +180,39 @@ impl Movies {
             }
         };
         let scale = index.picture.0 / SHOWN.0 as u32;
-        if scale == 0 || index.picture != (SHOWN.0 as u32 * scale, SHOWN.1 as u32 * scale) || index.canvas != (TEXTURE.0 * scale, TEXTURE.1 * scale) {
+        if scale == 0 || scale > MAX_SCALE || index.picture != (SHOWN.0 as u32 * scale, SHOWN.1 as u32 * scale) || index.canvas != (TEXTURE.0 * scale, TEXTURE.1 * scale) {
             log::warn!("HD movies: pictures of {:?} in {:?} are not a multiple of the frames", index.picture, index.canvas);
             return None;
         }
         let mut movies = Vec::new();
         for movie in index.movies {
-            let thumbs = std::fs::read(dir.join(format!("{}.thumbs", movie.name))).unwrap_or_default();
-            if thumbs.len() != movie.frames * THUMB {
-                log::warn!("HD movies: {} has {} bytes of thumbnails for {} frames", movie.name, thumbs.len(), movie.frames);
+            // the name is joined to dir to find the movie's files: one that
+            // isn't a plain name could reach outside it
+            if !plain_name(&movie.name) {
+                log::warn!("HD movies: {:?} is not a movie name ({MAX_NAME} letters, digits, _ or - at most), it is left out", movie.name);
+                continue;
+            }
+            let thumbs_path = dir.join(format!("{}.thumbs", movie.name));
+            let thumbs_len = std::fs::metadata(&thumbs_path).map_or(0, |file| file.len());
+            if movie.frames.checked_mul(THUMB).is_none_or(|wanted| wanted as u64 != thumbs_len) {
+                log::warn!("HD movies: {} has {thumbs_len} bytes of thumbnails for {} frames", movie.name, movie.frames);
                 return None;
             }
-            let clip = video::decoder().and_then(|_| video::Clip::open(dir, &movie.name));
+            let thumbs = std::fs::read(&thumbs_path).unwrap_or_default();
+            if thumbs.len() as u64 != thumbs_len {
+                log::warn!("HD movies: {} is not readable whole", thumbs_path.display());
+                return None;
+            }
             let mut hd = movie.hd;
+            let clip = match video::decoder().map(|_| video::Clip::open(dir, &movie.name, movie.frames.div_ceil(2), index.picture)) {
+                Some(Ok(clip)) => clip,
+                Some(Err(error)) => {
+                    log::warn!("HD movies: {} plays as the game's own, {error}", movie.name);
+                    hd.fill(false);
+                    None
+                }
+                None => None,
+            };
             if let Some(clip) = &clip {
                 // a video of part of the movie: the rest has no HD picture
                 hd.iter_mut().skip(clip.len()).for_each(|hd| *hd = false);
@@ -382,19 +415,15 @@ impl Movies {
     /// reads a picture.
     fn load(&self, movie: usize, pair: u32) -> Option<Frame> {
         let path = self.dir.join(&self.movies[movie].name).join(format!("{pair:06}.png"));
-        let rgba = match read_png(&path) {
-            Ok(rgba) => rgba,
+        let texels = match read_png(&path, self.picture) {
+            Ok(texels) => texels,
             Err(error) => {
                 log::warn!("HD movies: {} is not readable, {error}", path.display());
                 return None;
             }
         };
         let (width, height) = self.picture;
-        if rgba.0 != (width, height) {
-            log::warn!("HD movies: {} is {:?}, not {:?}", path.display(), rgba.0, self.picture);
-            return None;
-        }
-        let picture = Picture { width, height, texels: rgba.1, levels: vec![Level { offset: 0, width, height }] };
+        let picture = Picture { width, height, texels, levels: vec![Level { offset: 0, width, height }] };
         Some(Frame { id: 1 << 63 | (movie as u64) << 32 | pair as u64, picture: Arc::new(picture), canvas: self.canvas })
     }
 }
@@ -431,12 +460,23 @@ fn thumbnail(texels: &[[u8; 4]]) -> Option<[f32; THUMB]> {
     (spread >= FLAT).then_some(thumb)
 }
 
-/// a PNG as its size and RGBA8 rows from the top.
-fn read_png(path: &Path) -> Result<((u32, u32), Vec<u8>), String> {
+/// a movie name: 1 to MAX_NAME ASCII letters, digits, _ or -, so that it is
+/// one plain file name on every system (no separator, dot, drive or stream).
+fn plain_name(name: &str) -> bool {
+    (1..=MAX_NAME).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// a PNG of a size as RGBA8 rows from the top, refused before it is
+/// decoded when it is another size.
+fn read_png(path: &Path, size: (u32, u32)) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+    let found = (reader.info().width, reader.info().height);
+    if found != size {
+        return Err(format!("it is {found:?}, not {size:?}"));
+    }
     let mut buffer = vec![0; reader.output_buffer_size().ok_or("too large")?];
     let info = reader.next_frame(&mut buffer).map_err(|e| e.to_string())?;
     let (width, height) = (info.width, info.height);
@@ -447,7 +487,7 @@ fn read_png(path: &Path) -> Result<((u32, u32), Vec<u8>), String> {
         png::ColorType::Grayscale => buffer[..pixels].iter().flat_map(|&g| [g, g, g, 0xFF]).collect(),
         other => return Err(format!("{other:?} pictures are not read")),
     };
-    Ok(((width, height), rgba))
+    Ok(rgba)
 }
 
 #[cfg(test)]
@@ -465,6 +505,40 @@ mod tests {
         assert_eq!(thumb[0], 0.0);
         assert_eq!(thumb[19], 190.0);
         assert_eq!(thumb[20], 0.0);
+    }
+
+    #[test]
+    fn movie_names_are_plain_file_names() {
+        for good in ["MovieOP", "Movie01", "A_s07", "s01", "02d", "a-b"] {
+            assert!(plain_name(good), "{good}");
+        }
+        let long = "M".repeat(MAX_NAME + 1);
+        for bad in ["", "..", ".", "../x", "a/b", r"a\b", "C:x", "C:", "a.b", "x\0", "Mov ie", "é", long.as_str()] {
+            assert!(!plain_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn manifests_reaching_outside_or_claiming_too_much_are_refused() {
+        let dir = std::env::temp_dir().join(format!("zakuro-movie-manifest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |movies: serde_json::Value, picture: (u32, u32)| {
+            let canvas = (picture.0 / 400 * 512, picture.1 / 240 * 256);
+            let index = serde_json::json!({"canvas": canvas, "picture": picture, "movies": movies});
+            std::fs::write(dir.join("movies.json"), index.to_string()).unwrap();
+            Movies::open(&dir).map(|movies| movies.movies.iter().map(|movie| movie.name.clone()).collect::<Vec<_>>())
+        };
+        std::fs::write(dir.join("M.thumbs"), vec![0u8; 2 * THUMB]).unwrap();
+        let movie = |name: &str, frames: usize| serde_json::json!({"name": name, "frames": frames, "hd": [true]});
+        assert_eq!(open(serde_json::json!([movie("M", 2)]), (400, 240)), Some(vec!["M".to_string()]));
+        // a name that walks out of the folder is left out, the rest kept
+        assert_eq!(open(serde_json::json!([movie("../M", 2), movie("M", 2)]), (400, 240)), Some(vec!["M".to_string()]));
+        // a frame count whose thumbnails' size overflows
+        assert!(open(serde_json::json!([movie("M", usize::MAX / 2)]), (400, 240)).is_none());
+        // pictures larger than MAX_SCALE times the movie's
+        let s = MAX_SCALE + 1;
+        assert!(open(serde_json::json!([movie("M", 2)]), (400 * s, 240 * s)).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
