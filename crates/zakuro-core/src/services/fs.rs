@@ -1292,7 +1292,12 @@ fn read_file(system: &mut System, file_id: u32, offset: u64, size: u32, dest: u3
         }
         FileBacking::Layered(layered, image) => {
             let mut data = vec![0u8; (size as u64).min(layered.len().saturating_sub(offset)) as usize];
-            let count = layered.read(image.data(), offset, &mut data);
+            // a mod's file that can't be read (gone with the card it was on) fails the read,
+            // the game does not get zeros for it
+            let count = layered.read(image.data(), offset, &mut data).map_err(|error| {
+                log::error!("fs: reading {} at 0x{offset:X} failed: {error}", file.path);
+                errors::FS_NOT_IMPLEMENTED
+            })?;
             system.write_from_service(dest, &data[..count]);
             Ok(count as u32)
         }
