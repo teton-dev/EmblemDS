@@ -27,8 +27,10 @@ import org.json.JSONObject;
 /**
  * ExaltDS updates from its newest GitHub release (the repository named by res/values/exalt.xml's exalt_repo). The check
  * asks GitHub's public API for the latest release and nothing else; the APK is only downloaded after the player says
- * yes. A download must match the SHA-256 the release notes give (when they give one), be ExaltDS's package and carry a
- * higher version code; Android then installs it only if it is signed with the same key as the installed app.
+ * yes. The release must carry exactly one APK named for its tag (ExaltDS-v<version>.apk or EmblemDS-v<version>.apk) and
+ * notes that give its SHA-256; a release without them is refused, never installed unchecked. The download must match that
+ * size and SHA-256, be this app's package and carry a higher version code; Android then installs it only if it is
+ * signed with the same key as the installed app.
  */
 final class ExaltUpdater {
     private static final long MAX_APK = 400L << 20; // the clang kit makes the APK large
@@ -40,6 +42,17 @@ final class ExaltUpdater {
         String tag, apkUrl, sha256, notes;
         long size;
     }
+
+    /** A release asset as GitHub lists it. */
+    static final class Asset {
+        final String name, url;
+        final long size;
+        Asset(String name, String url, long size) { this.name = name; this.url = url; this.size = size; }
+    }
+
+    /** The app's names, old and new: a release's APK is <name>-v<version>.apk. */
+    private static final String[] APK_NAMES = {"ExaltDS", "EmblemDS"};
+    private static final Pattern SHA256 = Pattern.compile("(?i)sha-?256\\W{0,6}([0-9a-f]{64})");
 
     private ExaltUpdater() { }
 
@@ -55,30 +68,71 @@ final class ExaltUpdater {
         try { return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName; } catch (Exception e) { return "0"; }
     }
 
-    /** The latest published release. Blocking: call it from a worker thread. */
+    /**
+     * The latest published release. Blocking: call it from a worker thread. A release that is not newer than this app
+     * comes back as it is (the caller says the app is up to date); a newer one must name its APK and SHA-256, or the
+     * check fails with the reason.
+     */
     static Release latest(Context c) throws IOException {
         String repo = repo(c), downloads = "https://github.com/" + repo + "/releases/download/";
         Release r = new Release();
+        java.util.List<Asset> assets = new java.util.ArrayList<>();
         try {
             JSONObject rel = new JSONObject(get("https://api.github.com/repos/" + repo + "/releases/latest", "application/vnd.github+json"));
             r.tag = rel.getString("tag_name");
             r.notes = rel.optString("body", "");
-            JSONArray assets = rel.getJSONArray("assets");
-            for (int i = 0; i < assets.length(); i++) {
-                JSONObject a = assets.getJSONObject(i);
-                String url = a.getString("browser_download_url");
-                if (a.getString("name").toLowerCase(Locale.ROOT).endsWith(".apk") && url.startsWith(downloads) && r.apkUrl == null) {
-                    r.apkUrl = url;
-                    r.size = a.optLong("size", 0);
-                }
+            JSONArray list = rel.getJSONArray("assets");
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject a = list.getJSONObject(i);
+                assets.add(new Asset(a.getString("name"), a.getString("browser_download_url"), a.optLong("size", 0)));
             }
         } catch (org.json.JSONException e) {
-            throw new IOException("GitHub's answer could not be read");
+            throw new IOException("GitHub's answer could not be read: " + e.getMessage());
         }
-        if (r.apkUrl == null) throw new IOException("the latest release has no APK");
-        Matcher m = Pattern.compile("(?i)sha-?256\\W{0,6}([0-9a-f]{64})").matcher(r.notes);
-        if (m.find()) r.sha256 = m.group(1).toLowerCase(Locale.ROOT);
+        if (!newer(r.tag, currentVersion(c))) return r;
+        Asset apk = apkAsset(r.tag, assets, downloads);
+        r.apkUrl = apk.url;
+        r.size = apk.size;
+        r.sha256 = notesSha256(r.notes);
+        if (r.sha256 == null) throw new IOException(r.tag + " can't be installed: its release notes give no SHA-256 to check the download against");
         return r;
+    }
+
+    /** The release's APK: exactly one asset named <app>-v<version>.apk for this tag, served from this repository's releases. */
+    static Asset apkAsset(String tag, java.util.List<Asset> assets, String downloads) throws IOException {
+        String version = tag.startsWith("v") ? tag.substring(1) : tag;
+        java.util.List<String> wanted = new java.util.ArrayList<>();
+        for (String app : APK_NAMES) wanted.add(app + "-v" + version + ".apk");
+        Asset found = null;
+        for (Asset a : assets) {
+            if (!wanted.contains(a.name)) continue;
+            if (!a.url.startsWith(downloads)) throw new IOException(tag + " can't be installed: " + a.name + " is not served from this app's releases (" + a.url + ")");
+            if (found != null) throw new IOException(tag + " can't be installed: it has two APKs, " + found.name + " and " + a.name);
+            found = a;
+        }
+        if (found == null) throw new IOException(tag + " can't be installed: it has no " + String.join(" or ", wanted));
+        if (found.size <= 0) throw new IOException(tag + " can't be installed: GitHub gives no size for " + found.name);
+        return found;
+    }
+
+    /** The SHA-256 the release notes give ("SHA-256: <hex>"), lower case; null when they give none. Two different ones are an error. */
+    static String notesSha256(String notes) throws IOException {
+        String hash = null;
+        Matcher m = SHA256.matcher(notes == null ? "" : notes);
+        while (m.find()) {
+            String h = m.group(1).toLowerCase(Locale.ROOT);
+            if (hash != null && !hash.equals(h)) throw new IOException("the release notes give two different SHA-256s (" + hash + " and " + h + ")");
+            hash = h;
+        }
+        return hash;
+    }
+
+    /** Why a downloaded APK (package pkg, version code code; pkg null when it could not be read) can't update this app, or null. */
+    static String archiveRefusal(String expectedPackage, long installedCode, String pkg, long code) {
+        if (pkg == null) return "the download is not an Android app Android can read";
+        if (!expectedPackage.equals(pkg)) return "the download is another app (" + pkg + ")";
+        if (code <= installedCode) return "its version code " + code + " is not newer than the installed " + installedCode;
+        return null;
     }
 
     /** True when tag ("v0.1.1") is a higher version than current ("0.1.0"); a tag without a version never is. */
@@ -108,7 +162,11 @@ final class ExaltUpdater {
         File apk = new File(dir, "ExaltDS-" + r.tag.replaceAll("[^A-Za-z0-9._-]", "_") + ".apk"), part = new File(dir, apk.getName() + ".part");
         File[] old = dir.listFiles();
         if (old != null) for (File f : old) if (!f.equals(apk)) f.delete();
-        if (apk.isFile() && verifies(c, apk, r)) return apk;
+        if (r.sha256 == null || r.apkUrl == null) throw new IOException(r.tag + " can't be installed: its APK or SHA-256 is unknown");
+        if (apk.isFile()) {
+            try { verify(c, apk, r); return apk; }
+            catch (IOException e) { android.util.Log.w("Zakuro", "Downloading " + r.tag + " again; the kept copy failed its checks: " + e.getMessage()); apk.delete(); }
+        }
         HttpURLConnection conn = open(r.apkUrl, "application/octet-stream");
         long total = conn.getContentLengthLong(), got = 0, shown = 0;
         if (total > MAX_APK) { conn.disconnect(); throw new IOException("the download is too large"); }
@@ -127,23 +185,26 @@ final class ExaltUpdater {
             conn.disconnect();
         }
         if (!part.renameTo(apk)) throw new IOException("the download could not be stored");
-        if (!verifies(c, apk, r)) { apk.delete(); throw new IOException("the download did not pass its checks"); }
+        try { verify(c, apk, r); } catch (IOException e) { apk.delete(); throw new IOException(r.tag + " was not installed: " + e.getMessage(), e); }
         return apk;
     }
 
-    private static boolean verifies(Context c, File apk, Release r) {
-        try {
-            if (r.sha256 != null && !r.sha256.equals(sha256(apk))) return false;
-            PackageInfo info = c.getPackageManager().getPackageArchiveInfo(apk.getPath(), 0);
-            PackageInfo installed = c.getPackageManager().getPackageInfo(c.getPackageName(), 0);
-            return info != null && c.getPackageName().equals(info.packageName) && info.getLongVersionCode() > installed.getLongVersionCode();
-        } catch (Exception e) {
-            return false;
-        }
+    /** Throws the reason when the APK is not the release's file or can't update this app. */
+    private static void verify(Context c, File apk, Release r) throws IOException {
+        if (apk.length() != r.size) throw new IOException("the download is " + apk.length() + " bytes, the release lists " + r.size);
+        String hash = sha256(apk);
+        if (!hash.equals(r.sha256)) throw new IOException("the download's SHA-256 is " + hash + ", the release notes give " + r.sha256);
+        PackageInfo info = c.getPackageManager().getPackageArchiveInfo(apk.getPath(), 0);
+        PackageInfo installed;
+        try { installed = c.getPackageManager().getPackageInfo(c.getPackageName(), 0); }
+        catch (android.content.pm.PackageManager.NameNotFoundException e) { throw new IOException("the installed app could not be read", e); }
+        String refusal = archiveRefusal(c.getPackageName(), installed.getLongVersionCode(), info == null ? null : info.packageName, info == null ? 0 : info.getLongVersionCode());
+        if (refusal != null) throw new IOException(refusal);
     }
 
-    private static String sha256(File f) throws Exception {
-        MessageDigest md = MessageDigest.getInstance("SHA-256");
+    private static String sha256(File f) throws IOException {
+        MessageDigest md;
+        try { md = MessageDigest.getInstance("SHA-256"); } catch (java.security.NoSuchAlgorithmException e) { throw new IOException("SHA-256 is unavailable", e); }
         try (InputStream in = new FileInputStream(f)) {
             byte[] buffer = new byte[1 << 16];
             for (int n; (n = in.read(buffer)) > 0; ) md.update(buffer, 0, n);
