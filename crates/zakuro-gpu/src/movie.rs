@@ -22,6 +22,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError, RwLock};
 
 use crate::pack::{Level, Picture};
@@ -101,6 +102,8 @@ pub struct Movies {
     reader: Mutex<Option<mpsc::Sender<(usize, u32)>>>,
     /// the thread decoding the video, when the pictures are video.
     player: video::Player,
+    /// frames the title converted through y2r, see converted.
+    conversions: AtomicU64,
 }
 
 #[derive(Default)]
@@ -110,9 +113,8 @@ struct State {
     /// a match from looking everywhere, waiting for the next to agree.
     pending: Option<(usize, u32)>,
     misses: u32,
-    /// movie textures since the last match too flat to match, a fade's
-    /// white or black, the movie going on meanwhile.
-    skipped: u32,
+    /// conversions counted when the pair locked was last matched.
+    matched_at: u64,
     /// textures in a row matched to the pair locked.
     repeats: u32,
     /// the last textures asked about, the movie and pair each was and its
@@ -175,6 +177,15 @@ static ACTIVE: RwLock<Option<Arc<Movies>>> = RwLock::new(None);
 /// the movies drawn in place of a title's own from now on, or none.
 pub fn set(movies: Option<Arc<Movies>>) {
     *ACTIVE.write().unwrap_or_else(PoisonError::into_inner) = movies;
+}
+
+/// counts a frame the title converted through y2r: the movie's clock, as
+/// a movie's frames are each converted, while a texture the same as the
+/// last (both eyes, a still) is one texture, looked up as one.
+pub fn converted() {
+    if let Some(movies) = ACTIVE.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        movies.converted();
+    }
 }
 
 /// the HD picture for a texture, when it is a frame of a movie there is one for.
@@ -255,7 +266,12 @@ impl Movies {
             read: Arc::default(),
             reader: Mutex::new(None),
             player: video::Player::default(),
+            conversions: AtomicU64::new(0),
         })
+    }
+
+    fn converted(&self) {
+        self.conversions.fetch_add(1, Ordering::Relaxed);
     }
 
     fn frame_for(self: &Arc<Self>, texels: &Arc<[[u8; 4]]>) -> Option<Arc<Frame>> {
@@ -289,7 +305,7 @@ impl Movies {
         if found.is_some() && (state.shown + state.missed + state.late) % 300 == 299 {
             let (seeks, failed) = self.player.seeks();
             log::info!(
-                "HD movies: {} textures drawn as HD pictures, {} late, {} with none, {} unmatched while playing ({} flat); {} of {} lookups while playing drawn as the game's own; {seeks} seeks{}",
+                "HD movies: {} textures drawn as HD pictures, {} late, {} with none, {} unmatched while playing ({} flat); {} of {} lookups while playing drawn as the game's own; {} conversions; {seeks} seeks{}",
                 state.shown,
                 state.late,
                 state.missed,
@@ -297,6 +313,7 @@ impl Movies {
                 state.flat,
                 state.own,
                 state.lookups,
+                self.conversions.load(Ordering::Relaxed),
                 if failed { ", the video stopped" } else { "" }
             );
         }
@@ -316,7 +333,6 @@ impl Movies {
     fn identify(&self, state: &mut State, texels: &[[u8; 4]]) -> Option<(usize, u32)> {
         let Some(thumb) = thumbnail(texels) else {
             if state.locked.is_some() {
-                state.skipped = state.skipped.saturating_add(1);
                 state.flat += 1;
             }
             return None;
@@ -324,8 +340,11 @@ impl Movies {
         if let Some((movie, at)) = state.locked {
             let pairs = self.movies[movie].pairs();
             let from = at.saturating_sub(BEHIND) as usize;
-            // the movie went on through the textures that matched nothing, two a pair
-            let gone = (state.skipped + state.misses) as usize / 2;
+            // the movie went on by a pair every conversion at most (two
+            // with both eyes converted), through textures that matched
+            // nothing, were flat, or were the same texture as the last
+            let now = self.conversions.load(Ordering::Relaxed);
+            let gone = now.saturating_sub(state.matched_at).min(self.movies[movie].pairs() as u64) as usize;
             let to = (at as usize + AHEAD as usize + gone + 1).min(pairs);
             let nearest = self.nearest(&thumb, movie, from..to);
             // the other eye of the pair locked, then the next pair: once both
@@ -345,7 +364,7 @@ impl Movies {
                     log::debug!("HD movies: {} pair {found} after {at}, at {distance:.2}", self.movies[movie].name);
                     state.repeats = if found == at { state.repeats + 1 } else { 1 };
                     state.locked = Some((movie, found));
-                    (state.misses, state.skipped) = (0, 0);
+                    (state.misses, state.matched_at) = (0, now);
                     return Some((movie, found));
                 }
                 missed => {
@@ -356,7 +375,7 @@ impl Movies {
                     }
                     log::info!("HD movies: lost {} at pair {at} ({} pictures drawn, {} not)", self.movies[movie].name, state.shown, state.missed);
                     state.locked = None;
-                    (state.misses, state.skipped) = (0, 0);
+                    state.misses = 0;
                 }
             }
         }
@@ -381,6 +400,7 @@ impl Movies {
         state.repeats = 1;
         state.locked = Some((movie, found));
         state.pending = None;
+        state.matched_at = self.conversions.load(Ordering::Relaxed);
         Some((movie, found))
     }
 
@@ -620,6 +640,36 @@ mod tests {
     /// a picture unlike any other, a little noise in each block.
     pub(super) fn shot(seed: u32) -> Vec<u8> {
         (0..THUMB as u32).map(|i| (seed.wrapping_mul(2654435761).wrapping_add(i.wrapping_mul(40503)) >> 7) as u8 % 200 + 20).collect()
+    }
+
+    #[test]
+    fn a_long_still_does_not_lose_the_movie_at_the_next_cut() {
+        // a movie whose pairs 40 to 79 are one still picture, longer than the
+        // window looked in, then a cut, as Echoes' TitleLoop at 384 to 413
+        let shades: Vec<Vec<u8>> = (0..120).map(|pair| shot(if (40..80).contains(&pair) { 40 } else { pair })).collect();
+        let (dir, movies) = movie_of("still", &shades, false);
+        // the game converts a frame each pair; a frame that is the same bytes
+        // as the last is the same texture, as the texture cache hands it out
+        let mut last: Option<(usize, Arc<[[u8; 4]]>)> = None;
+        let mut lost_after_lock = Vec::new();
+        for pair in 0..shades.len() {
+            let texels = match &last {
+                Some((was, texels)) if shades[*was] == shades[pair] => texels.clone(),
+                _ => texture_of(&shades[pair]),
+            };
+            last = Some((pair, texels.clone()));
+            for _eye in 0..2 {
+                movies.converted();
+                movies.frame_for(&texels);
+            }
+            let locked = movies.state.lock().unwrap().locked;
+            // through the still any of its pairs is the right picture
+            if pair >= 2 && locked.is_none_or(|(_, at)| shades[at as usize] != shades[pair]) {
+                lost_after_lock.push((pair, locked));
+            }
+        }
+        assert!(lost_after_lock.is_empty(), "pairs not tracked once locked: {lost_after_lock:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
