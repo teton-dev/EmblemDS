@@ -167,7 +167,9 @@ final class LogExporter {
             }
             v.clear();
             v.put(MediaStore.MediaColumns.IS_PENDING, 0);
-            cr.update(uri, v, null, null);
+            // a pending file is invisible: only a published one is saved (the caller keeps its copy until then)
+            int published = cr.update(uri, v, null, null);
+            if (published != 1) throw new IOException("Downloads did not publish " + name + " (" + published + " rows updated)");
         } catch (Exception e) {
             try { cr.delete(uri, null, null); } catch (Exception ignored) {}
             throw e;

@@ -41,11 +41,14 @@ final class ExaltTelemetry {
     private HandlerThread thread;
     private Handler handler;
     private boolean running;
+    // the listener start() registered, removed again in stop(); null when registering failed
+    private PowerManager.OnThermalStatusChangedListener thermal;
 
     // frame totals since the last report
     private long seen = -1, counted;
     private double seconds, longest;
     private int over50, over100, over250, over1000, longGaps, thermalMax;
+    private boolean sampleFailed;
     private final int[] histogram = new int[1001]; // frame times in whole ms, the last bucket 1000 ms and over
     private double windowSeconds, windowFrames, lowestWindowFps = Double.MAX_VALUE;
 
@@ -105,13 +108,23 @@ final class ExaltTelemetry {
         try {
             PowerManager pm = context.getSystemService(PowerManager.class);
             thermalMax = pm.getCurrentThermalStatus();
-            pm.addThermalStatusListener(handler::post, s -> { if (s > thermalMax) thermalMax = s; });
-        } catch (Exception ignored) { }
+            PowerManager.OnThermalStatusChangedListener listener = s -> { if (s > thermalMax) thermalMax = s; };
+            pm.addThermalStatusListener(handler::post, listener);
+            thermal = listener;
+        } catch (Exception e) {
+            android.util.Log.w("Zakuro", "Telemetry: no heat-throttling state (thermal listener refused)", e);
+        }
     }
 
     synchronized void stop() {
         if (!running) return;
         running = false;
+        // before the thread quits: the listener posts to its handler
+        if (thermal != null) {
+            try { context.getSystemService(PowerManager.class).removeThermalStatusListener(thermal); }
+            catch (RuntimeException e) { android.util.Log.w("Zakuro", "Telemetry: removing the thermal listener failed", e); }
+            thermal = null;
+        }
         handler.removeCallbacksAndMessages(null);
         thread.quitSafely();
     }
@@ -143,7 +156,11 @@ final class ExaltTelemetry {
                 if (windowSeconds >= 5) { lowestWindowFps = Math.min(lowestWindowFps, windowFrames / windowSeconds); windowSeconds = windowFrames = 0; }
             }
             seen = n;
-        } catch (Exception ignored) { }
+        } catch (Exception e) {
+            // every 2 s: say it once per run, not every sample
+            if (!sampleFailed) android.util.Log.w("Zakuro", "Telemetry: reading frame times failed", e);
+            sampleFailed = true;
+        }
         handler.postDelayed(this::sample, SAMPLE_EVERY_MS);
     }
 
@@ -177,7 +194,9 @@ final class ExaltTelemetry {
             JSONObject o = base("perf");
             o.put("perf", perf);
             enqueue(o);
-        } catch (Exception ignored) { }
+        } catch (Exception e) {
+            android.util.Log.w("Zakuro", "Telemetry: queueing the frame report failed; its " + Math.round(seconds) + " s of frames are dropped", e);
+        }
         counted = 0; seconds = longest = 0; over50 = over100 = over250 = over1000 = longGaps = 0;
         Arrays.fill(histogram, 0);
         lowestWindowFps = Double.MAX_VALUE;
@@ -220,7 +239,9 @@ final class ExaltTelemetry {
             }
             if (crash != null) enqueueCrash(crash);
             if (when != null) Exalt.prefs(context).edit().putString("telemetry_crash", when).commit();
-        } catch (Exception ignored) { }
+        } catch (Exception e) {
+            android.util.Log.w("Zakuro", "Telemetry: reading the crash log failed", e);
+        }
         send();
     }
 
