@@ -234,7 +234,8 @@ final class Sidebar {
         boolean up = e.getAction() == KeyEvent.ACTION_UP;
         if (child != null && child.isShowing()) {
             View tree = child.getWindow().getDecorView();
-            if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) { if (up) child.cancel(); return true; }
+            // as Back on a focused dialog: a dialog made not cancelable keeps it
+            if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_BUTTON_B) { if (up) child.onBackPressed(); return true; }
             return navigate(tree, e);
         }
         child = null;
@@ -923,7 +924,10 @@ final class Sidebar {
                 .setMessage(message)
                 .setPositiveButton("Overwrite", (x, w) -> { chosen[0] = true; addPack(picked, true, uris, at, zip, messages); })
                 .setNeutralButton("Skip", (x, w) -> { chosen[0] = true; addPack(picked, false, uris, at, zip, messages); })
-                .setNegativeButton("Cancel", null).create();
+                .setNegativeButton("Cancel", null)
+                // only a button decides: cancelling leaves part of the pack out, and the prompt pops up mid-import, where
+                // a touch outside it or the Duo's edge swipe (which also sends Back) was meant for the menu
+                .setCancelable(false).create();
         d.setOnDismissListener(x -> {
             if (chosen[0]) return;
             picked.close();
