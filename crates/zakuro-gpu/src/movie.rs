@@ -131,6 +131,10 @@ struct State {
     /// those answered with no HD picture: draws of the game's own frame.
     lookups: u64,
     own: u64,
+    /// the movie and picture last drawn, and lookups drawn with it while
+    /// their own picture was late.
+    held: Option<(usize, Arc<Frame>)>,
+    holds: u64,
 }
 
 #[derive(Clone)]
@@ -138,15 +142,6 @@ struct Seen {
     texels: Arc<[[u8; 4]]>,
     found: Option<(usize, u32)>,
     frame: Option<Arc<Frame>>,
-}
-
-impl State {
-    fn count_lookup(&mut self, frame: &Option<Arc<Frame>>) {
-        if self.locked.is_some() {
-            self.lookups += 1;
-            self.own += frame.is_none() as u64;
-        }
-    }
 }
 
 #[derive(Default)]
@@ -287,8 +282,7 @@ impl Movies {
                 }
                 (frame, _) => frame,
             };
-            state.count_lookup(&frame);
-            return frame;
+            return self.drawn(&mut state, found, frame);
         }
         let was_locked = state.locked.is_some();
         let found = self.identify(&mut state, texels);
@@ -303,7 +297,7 @@ impl Movies {
         if found.is_some() && (state.shown + state.missed + state.late) % 300 == 299 {
             let (seeks, failed) = self.player.seeks();
             log::info!(
-                "HD movies: {} textures drawn as HD pictures, {} late, {} with none, {} unmatched while playing ({} flat); {} of {} lookups while playing drawn as the game's own; {} conversions; {seeks} seeks{}",
+                "HD movies: {} textures drawn as HD pictures, {} late, {} with none, {} unmatched while playing ({} flat); {} of {} lookups while playing drawn as the game's own, {} held the last picture; {} conversions; {seeks} seeks{}",
                 state.shown,
                 state.late,
                 state.missed,
@@ -311,6 +305,7 @@ impl Movies {
                 state.flat,
                 state.own,
                 state.lookups,
+                state.holds,
                 self.conversions.load(Ordering::Relaxed),
                 if failed { ", the video stopped" } else { "" }
             );
@@ -319,7 +314,33 @@ impl Movies {
             state.seen.pop_front();
         }
         state.seen.push_back(Seen { texels: texels.clone(), found, frame: frame.clone() });
-        state.count_lookup(&frame);
+        self.drawn(&mut state, found, frame)
+    }
+
+    /// what a texture found to be a pair is drawn with: its picture, or,
+    /// while it is late, the last picture drawn of the same movie, held as
+    /// a video player holds its last picture when the next is not decoded
+    /// yet, rather than the game's own frame for a draw or two between HD
+    /// ones. counted for the stats.
+    fn drawn(&self, state: &mut State, found: Option<(usize, u32)>, frame: Option<Arc<Frame>>) -> Option<Arc<Frame>> {
+        let frame = match (frame, found) {
+            (Some(frame), Some((movie, _))) => {
+                state.held = Some((movie, frame.clone()));
+                Some(frame)
+            }
+            (None, Some((movie, pair))) if self.has_picture(movie, pair) => match &state.held {
+                Some((held_movie, held)) if *held_movie == movie => {
+                    state.holds += 1;
+                    Some(held.clone())
+                }
+                _ => None,
+            },
+            (frame, _) => frame,
+        };
+        if state.locked.is_some() {
+            state.lookups += 1;
+            state.own += frame.is_none() as u64;
+        }
         frame
     }
 
@@ -688,6 +709,28 @@ mod tests {
             assert!((at as i64 - pair as i64).abs() <= 2, "pair {pair}: tracked at {at}");
             was = at;
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_late_picture_is_drawn_as_the_last_one_of_its_movie() {
+        let shades: Vec<Vec<u8>> = (0..10).map(shot).collect();
+        let (dir, movies) = movie_of("hold", &shades, true);
+        let frame = |pair: u64| {
+            let picture = Picture { width: 1, height: 1, texels: vec![0; 4], levels: vec![Level { offset: 0, width: 1, height: 1 }] };
+            Some(Arc::new(Frame { id: pair, picture: Arc::new(picture), canvas: (1, 1) }))
+        };
+        let id = |frame: Option<Arc<Frame>>| frame.map(|frame| frame.id);
+        let mut state = State::default();
+        // late with nothing drawn before: the game's own frame
+        assert_eq!(id(movies.drawn(&mut state, Some((0, 3)), None)), None);
+        assert_eq!(id(movies.drawn(&mut state, Some((0, 4)), frame(4))), Some(4));
+        // late: the last picture drawn, until its own comes
+        assert_eq!(id(movies.drawn(&mut state, Some((0, 5)), None)), Some(4));
+        assert_eq!(id(movies.drawn(&mut state, Some((0, 5)), frame(5))), Some(5));
+        assert_eq!(state.holds, 1);
+        // nor is anything drawn for a texture that is no movie frame
+        assert_eq!(id(movies.drawn(&mut state, None, None)), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
