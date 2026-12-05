@@ -382,7 +382,16 @@ final class GameImport {
             settleSetup(new File(context.getFilesDir(), "imports"), id, active);
         }
         GameStorage.recover(context, id);
+        File version = null;
+        try { version = pointed(context, id); } catch (IOException none) { }
+        IOException textures = null; // a texture add that can't be put right must not keep the saves from being
+        if (version != null) try { recoverTextures(context, version, id); } catch (IOException e) { textures = e; }
         SaveArchive.recover(context.getFilesDir(), id);
+        if (textures != null) throw textures;
+    }
+    /** Undoes a texture pack add the app stopped in, or finishes one made (PackMerge.recover). Not under POINTER_LOCK. */
+    static void recoverTextures(android.content.Context context, File version, String id) throws IOException {
+        synchronized (PackMerge.LOCK) { PackMerge.recover(modsDir(version, id), stageParent(context, version), MOVE); }
     }
     /** Puts file into folder as name (both on the same card), unless it is that file already; gives the folder. */
     private static File onCard(File file, File folder, String name) throws Exception {
@@ -397,12 +406,16 @@ final class GameImport {
      * version when the import goes into its mods, null for its code (which is always internal).
      */
     private static File componentStage(android.content.Context context, ImportPlan plan, long backupBytes, File game) throws IOException {
-        File card = game == null ? null : GameStorage.cardFolder(game);
-        File parent = card != null ? new File(card, "imports") : new File(context.getFilesDir(), "component-imports");
+        File parent = stageParent(context, game);
         File stage = new File(parent, UUID.randomUUID().toString()); plan.checkDestination(stage);
-        long available = new StatFs((card != null ? card : context.getFilesDir()).getAbsolutePath()).getAvailableBytes();
+        long available = new StatFs(parent.getParentFile().getAbsolutePath()).getAvailableBytes();
         if (!fits(available, plan.bytes, backupBytes)) throw new IOException("Not enough free space for the replacement and backup. No files were copied.");
         mkdir(parent); Files.createDirectory(stage.toPath()); return stage;
+    }
+    /** Where componentStage makes its stages: on the game's card (cardFolder/imports), else internal storage. */
+    private static File stageParent(android.content.Context context, File game) {
+        File card = game == null ? null : GameStorage.cardFolder(game);
+        return card != null ? new File(card, "imports") : new File(context.getFilesDir(), "component-imports");
     }
     private static void validId(String id) throws IOException {
         if (id == null || !id.matches("[0-9A-F]{16}")) throw new IOException("Invalid game ID");
@@ -447,6 +460,7 @@ final class GameImport {
         validId(id); File version = active(context, id);
         DocumentsSource source = new DocumentsSource(context.getContentResolver(), tree);
         ImportPlan plan = ImportPlan.texturePack(source, DocumentsContract.getTreeDocumentId(tree), id);
+        recoverTextures(context, version, id);
         return swapIn(context, id, version, source, plan, progress, false, 0, false, "textures");
     }
     /**
@@ -455,8 +469,8 @@ final class GameImport {
      */
     static final class TextureImport {
         final String id; final File version; final ImportPlan.Source source; final ImportPlan plan;
-        /** the plan's files whose texture the installed pack already has, and those textures' keys (PackMerge.key) */
-        final Set<ImportPlan.Item> clashing = new HashSet<>(); final Set<String> clashKeys = new HashSet<>();
+        /** the plan's files whose texture the installed pack already has, and every installed file of those textures */
+        final Set<ImportPlan.Item> clashing = new HashSet<>(); final List<String> clashPaths = new ArrayList<>();
         final boolean installed;
         int pictures;
         TextureImport(String id, File version, ImportPlan.Source source, ImportPlan plan, boolean installed) {
@@ -469,42 +483,42 @@ final class GameImport {
     static TextureImport inspectTextures(android.content.Context context, String id, ImportPlan.Source source, String rootId) throws Exception {
         validId(id); File version = active(context, id);
         ImportPlan plan = ImportPlan.texturePack(source, rootId, id);
+        recoverTextures(context, version, id);
         File pack = new File(version, "data/mods/" + id + "/textures");
         TextureImport found = new TextureImport(id, version, source, plan, pack.isDirectory());
         Map<String, List<String>> installed = found.installed ? PackMerge.installed(pack) : Collections.<String, List<String>>emptyMap();
+        Set<String> clashKeys = new HashSet<>();
         for (ImportPlan.Item item : plan.files) {
             if (item.destination.toLowerCase(Locale.ROOT).endsWith(".png")) found.pictures++;
             String key = PackMerge.key(packPath(item, id));
-            if (installed.containsKey(key)) { found.clashing.add(item); found.clashKeys.add(key); }
+            if (!installed.containsKey(key)) continue;
+            found.clashing.add(item);
+            if (clashKeys.add(key)) found.clashPaths.addAll(installed.get(key));
         }
         return found;
     }
     /**
      * Adds the pack's pictures to the installed pack (or installs it when there is none). overwrite: a clashing picture
      * replaces the installed one (which is removed, wherever it was, since the runtime keeps one picture per texture);
-     * otherwise clashing pictures are left out. All or nothing: the merged pack is built beside the old one and swapped in.
+     * otherwise clashing pictures are left out. Only the new pictures are copied (into a stage on the pack's storage), then
+     * moved into the pack, all or nothing (PackMerge.add), so adding costs about as much as the new pictures.
      */
     static String addTextures(android.content.Context context, TextureImport pack, boolean overwrite, Progress progress) throws Exception {
         String id = pack.id; File version = pack.version;
         ImportPlan plan = overwrite ? pack.plan : pack.plan.only(item -> !pack.clashing.contains(item));
         if (plan.files.isEmpty()) return "Nothing added: the installed pack already has all " + pack.plan.files.size() + " of these files.";
-        File parent = new File(version, "data/mods/" + id), old = new File(parent, "textures");
-        // the old pack is hard-linked into the merged one where the filesystem allows; reserve its size in case it is copied
-        File stage = componentStage(context, plan, old.isDirectory() ? size(old) : 0, version); boolean[] uncertain = {false};
+        File parent = modsDir(version, id);
+        File stage = componentStage(context, plan, 0, version); boolean[] uncertain = {false};
         try {
             copy(pack.source, plan, stage, progress);
-            File staged = new File(stage, "data/mods/" + id), fresh = new File(staged, "textures");
-            if (old.isDirectory()) {
-                File merged = new File(stage, "merged/textures");
-                copyTree(old, merged);
-                if (overwrite) PackMerge.removeKeys(merged, pack.clashKeys);
-                mergeTree(fresh, merged); remove(fresh);
-                Files.move(merged.toPath(), fresh.toPath());
-            }
-            synchronized (POINTER_LOCK) {
-                if (!active(context, id).equals(version)) throw new IOException("The game changed while importing. Select it again.");
-                mkdir(parent);
-                swapParts(staged, parent, new String[]{"textures"}, true, MOVE, uncertain);
+            synchronized (PackMerge.LOCK) {
+                synchronized (POINTER_LOCK) {
+                    if (!active(context, id).equals(version)) throw new IOException("The game changed while importing. Select it again.");
+                    mkdir(parent);
+                }
+                PackMerge.recover(parent, stageParent(context, version), MOVE);
+                PackMerge.add(parent, stage, new File(stage, "data/mods/" + id + "/textures"),
+                        overwrite ? pack.clashPaths : Collections.<String>emptyList(), MOVE, uncertain);
             }
         } finally { if (!uncertain[0]) remove(stage); }
         int added = 0;
@@ -517,6 +531,11 @@ final class GameImport {
     /** Removes the game's texture pack (ExaltDS puts the mod layers' pictures back on the next Apply). */
     static void removeTextures(android.content.Context context, String id) throws IOException {
         validId(id);
+        File version = active(context, id);
+        // an add's journal would put its pictures back into a removed pack. One that can't be put right is dropped with the
+        // pack: removing the pack is the player's way out of it.
+        try { recoverTextures(context, version, id); }
+        catch (IOException damaged) { synchronized (PackMerge.LOCK) { PackMerge.forget(modsDir(version, id)); } }
         synchronized (POINTER_LOCK) {
             File pack = new File(active(context, id), "data/mods/" + id + "/textures");
             File gone = new File(pack.getParentFile(), "textures.removed-" + UUID.randomUUID());
@@ -604,14 +623,6 @@ final class GameImport {
         try { Files.createLink(to.toPath(), from.toPath()); }
         catch (IOException | UnsupportedOperationException | SecurityException e) { Files.copy(from.toPath(), to.toPath()); }
     }
-    private static File named(File dir, String name) {
-        String[] names = dir.list(); File same = null;
-        if (names != null) for (String other : names) {
-            if (other.equals(name)) return new File(dir, other);
-            if (same == null && other.equalsIgnoreCase(name)) same = new File(dir, other);
-        }
-        return same;
-    }
     /**
      * Lay the files of {@code from} over {@code into}: the newer file wins, folders merge. Names match ignoring case, as
      * mods made on Windows spell them either way and the game's own files are matched that way too.
@@ -619,7 +630,7 @@ final class GameImport {
     static void mergeTree(File from, File into) throws IOException {
         File[] children = from.listFiles();
         if (children != null) for (File child : children) {
-            File old = named(into, child.getName());
+            File old = PackMerge.named(into, child.getName(), "", Collections.<String>emptySet());
             if (child.isDirectory() && old != null && old.isDirectory()) { mergeTree(child, old); continue; }
             if (old != null) remove(old);
             Files.move(child.toPath(), new File(into, child.getName()).toPath());
