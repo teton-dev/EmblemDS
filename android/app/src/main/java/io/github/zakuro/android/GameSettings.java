@@ -223,9 +223,14 @@ final class GameSettings {
     static boolean hasTextures(File version, String id) {
         return version != null && new File(version, "data/mods/" + id + "/textures").isDirectory();
     }
+    /** HD movies imported for the game (mods/<id>/movies, see zakuro_gpu::movie). */
+    static boolean hasMovies(File version, String id) {
+        return version != null && new File(version, "data/mods/" + id + "/movies/movies.json").isFile();
+    }
     void apply(Intent intent, File version) {
         intent.putExtra("game_id", id); intent.putExtra("game_name", name);
-        intent.putExtra("resolution", resolution); intent.putExtra("texture_packs", textures && hasTextures(version, id));
+        // the runtime loads HD movies under the same switch as a texture pack, so movies alone must turn it on too
+        intent.putExtra("resolution", resolution); intent.putExtra("texture_packs", textures && (hasTextures(version, id) || hasMovies(version, id)));
         intent.removeExtra("driver_dir"); intent.removeExtra("driver_name");
         if (flag("custom_driver")) {
             File folder = new File(new File(version.getParentFile().getParentFile(),"drivers"),driver);

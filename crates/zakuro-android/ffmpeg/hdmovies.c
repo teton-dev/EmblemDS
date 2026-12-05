@@ -33,6 +33,7 @@ typedef struct Video {
     int64_t count; /* pictures out of the filters, which time those without a timestamp (raw H.264) */
     int64_t decoded_count; /* and out of the decoder, the same before the filters, which drop untimed pictures */
     double start, half;
+    double idet[3]; /* an idet filter's running totals so far: top first, bottom first and progressive pictures */
 } Video;
 
 static void say(char *error, int length, const char *what, int code) {
@@ -141,6 +142,16 @@ static void copy_out(Video *v, uint8_t *out) {
     for (int y = 0; y < v->height / 2; y++) memcpy(uv + (size_t)y * v->width, f->data[1] + (size_t)y * f->linesize[1], (size_t)v->width);
 }
 
+/* idet's multi-frame totals, when the chain has it: they ride on each picture's metadata ("123.00"), each the
+ * count so far, so the last picture's are the whole run's. */
+static void keep_idet(Video *v) {
+    static const char *const keys[3] = {"lavfi.idet.multiple.tff", "lavfi.idet.multiple.bff", "lavfi.idet.multiple.progressive"};
+    for (int i = 0; i < 3; i++) {
+        AVDictionaryEntry *e = av_dict_get(v->filtered->metadata, keys[i], NULL, 0);
+        if (e) v->idet[i] = strtod(e->value, NULL);
+    }
+}
+
 /* the next picture into out (width*height*3 bytes RGB, or width*height*3/2 NV12) and its time in seconds:
  * 1 when there is one, 0 at the end, negative on an error. pictures before the start are dropped. */
 EXPORT int hd_next(Video *v, uint8_t *out, double *seconds) {
@@ -162,6 +173,7 @@ EXPORT int hd_next(Video *v, uint8_t *out, double *seconds) {
                 return AVERROR(EINVAL);
             }
             if (at + v->half < v->start) { av_frame_unref(v->filtered); continue; }
+            keep_idet(v);
             copy_out(v, out);
             *seconds = at;
             av_frame_unref(v->filtered);
@@ -203,4 +215,28 @@ EXPORT int hd_next(Video *v, uint8_t *out, double *seconds) {
         if (v->packet->stream_index == v->stream) avcodec_send_packet(v->codec, v->packet);
         av_packet_unref(v->packet);
     }
+}
+
+/* whether a stretch of the video is really interlaced: idet over up to count pictures from start seconds on.
+ * the totals of pictures idet took as interlaced (top or bottom first) and as progressive, the pictures read and
+ * the seconds they spanned (so their own rate can be told from the container's). 0 when read. */
+EXPORT int hd_idet(const char *path, double start, int count, double *interlaced, double *progressive, int *pictures, double *span,
+                   char *error, int length) {
+    /* idet first, before anything changes the fields; the scale only keeps the copies out small */
+    Video *v = hd_open(path, start, "idet,scale=16:16", 16, 16, 0, error, length);
+    if (!v) return -1;
+    uint8_t out[16 * 16 * 3];
+    double at = 0, first = 0;
+    int n = 0, code = 0;
+    while (n < count && (code = hd_next(v, out, &at)) == 1) {
+        if (n == 0) first = at;
+        n++;
+    }
+    if (code < 0) say(error, length, "decoding for idet failed", code);
+    *interlaced = v->idet[0] + v->idet[1];
+    *progressive = v->idet[2];
+    *pictures = n;
+    *span = n > 1 ? at - first : 0;
+    hd_close(v);
+    return code < 0 ? code : 0;
 }

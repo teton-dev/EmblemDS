@@ -165,7 +165,7 @@ public final class ExaltHome extends Activity {
                 // "Internal storage" when tapped, and that chose the card)
                 RadioButton[] where = new RadioButton[2];
                 where[0] = tick(new RadioButton(this), "Internal storage", !toCard, on -> { if (on) { toCard = false; where[1].setChecked(false); } });
-                where[1] = tick(new RadioButton(this), "microSD card (the game's code and saves stay internal)", toCard, on -> { if (on) { toCard = true; where[0].setChecked(false); } });
+                where[1] = tick(new RadioButton(this), "microSD card: the game, its HD textures and HD movies (its code and saves stay internal)", toCard, on -> { if (on) { toCard = true; where[0].setChecked(false); } });
                 actions.addView(where[0]);
                 actions.addView(where[1]);
             }

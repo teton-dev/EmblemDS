@@ -36,6 +36,8 @@ mod recall;
 mod movie_codec;
 #[cfg(target_os = "android")]
 mod hd_import;
+#[cfg(any(target_os = "android", test))]
+mod hd_locate;
 #[cfg(target_os = "android")]
 mod setup;
 #[cfg(any(target_os = "android", test))]
