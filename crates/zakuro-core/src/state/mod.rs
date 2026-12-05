@@ -1,7 +1,9 @@
 //! saved states, the whole console as it was at a moment, to go back to. a
 //! file holds a header, then the state of everything but memory as
-//! postcard writes it, then each memory, all of them in LZ4. a state is for
-//! the game it was saved from and the version of Zakuro that saved it.
+//! postcard writes it, then each memory, then the marks of the images and
+//! layers it read (see Marks; a state from before them ends at the memories),
+//! all of them in LZ4. a state is for the game it was saved from and the
+//! version of Zakuro that saved it.
 
 pub(crate) mod arrays;
 
@@ -9,13 +11,13 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::cheats::Overwrote;
 use crate::cro::CroManager;
 use crate::kernel::Kernel;
 use crate::memory::MapState;
-use crate::services::fs::SavedFile;
+use crate::services::fs::{FileBacking, OpenFile, SavedFile};
 use crate::services::ServiceState;
 use crate::{GuestMemory, Pacing, System, HISTORY_LENGTH};
 
@@ -90,6 +92,70 @@ fn images(system: &System) -> Images {
     (images, layers)
 }
 
+/// how much of the start of an image its mark hashes: the headers there carry the hashes of
+/// the rest (a card's NCSD and NCCH headers, a CIA's TMD), and hashing a whole dump is too slow.
+const IMAGE_MARK_SPAN: usize = 0x1_0000;
+
+/// a mark of each image's and layer's content, in the order a state names them by. A saved open
+/// file names its image by its place: set up again without a DLC, or with another in its place,
+/// the place reads other bytes than were saved, so loading compares the marks first.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+struct Marks {
+    images: Vec<[u8; 20]>,
+    layers: Vec<[u8; 20]>,
+}
+
+impl Marks {
+    fn of((images, layers): (&[Arc<zakuro_fs::RomImage>], &[Arc<zakuro_fs::layered::Layered>])) -> Marks {
+        Marks { images: images.iter().map(|image| image_mark(image)).collect(), layers: layers.iter().map(|layer| layer_mark(layer)).collect() }
+    }
+
+    /// an error naming the first open file that reads an image or layer other than the one it
+    /// read when these marks were taken. The same content set up again elsewhere is the same.
+    fn check(&self, files: &HashMap<u32, OpenFile>, (images, layers): (&[Arc<zakuro_fs::RomImage>], &[Arc<zakuro_fs::layered::Layered>])) -> Result<(), String> {
+        for file in files.values() {
+            let (image, layer) = match &file.backing {
+                FileBacking::RomImage { image, .. } => (image, None),
+                FileBacking::Layered(layer, image) => (image, Some(layer)),
+                FileBacking::Host(_) | FileBacking::Memory(_) => continue,
+            };
+            let place = images.iter().position(|known| Arc::ptr_eq(known, image));
+            if place.and_then(|place| self.images.get(place)) != Some(&image_mark(image)) {
+                return Err(format!(
+                    "it has {} open from a game, update or DLC file other than the one set up now ({})",
+                    file.path,
+                    image.path().display()
+                ));
+            }
+            if let Some(layer) = layer {
+                let place = layers.iter().position(|known| Arc::ptr_eq(known, layer));
+                if place.and_then(|place| self.layers.get(place)) != Some(&layer_mark(layer)) {
+                    return Err(format!("it has {} open with other mods than are set up now", file.path));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn image_mark(image: &zakuro_fs::RomImage) -> [u8; 20] {
+    use sha1::{Digest, Sha1};
+    let data = image.data();
+    let mut hash = Sha1::new();
+    hash.update((data.len() as u64).to_le_bytes());
+    hash.update(&data[..data.len().min(IMAGE_MARK_SPAN)]);
+    hash.finalize().into()
+}
+
+/// a layer's metadata lays out every file it has and its size, the mods' files with them.
+fn layer_mark(layer: &zakuro_fs::layered::Layered) -> [u8; 20] {
+    use sha1::{Digest, Sha1};
+    let mut hash = Sha1::new();
+    hash.update(layer.len().to_le_bytes());
+    hash.update(layer.metadata());
+    hash.finalize().into()
+}
+
 impl System {
     /// the console as it is, between frames, as a saved state.
     pub fn save_state(&mut self) -> Result<Vec<u8>, String> {
@@ -104,6 +170,9 @@ impl System {
         for memory in [&phys.fcram, &phys.vram, &phys.dsp_ram, &phys.axi_wram] {
             section(&mut out, memory);
         }
+        let (images, layers) = images(self);
+        let marks = postcard::to_allocvec(&Marks::of((&images, &layers))).map_err(|error| format!("the state could not be written, {error}"))?;
+        section(&mut out, &marks);
         Ok(out)
     }
 
@@ -174,12 +243,24 @@ impl System {
         }
         let state = reader.section()?;
         let memories = [reader.section()?, reader.section()?, reader.section()?, reader.section()?];
-        self.load_core(&state, [&memories[0], &memories[1], &memories[2], &memories[3]])
+        // a state from before the marks reads its images unchecked, as it always did
+        let marks = if reader.0.is_empty() {
+            None
+        } else {
+            Some(postcard::from_bytes::<Marks>(&reader.section()?).map_err(|error| format!("the state could not be read, {error}"))?)
+        };
+        self.restore(&state, [&memories[0], &memories[1], &memories[2], &memories[3]], marks.as_ref())
     }
 
     /// puts the console back from what save_core gave and the four memories as they were then.
     /// Nothing changes when they do not fit this console.
     pub fn load_core(&mut self, state: &[u8], memories: [&[u8]; 4]) -> Result<(), String> {
+        self.restore(state, memories, None)
+    }
+
+    /// load_core, and with marks, nothing changes either when the state's open files read
+    /// images or layers other than the ones they did.
+    fn restore(&mut self, state: &[u8], memories: [&[u8]; 4], marks: Option<&Marks>) -> Result<(), String> {
         self.idle_interrupted(true);
         self.spin.forget();
         let saved: Saved = postcard::from_bytes(state).map_err(|error| format!("the state could not be read, {error}"))?;
@@ -193,6 +274,9 @@ impl System {
         for (handle, file) in saved.files {
             let file = file.open((&images, &layers)).ok_or("an open file of the state reads from no image of the game's")?;
             files.insert(handle, file);
+        }
+        if let Some(marks) = marks {
+            marks.check(&files, (&images, &layers))?;
         }
 
         // all of it read, the console takes it
@@ -365,5 +449,46 @@ mod tests {
         assert!(system.load_state(&state).is_err());
         assert!(system.load_state(b"nothing").is_err());
         assert_eq!(system.cpu.regs[0], 5);
+    }
+
+    /// a state from before the marks, which ends at the memories, still loads.
+    #[test]
+    fn a_state_without_marks_still_loads() {
+        let (mut system, _) = system_with_thread();
+        system.cpu.regs[3] = 7;
+        let state = system.save_state().unwrap();
+        let mut marks = Vec::new();
+        super::section(&mut marks, &postcard::to_allocvec(&super::Marks { images: Vec::new(), layers: Vec::new() }).unwrap());
+        let old = state.strip_suffix(&marks[..]).expect("a state ends with its marks");
+        system.cpu.regs[3] = 9;
+        system.load_state(old).unwrap();
+        assert_eq!(system.cpu.regs[3], 7);
+    }
+
+    /// a state with a file open on an image, loaded where another image is in that place (set up
+    /// again with other DLC), is turned down; the same image set up elsewhere is not.
+    #[test]
+    fn a_state_reading_an_image_that_changed_is_turned_down() {
+        use std::sync::Arc;
+        use crate::services::fs::{FileBacking, OpenFile};
+        let dir = std::env::temp_dir().join(format!("zakuro-state-marks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = |name: &str, bytes: &[u8]| {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            Arc::new(zakuro_fs::RomImage::open(dir.join(name)).unwrap())
+        };
+        let (dlc, moved, other) = (image("dlc.cia", b"the DLC"), image("moved.cia", b"the DLC"), image("other.cia", b"other DLC"));
+        let saved = super::Marks::of((&[dlc.clone()], &[]));
+        let open = |image: &Arc<zakuro_fs::RomImage>| {
+            let file = OpenFile { path: "dlc:/0".into(), backing: FileBacking::RomImage { image: image.clone(), offset: 0, size: 4 } };
+            std::collections::HashMap::from([(1, file)])
+        };
+        saved.check(&open(&moved), (&[moved.clone()], &[])).unwrap();
+        let error = saved.check(&open(&other), (&[other.clone()], &[])).unwrap_err();
+        assert!(error.contains("dlc:/0"), "{error}");
+        // nothing open on an image, nothing to check
+        saved.check(&std::collections::HashMap::new(), (&[], &[])).unwrap();
+        drop((dlc, moved, other));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

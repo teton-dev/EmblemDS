@@ -90,6 +90,12 @@ impl Layered {
         self.size == 0
     }
 
+    /// the header and metadata tables, which lay out every file, the mod's
+    /// with the game's, and where its bytes are.
+    pub fn metadata(&self) -> &[u8] {
+        &self.meta
+    }
+
     /// reads the layered image from offset into out, image being the ROM's
     /// bytes. how many bytes there were to read. an error when a piece's
     /// bytes are not all there (a mod's file gone with the card it was on),
