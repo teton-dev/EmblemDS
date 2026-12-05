@@ -590,7 +590,6 @@ public final class Game extends NativeActivity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         exalt=Exalt.is(this);
-        if (exalt) GamePicker.setRunningGame(this, getIntent().getStringExtra("game_id")); // the picker warns before ending it
         palette=new Palette(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         fullscreen();
@@ -668,7 +667,6 @@ public final class Game extends NativeActivity {
         if (errorDialog != null) { errorDialog.dismiss(); errorDialog = null; }
         // NativeActivity unload joins android_main; only then may a new native session start.
         super.onDestroy();
-        if (exalt && java.util.Objects.equals(GamePicker.runningGame(this), getIntent().getStringExtra("game_id"))) GamePicker.setRunningGame(this, null);
         if (saveGuard != null) {
             try { saveGuard.close(); } catch (java.io.IOException e) { android.util.Log.w("Zakuro", "Closing save lock", e); }
             saveGuard = null;

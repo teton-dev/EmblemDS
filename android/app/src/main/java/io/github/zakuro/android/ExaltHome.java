@@ -295,7 +295,11 @@ public final class ExaltHome extends Activity {
         // which warned, or from the picker)
         android.content.Context app = getApplicationContext();
         new Thread(() -> {
-            GamePicker.endOtherGame(app, game);
+            try { GamePicker.endOtherGame(app, game); }
+            catch (java.io.IOException e) {
+                runOnUiThread(() -> { busy = false; status.setText(e.getMessage()); refresh(); });
+                return;
+            }
             GameImport.recoverBeforeLaunch(app, game);
             runOnUiThread(() -> {
                 busy = false;
