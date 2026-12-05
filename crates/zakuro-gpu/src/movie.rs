@@ -115,8 +115,6 @@ struct State {
     misses: u32,
     /// conversions counted when the pair locked was last matched.
     matched_at: u64,
-    /// textures in a row matched to the pair locked.
-    repeats: u32,
     /// the last textures asked about, the movie and pair each was and its
     /// picture, kept alive so their addresses are not those of new texels.
     seen: VecDeque<Seen>,
@@ -325,11 +323,11 @@ impl Movies {
         frame
     }
 
-    /// which movie and pair of frames the texture is, once sure. the two
-    /// eyes of a pair come one after the other, then the next pair, so the
-    /// pair locked or the one after it is kept whenever it is about as near
-    /// as the nearest: stereo pictures and still shots are near enough alike
-    /// that nearest alone would step back and forth.
+    /// which movie and pair of frames the texture is, once sure. the movie
+    /// goes on a pair every two conversions (see converted), so the pair the
+    /// clock says it is now is kept whenever it is about as near as the
+    /// nearest: stills, pans and fades have runs of pairs near enough alike
+    /// that nearest alone would wander back and forth through them.
     fn identify(&self, state: &mut State, texels: &[[u8; 4]]) -> Option<(usize, u32)> {
         let Some(thumb) = thumbnail(texels) else {
             if state.locked.is_some() {
@@ -340,18 +338,17 @@ impl Movies {
         if let Some((movie, at)) = state.locked {
             let pairs = self.movies[movie].pairs();
             let from = at.saturating_sub(BEHIND) as usize;
-            // the movie went on by a pair every conversion at most (two
-            // with both eyes converted), through textures that matched
-            // nothing, were flat, or were the same texture as the last
+            // the movie went on a pair every two frames converted since the
+            // last match, through textures that matched nothing, were flat,
+            // or were the same texture as the last (a still, both eyes)
             let now = self.conversions.load(Ordering::Relaxed);
-            let gone = now.saturating_sub(state.matched_at).min(self.movies[movie].pairs() as u64) as usize;
+            let gone = (now.saturating_sub(state.matched_at) / 2).min(pairs as u64) as usize;
             let to = (at as usize + AHEAD as usize + gone + 1).min(pairs);
             let nearest = self.nearest(&thumb, movie, from..to);
-            // the other eye of the pair locked, then the next pair: once both
-            // eyes were seen, the next, so that a still shot, where every pair
-            // is as near as another, does not hold the movie back
-            let next = if state.repeats >= 2 { at as usize + 1 } else { at as usize };
-            let predicted = self.nearest(&thumb, movie, next.min(pairs)..(at as usize + 2).min(pairs));
+            // where the clock says the movie is, or the pair after, as the
+            // texture may be drawn before or after its frame's other eye
+            let expected = at as usize + gone;
+            let predicted = self.nearest(&thumb, movie, expected.min(pairs)..(expected + 2).min(pairs));
             // and never back, when staying is about as near
             let stay = self.nearest(&thumb, movie, at as usize..(at as usize + 1).min(pairs));
             let chosen = match (nearest, predicted, stay) {
@@ -362,7 +359,6 @@ impl Movies {
             match chosen {
                 Some((found, distance)) if distance < NEAR_LOCKED => {
                     log::debug!("HD movies: {} pair {found} after {at}, at {distance:.2}", self.movies[movie].name);
-                    state.repeats = if found == at { state.repeats + 1 } else { 1 };
                     state.locked = Some((movie, found));
                     (state.misses, state.matched_at) = (0, now);
                     return Some((movie, found));
@@ -397,7 +393,6 @@ impl Movies {
             return None;
         }
         log::info!("HD movies: playing {} from pair {found}", self.movies[movie].name);
-        state.repeats = 1;
         state.locked = Some((movie, found));
         state.pending = None;
         state.matched_at = self.conversions.load(Ordering::Relaxed);
@@ -669,6 +664,30 @@ mod tests {
             }
         }
         assert!(lost_after_lock.is_empty(), "pairs not tracked once locked: {lost_after_lock:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_slow_fade_is_followed_by_the_clock_not_back_and_forth() {
+        // pairs 10 to 69 a slow fade, each a 0.2 step from the last, drawn
+        // with noise larger than the step, as the game's decode is not the
+        // importer's: the nearest pair wanders, the movie does not
+        let fade = |pair: usize| shot(7).iter().map(|&v| v.saturating_add((pair.clamp(10, 70) - 10) as u8 / 5)).collect::<Vec<u8>>();
+        let shades: Vec<Vec<u8>> = (0..100).map(|pair| if pair < 10 { shot(pair as u32 + 100) } else { fade(pair) }).collect();
+        let (dir, movies) = movie_of("fade", &shades, false);
+        let mut was = 0;
+        for (pair, shade) in shades.iter().enumerate() {
+            let noisy: Vec<u8> = shade.iter().enumerate().map(|(i, &v)| v.wrapping_add((((i * 31 + pair * 17) % 5) as u8).wrapping_sub(2))).collect();
+            let texels = texture_of(&noisy);
+            for _eye in 0..2 {
+                movies.converted();
+            }
+            movies.frame_for(&texels);
+            let Some((_, at)) = movies.state.lock().unwrap().locked else { continue };
+            assert!(at >= was, "pair {pair}: stepped back from {was} to {at}");
+            assert!((at as i64 - pair as i64).abs() <= 2, "pair {pair}: tracked at {at}");
+            was = at;
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
