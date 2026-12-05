@@ -124,10 +124,12 @@ impl Clip {
 
 /// pairs decoded ahead of the one on screen, then kept ahead of it (a
 /// hardware decoder hands several out at once, past what was asked for)
-/// and behind it.
+/// and behind it: where a movie plays a shot back on itself (Echoes'
+/// TitleLoop at 360 to 372) the tracker steps back to the earlier twin of
+/// a picture, 2 to 4 pairs on the Duo, which would otherwise make it seek.
 const AHEAD: u32 = 8;
 const KEPT_AHEAD: u32 = AHEAD + 8;
-const BEHIND: u32 = 1;
+const BEHIND: u32 = 6;
 /// how far past what is decoded a wanted pair may be before a seek to it
 /// is quicker than decoding up to it.
 const SKIP: u32 = 45;
@@ -467,6 +469,33 @@ mod tests {
             }
         }
         assert_eq!(movies.player.seeks(), (3, false));
+        drop(movies);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_step_back_of_a_few_pairs_does_not_seek() {
+        use super::super::tests::{movie_of, shot};
+        set_decoder(|_, _| Ok(Box::new(Bursty { inside: VecDeque::new() })));
+        let shades: Vec<Vec<u8>> = (0..40).map(shot).collect();
+        let (dir, movies) = movie_of("back", &shades, true);
+        let wait_for = |pair: u32| {
+            let started = std::time::Instant::now();
+            loop {
+                if let Some(frame) = movies.player.frame(&movies, 0, pair) {
+                    break Some(frame.id & 0xFFFF_FFFF);
+                }
+                if started.elapsed() > Duration::from_secs(2) {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // on to 20, then back to the twin of a picture 4 pairs before
+        for pair in (0..=20).chain([16]) {
+            assert_eq!(wait_for(pair), Some(pair as u64), "pair {pair}");
+        }
+        assert_eq!(movies.player.seeks(), (1, false));
         drop(movies);
         std::fs::remove_dir_all(&dir).unwrap();
     }
