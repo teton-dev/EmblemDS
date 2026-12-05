@@ -49,6 +49,13 @@ public final class UpdaterCheck {
         require(ExaltUpdater.archiveRefusal("io.github.exaltds", 7, "io.github.other", 99).contains("another app"));
         require(ExaltUpdater.archiveRefusal("io.github.exaltds", 7, null, 0).contains("not an Android app"));
 
+        // a refused release is not offered again, but the same tag with a new file (a fixed upload) is
+        String stored = ExaltUpdater.refusal("v1.0", HASH, "its version code 7 is not newer than the installed 7");
+        require("its version code 7 is not newer than the installed 7".equals(ExaltUpdater.refusedBefore(stored, "v1.0", HASH)));
+        require(ExaltUpdater.refusedBefore(stored, "v1.0", HASH.replace('b', 'c')) == null);
+        require(ExaltUpdater.refusedBefore(stored, "v1.0.1", HASH) == null);
+        require(ExaltUpdater.refusedBefore("", "v1.0", HASH) == null);
+
         // the tag comparison that decides whether a release is offered at all
         require(ExaltUpdater.newer("v1.0", "0.1.6"));
         require(!ExaltUpdater.newer("v0.1.6", "0.1.6"));

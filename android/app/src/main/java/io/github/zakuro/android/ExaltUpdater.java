@@ -52,6 +52,8 @@ final class ExaltUpdater {
 
     /** The app's names, old and new: a release's APK is <name>-v<version>.apk. */
     private static final String[] APK_NAMES = {"ExaltDS", "EmblemDS"};
+    /** The release this app refused after its download matched: tag, SHA-256 and reason on three lines (Exalt.prefs). */
+    private static final String REFUSED = "update_refused";
     private static final Pattern SHA256 = Pattern.compile("(?i)sha-?256\\W{0,6}([0-9a-f]{64})");
 
     private ExaltUpdater() { }
@@ -95,8 +97,23 @@ final class ExaltUpdater {
         r.size = apk.size;
         r.sha256 = notesSha256(r.notes);
         if (r.sha256 == null) throw new IOException(r.tag + " can't be installed: its release notes give no SHA-256 to check the download against");
+        // a release that matched its hash but can't update this app (same version code, another package) would be
+        // offered and downloaded again on every check; only a new release (new tag or file) is offered again
+        String refused = refusedBefore(Exalt.prefs(c).getString(REFUSED, ""), r.tag, r.sha256);
+        if (refused != null) throw new IOException(r.tag + " can't update this app: " + refused);
         return r;
     }
+
+    /** The reason stored for this tag and file, or null when this release was not refused. */
+    static String refusedBefore(String stored, String tag, String sha256) {
+        String[] parts = stored.split("\n", 3);
+        return parts.length == 3 && parts[0].equals(tag) && parts[1].equals(sha256) ? parts[2] : null;
+    }
+
+    static String refusal(String tag, String sha256, String reason) { return tag + "\n" + sha256 + "\n" + reason; }
+
+    /** A downloaded APK that is the release's file but can't update this app; the same file always would be refused. */
+    private static final class Refused extends IOException { Refused(String reason) { super(reason); } }
 
     /** The release's APK: exactly one asset named <app>-v<version>.apk for this tag, served from this repository's releases. */
     static Asset apkAsset(String tag, java.util.List<Asset> assets, String downloads) throws IOException {
@@ -185,7 +202,11 @@ final class ExaltUpdater {
             conn.disconnect();
         }
         if (!part.renameTo(apk)) throw new IOException("the download could not be stored");
-        try { verify(c, apk, r); } catch (IOException e) { apk.delete(); throw new IOException(r.tag + " was not installed: " + e.getMessage(), e); }
+        try { verify(c, apk, r); } catch (IOException e) {
+            apk.delete();
+            if (e instanceof Refused) Exalt.prefs(c).edit().putString(REFUSED, refusal(r.tag, r.sha256, e.getMessage())).commit();
+            throw new IOException(r.tag + " was not installed: " + e.getMessage(), e);
+        }
         return apk;
     }
 
@@ -199,7 +220,7 @@ final class ExaltUpdater {
         try { installed = c.getPackageManager().getPackageInfo(c.getPackageName(), 0); }
         catch (android.content.pm.PackageManager.NameNotFoundException e) { throw new IOException("the installed app could not be read", e); }
         String refusal = archiveRefusal(c.getPackageName(), installed.getLongVersionCode(), info == null ? null : info.packageName, info == null ? 0 : info.getLongVersionCode());
-        if (refusal != null) throw new IOException(refusal);
+        if (refusal != null) throw new Refused(refusal);
     }
 
     private static String sha256(File f) throws IOException {
