@@ -471,6 +471,36 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_late_on_its_first_draw_is_drawn_once_decoded() {
+        use super::super::tests::{movie_of, shot, texture_of};
+        set_decoder(|_, _| Ok(Box::new(Bursty { inside: VecDeque::new() })));
+        let shades: Vec<Vec<u8>> = (0..40).map(shot).collect();
+        let (dir, movies) = movie_of("late", &shades, true);
+        // the game draws each pair's texture on several frames: the first
+        // draw may come before the decoder gives the picture out
+        let mut late_then_drawn = 0;
+        for (pair, shade) in shades.iter().enumerate().take(30) {
+            let texels = texture_of(shade);
+            let first = movies.frame_for(&texels);
+            let started = std::time::Instant::now();
+            let mut frame = first.clone();
+            while frame.is_none() && pair >= 1 && started.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(1));
+                frame = movies.frame_for(&texels);
+            }
+            // the first pair only starts the search, the second locks
+            if pair >= 1 {
+                assert_eq!(frame.map(|frame| frame.id & 0xFFFF_FFFF), Some(pair as u64), "pair {pair}");
+                late_then_drawn += first.is_none() as u32;
+            }
+        }
+        // the decoder starts at the lock, so the first picture was late
+        assert!(late_then_drawn > 0);
+        drop(movies);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn clips_start_from_key_frames() {
         let dir = std::env::temp_dir().join(format!("zakuro-clip-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

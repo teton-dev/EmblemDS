@@ -115,9 +115,9 @@ struct State {
     skipped: u32,
     /// textures in a row matched to the pair locked.
     repeats: u32,
-    /// the last textures asked about and what they were, kept alive so their
-    /// addresses are not those of new texels.
-    seen: VecDeque<(Arc<[[u8; 4]]>, Option<Arc<Frame>>)>,
+    /// the last textures asked about, the movie and pair each was and its
+    /// picture, kept alive so their addresses are not those of new texels.
+    seen: VecDeque<Seen>,
     /// movie textures drawn as an HD picture, those whose picture was not
     /// decoded yet, and those of pairs with none.
     shown: u64,
@@ -131,6 +131,13 @@ struct State {
     /// those answered with no HD picture: draws of the game's own frame.
     lookups: u64,
     own: u64,
+}
+
+#[derive(Clone)]
+struct Seen {
+    texels: Arc<[[u8; 4]]>,
+    found: Option<(usize, u32)>,
+    frame: Option<Arc<Frame>>,
 }
 
 impl State {
@@ -253,7 +260,19 @@ impl Movies {
 
     fn frame_for(self: &Arc<Self>, texels: &Arc<[[u8; 4]]>) -> Option<Arc<Frame>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(frame) = state.seen.iter().find(|(seen, _)| Arc::ptr_eq(seen, texels)).map(|(_, frame)| frame.clone()) {
+        if let Some(at) = state.seen.iter().position(|seen| Arc::ptr_eq(&seen.texels, texels)) {
+            let Seen { found, frame, .. } = state.seen[at].clone();
+            // a picture late when the texture was first drawn is asked for
+            // again while it is the pair on screen, so that the texture is
+            // the game's own frame for that one draw alone, not all of them
+            let frame = match (frame, found) {
+                (None, Some((movie, pair))) if state.locked == found && self.has_picture(movie, pair) => {
+                    let frame = self.picture(movie, pair);
+                    state.seen[at].frame = frame.clone();
+                    frame
+                }
+                (frame, _) => frame,
+            };
             state.count_lookup(&frame);
             return frame;
         }
@@ -262,7 +281,7 @@ impl Movies {
         let frame = found.and_then(|(movie, pair)| self.picture(movie, pair));
         match (found, frame.is_some()) {
             (Some(_), true) => state.shown += 1,
-            (Some((movie, pair)), false) if self.movies[movie].hd.get(pair as usize).copied().unwrap_or(false) => state.late += 1,
+            (Some((movie, pair)), false) if self.has_picture(movie, pair) => state.late += 1,
             (Some(_), false) => state.missed += 1,
             (None, _) if was_locked => state.unmatched += 1,
             (None, _) => {}
@@ -284,7 +303,7 @@ impl Movies {
         if state.seen.len() == 4 {
             state.seen.pop_front();
         }
-        state.seen.push_back((texels.clone(), frame.clone()));
+        state.seen.push_back(Seen { texels: texels.clone(), found, frame: frame.clone() });
         state.count_lookup(&frame);
         frame
     }
@@ -382,10 +401,15 @@ impl Movies {
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 
+    /// whether a pair of frames has an HD picture.
+    fn has_picture(&self, movie: usize, pair: u32) -> bool {
+        self.movies[movie].hd.get(pair as usize).copied().unwrap_or(false)
+    }
+
     /// the HD picture of a pair of frames, read now if the reader has not
     /// read it yet, and those after it asked for.
     fn picture(self: &Arc<Self>, movie: usize, pair: u32) -> Option<Arc<Frame>> {
-        let has = |pair: u32| self.movies[movie].hd.get(pair as usize).copied().unwrap_or(false);
+        let has = |pair: u32| self.has_picture(movie, pair);
         if self.movies[movie].clip.is_some() {
             return has(pair).then(|| self.player.frame(self, movie, pair)).flatten();
         }
@@ -565,6 +589,37 @@ mod tests {
         let s = MAX_SCALE + 1;
         assert!(open(serde_json::json!([movie("M", 2)]), (400 * s, 240 * s)).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// a movie texture whose thumbnail is thumb: each 20x20 block one grey.
+    pub(super) fn texture_of(thumb: &[u8]) -> Arc<[[u8; 4]]> {
+        let columns = SHOWN.0 / BLOCK;
+        texture(|x, y| if x >= SHOWN.0 || y >= SHOWN.1 { 0 } else { thumb[y / BLOCK * columns + x / BLOCK] }).into()
+    }
+
+    /// a movie of a pair for each of shades, both eyes alike, in a folder of
+    /// its own: with an HD picture for every pair, as a clip of units that
+    /// each hold their own index (see video.rs's tests), or with none, when
+    /// what is matched is all that is looked at.
+    pub(super) fn movie_of(name: &str, shades: &[Vec<u8>], hd: bool) -> (PathBuf, Arc<Movies>) {
+        let dir = std::env::temp_dir().join(format!("zakuro-movie-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let thumbs: Vec<u8> = shades.iter().flat_map(|shade| [shade.clone(), shade.clone()]).flatten().collect();
+        std::fs::write(dir.join("M.thumbs"), thumbs).unwrap();
+        let index = serde_json::json!({"canvas": [512, 256], "picture": [400, 240], "movies": [{"name": "M", "frames": 2 * shades.len(), "hd": vec![hd; shades.len()]}]});
+        std::fs::write(dir.join("movies.json"), index.to_string()).unwrap();
+        if hd {
+            let pairs = shades.len() as u64;
+            std::fs::write(dir.join("M.h264"), (0..pairs as u32).flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+            let words: Vec<u8> = (0..=pairs).flat_map(|i| (i * 4 << 1 | (i % 30 == 0 && i < pairs) as u64).to_le_bytes()).collect();
+            std::fs::write(dir.join("M.units"), words).unwrap();
+        }
+        (dir.clone(), Arc::new(Movies::open(&dir).unwrap()))
+    }
+
+    /// a picture unlike any other, a little noise in each block.
+    pub(super) fn shot(seed: u32) -> Vec<u8> {
+        (0..THUMB as u32).map(|i| (seed.wrapping_mul(2654435761).wrapping_add(i.wrapping_mul(40503)) >> 7) as u8 % 200 + 20).collect()
     }
 
     #[test]
