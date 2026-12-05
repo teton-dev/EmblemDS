@@ -184,7 +184,7 @@ public final class ImportPlanCheck {
         structuralReject(tree, "multiple textures folders");
         tree = valid(); tree.directory("root", "more-sysdata", "sysdata");
         structuralReject(tree, "multiple sysdata folders");
-        for (String name : new String[]{"..", ".", "../escape", "a/b", "a\\b", "", "a\0b"}) {
+        for (String name : new String[]{"..", ".", "../escape", "a/b", "a\\b", "", "a\0b", "CON", "aux.txt", "Lpt1.dat", "nul.tar.gz"}) {
             tree = valid(); tree.file("root", "unsafe", name, new byte[0]);
             structuralReject(tree, "unsafe name " + name);
         }

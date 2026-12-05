@@ -14,6 +14,8 @@ const WINDOWS_REPARSE_POINT: u32 = 0x400;
 const UNIX_TYPE_MASK: u32 = 0o170000;
 const UNIX_SYMLINK: u32 = 0o120000;
 const UNIX_REGULAR: u32 = 0o100000;
+/// the most folders a name may nest, as ImportPlan.MAX_DEPTH allows the import that reads the folder
+const MAX_DEPTH: usize = 64;
 
 fn refuse(text: String) -> Error {
     std::io::Error::other(text).into()
@@ -22,10 +24,15 @@ fn refuse(text: String) -> Error {
 /// where a file of the archive goes below folder, or why it can't.
 fn target(folder: &Path, name: &str) -> Result<PathBuf, String> {
     let mut path = folder.to_path_buf();
+    let mut depth = 0;
     // 7z paths use '/'; a '\' is taken as a separator too, as Windows tools write them
     for part in name.split(['/', '\\']) {
         if part.is_empty() || part == "." {
             continue;
+        }
+        depth += 1;
+        if depth > MAX_DEPTH + 1 {
+            return Err(format!("The archive's folders nest more than {MAX_DEPTH} deep: {name}"));
         }
         let component = Path::new(part);
         let plain = component.components().count() == 1 && matches!(component.components().next(), Some(Component::Normal(_)));
@@ -52,11 +59,11 @@ fn plain(name: &str, attributes: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// unpacks the 7z archive into folder (which exists), at most max_bytes of files and max_files of
-/// them.
+/// unpacks the 7z archive into folder (which exists), at most max_bytes of files and max_files
+/// files and folders.
 pub fn extract(archive: &Path, folder: &Path, max_bytes: u64, max_files: usize) -> Result<(), String> {
     let mut reader = ArchiveReader::open(archive, Password::empty()).map_err(|e| format!("This 7z archive can't be read: {e}"))?;
-    let (mut files, mut written) = (0usize, 0u64);
+    let (mut entries, mut written) = (0usize, 0u64);
     reader
         .for_each_entries(|entry, data| {
             if entry.is_anti_item() {
@@ -64,13 +71,14 @@ pub fn extract(archive: &Path, folder: &Path, max_bytes: u64, max_files: usize) 
             }
             plain(entry.name(), entry.windows_attributes()).map_err(refuse)?;
             let path = target(folder, entry.name()).map_err(refuse)?;
+            // folders count too, before any is made: an archive of empty folders is bounded like one of files
+            entries += 1;
+            if entries > max_files {
+                return Err(refuse(format!("The archive has more than {max_files} files and folders.")));
+            }
             if entry.is_directory() {
                 std::fs::create_dir_all(&path)?;
                 return Ok(true);
-            }
-            files += 1;
-            if files > max_files {
-                return Err(refuse(format!("The archive has more than {max_files} files.")));
             }
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -136,6 +144,10 @@ mod tests {
         for bad in ["../x", "a/../../x", "C:/x", "a/b:c", "a/..\\x", "", "/", "a/\0"] {
             assert!(target(folder, bad).is_err(), "{bad:?} was allowed");
         }
+        // a file in MAX_DEPTH nested folders is as deep as a name may go
+        let deep = |folders: usize| format!("{}f", "d/".repeat(folders));
+        assert!(target(folder, &deep(MAX_DEPTH)).is_ok());
+        assert!(target(folder, &deep(MAX_DEPTH + 1)).unwrap_err().contains("nest more than"));
     }
 
     #[test]
@@ -158,7 +170,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         extract(&mods, &folder, 1 << 30, 1000).unwrap();
         assert!(folder.join("mods/00040000000A0500/ips/voice_select.ips").is_file());
-        assert!(extract(&mods, &folder, 1 << 30, 5).unwrap_err().contains("more than 5 files"));
+        assert!(extract(&mods, &folder, 1 << 30, 5).unwrap_err().contains("more than 5 files and folders"));
         assert!(extract(&mods, &folder, 1000, 1000).unwrap_err().contains("unpacks to more than"));
         std::fs::remove_dir_all(&folder).unwrap();
     }

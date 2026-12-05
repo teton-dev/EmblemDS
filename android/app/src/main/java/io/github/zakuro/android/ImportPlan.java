@@ -60,7 +60,11 @@ final class ImportPlan {
                 || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf('\0') >= 0
                 || name.getBytes(StandardCharsets.UTF_8).length > 255)
             throw new IOException("Unsafe or unsupported document name");
+        if (windowsReserved(name)) throw new IOException("Unsupported document name (reserved on Windows): " + name);
     }
+    private static final java.util.regex.Pattern RESERVED = java.util.regex.Pattern.compile("(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\..*)?");
+    /** Whether Windows refuses name for a file or folder (CON, aux.txt...): a pack holding one can't be copied to a PC. */
+    static boolean windowsReserved(String name) { return RESERVED.matcher(name).matches(); }
     private static final class Scan {
         final boolean includeTextures;
         Scan(boolean includeTextures) { this.includeTextures = includeTextures; }

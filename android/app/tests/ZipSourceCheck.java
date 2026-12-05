@@ -108,6 +108,12 @@ public final class ZipSourceCheck {
         rejects(() -> open(zip(dir, "up.zip", new Spec("../evil.png", png, false)), temp).close(), "Unsafe path", "parent path");
         rejects(() -> open(zip(dir, "abs.zip", new Spec("/evil.png", png, false)), temp).close(), "Unsafe path", "absolute path");
         rejects(() -> open(zip(dir, "drive.zip", new Spec("C:/evil.png", png, false)), temp).close(), "Unsafe path", "drive path");
+        // names Windows refuses: the pack could not be copied back to a PC
+        rejects(() -> open(zip(dir, "con.zip", new Spec("pack/CON/a.png", png, false)), temp).close(), "reserved on Windows", "reserved folder name");
+        rejects(() -> open(zip(dir, "aux.zip", new Spec("pack/AUX.txt", png, false)), temp).close(), "reserved on Windows", "reserved file name");
+        try (ZipSource source = open(zip(dir, "console.zip", new Spec("pack/CONSOLE/com10.png", png, false)), temp)) {
+            check(source.children(ZipSource.ROOT).size() == 1, "names that only start like a reserved one are kept");
+        }
         Path text = dir.resolve("text.zip"); Files.write(text, "not a zip at all, just some words".getBytes());
         rejects(() -> open(text, temp).close(), "not a ZIP", "plain text");
         Path cut = dir.resolve("cut.zip"); byte[] whole = Files.readAllBytes(pack);
