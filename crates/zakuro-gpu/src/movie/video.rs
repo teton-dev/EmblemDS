@@ -501,6 +501,45 @@ mod tests {
     }
 
     #[test]
+    fn a_movie_locked_again_never_draws_a_picture_of_its_last_play() {
+        use super::super::tests::{movie_of, shot, texture_of};
+        set_decoder(|_, _| Ok(Box::new(Bursty { inside: VecDeque::new() })));
+        let shades: Vec<Vec<u8>> = (0..80).map(shot).collect();
+        let (dir, movies) = movie_of("again", &shades, true);
+        let mut draw = |pair: usize| {
+            movies.converted();
+            movies.converted();
+            movies.frame_for(&texture_of(&shades[pair]))
+        };
+        // played to pair 10, each picture waited for
+        for pair in 0..=10 {
+            let started = std::time::Instant::now();
+            while draw(pair).is_none() && pair >= 1 && started.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        // something else for long enough to lose it, then the movie again
+        // from pair 60: until its pictures come, the game's own frames, never
+        // pair 10's picture held over from the last play
+        let unlike: Vec<u8> = (0..super::super::THUMB).map(|i| if (i + i / 20) % 2 == 0 { 0 } else { 255 }).collect();
+        for _ in 0..MISSES_TO_LOSE {
+            movies.converted();
+            movies.frame_for(&texture_of(&unlike));
+        }
+        for pair in 60..70 {
+            if let Some(frame) = draw(pair) {
+                let shown = frame.id & 0xFFFF_FFFF;
+                assert!((60..=pair as u64).contains(&shown), "pair {pair} drawn as {shown}");
+            }
+        }
+        drop(movies);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// textures that match nothing before the tracker lets a movie go.
+    const MISSES_TO_LOSE: u32 = super::super::MISSES + 1;
+
+    #[test]
     fn a_picture_late_on_its_first_draw_is_drawn_once_decoded() {
         use super::super::tests::{movie_of, shot, texture_of};
         set_decoder(|_, _| Ok(Box::new(Bursty { inside: VecDeque::new() })));

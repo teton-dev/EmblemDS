@@ -328,8 +328,10 @@ impl Movies {
                 state.held = Some((movie, frame.clone()));
                 Some(frame)
             }
+            // only while the movie is still locked: a picture of an earlier
+            // play of it is no stand-in for this one
             (None, Some((movie, pair))) if self.has_picture(movie, pair) => match &state.held {
-                Some((held_movie, held)) if *held_movie == movie => {
+                Some((held_movie, held)) if *held_movie == movie && state.locked.is_some_and(|(locked, _)| locked == movie) => {
                     state.holds += 1;
                     Some(held.clone())
                 }
@@ -393,6 +395,7 @@ impl Movies {
                     log::info!("HD movies: lost {} at pair {at} ({} pictures drawn, {} not)", self.movies[movie].name, state.shown, state.missed);
                     state.locked = None;
                     state.misses = 0;
+                    state.held = None;
                 }
             }
         }
@@ -416,6 +419,7 @@ impl Movies {
         log::info!("HD movies: playing {} from pair {found}", self.movies[movie].name);
         state.locked = Some((movie, found));
         state.pending = None;
+        state.held = None;
         state.matched_at = self.conversions.load(Ordering::Relaxed);
         Some((movie, found))
     }
@@ -721,7 +725,7 @@ mod tests {
             Some(Arc::new(Frame { id: pair, picture: Arc::new(picture), canvas: (1, 1) }))
         };
         let id = |frame: Option<Arc<Frame>>| frame.map(|frame| frame.id);
-        let mut state = State::default();
+        let mut state = State { locked: Some((0, 3)), ..State::default() };
         // late with nothing drawn before: the game's own frame
         assert_eq!(id(movies.drawn(&mut state, Some((0, 3)), None)), None);
         assert_eq!(id(movies.drawn(&mut state, Some((0, 4)), frame(4))), Some(4));
@@ -729,6 +733,9 @@ mod tests {
         assert_eq!(id(movies.drawn(&mut state, Some((0, 5)), None)), Some(4));
         assert_eq!(id(movies.drawn(&mut state, Some((0, 5)), frame(5))), Some(5));
         assert_eq!(state.holds, 1);
+        // once the movie is no longer locked, nothing is held over
+        state.locked = None;
+        assert_eq!(id(movies.drawn(&mut state, Some((0, 6)), None)), None);
         // nor is anything drawn for a texture that is no movie frame
         assert_eq!(id(movies.drawn(&mut state, None, None)), None);
         std::fs::remove_dir_all(&dir).unwrap();
