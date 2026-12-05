@@ -361,8 +361,10 @@ public final class ExaltHome extends Activity {
         boolean n = naga && awakening();
         // set up again: where the game is now; new: as chosen (with a card in)
         boolean card = id != null ? GameStorage.place(this, id) != GameStorage.Place.INTERNAL : toCard && GameStorage.card(this) != null;
+        // set up again: only this game's file is taken (another game's would replace it)
+        String again = id;
         run("Starting setup…", () -> {
-            String made = ExaltSetup.run(getApplicationContext(), g, d, n, card, text -> runOnUiThread(() -> status.setText(text)));
+            String made = ExaltSetup.run(getApplicationContext(), g, d, n, card, again, text -> runOnUiThread(() -> status.setText(text)));
             EmblemGames.Entry madeEntry = EmblemGames.entry(made);
             runOnUiThread(() -> status.setText("Reading the game's pictures for the game list…"));
             Backdrop.refresh(getApplicationContext(), made);

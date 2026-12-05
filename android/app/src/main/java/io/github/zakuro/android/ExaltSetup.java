@@ -191,13 +191,14 @@ final class ExaltSetup {
      * Sets up whichever supported game the file is; gives its title ID. Blocking: a worker thread. naga: switch
      * Naga's Tear on (Awakening only; the other games have none of EmblemDS's Awakening mods).
      */
-    static String run(Context c, Uri rom, Uri dlc, boolean naga, Ui ui) throws Exception { return run(c, rom, dlc, naga, false, ui); }
+    static String run(Context c, Uri rom, Uri dlc, boolean naga, Ui ui) throws Exception { return run(c, rom, dlc, naga, false, null, ui); }
 
     /**
      * toCard: keep the game's files on the microSD card (GameStorage): the game file and DLC are copied straight
-     * there, and its other files follow once it is installed. A game set up again stays where it is.
+     * there, and its other files follow once it is installed. A game set up again stays where it is. expected: the title
+     * ID of the game being set up again (the file must be that game), or null to take whichever game the file is.
      */
-    static String run(Context c, Uri rom, Uri dlc, boolean naga, boolean toCard, Ui ui) throws Exception {
+    static String run(Context c, Uri rom, Uri dlc, boolean naga, boolean toCard, String expected, Ui ui) throws Exception {
         File setup = new File(c.getFilesDir(), "setup");
         GameImport.remove(setup);
         GameImport.mkdir(setup);
@@ -226,8 +227,8 @@ final class ExaltSetup {
             // the title ID when the files can be used, else why not
             String answer = nativeInspect(romFile.getAbsolutePath(), dlcFile == null ? "" : dlcFile.getAbsolutePath());
             if (answer == null || !answer.matches("[0-9A-F]{16}")) throw new IOException(answer == null ? "The game file can't be checked." : answer);
+            EmblemGames.Entry game = EmblemGames.setupEntry(answer, expected);
             id = answer;
-            EmblemGames.Entry game = EmblemGames.entry(id);
             boolean awakening = game.awakeningMods;
             ui.say("This is " + game.name + ".");
             // set up again: the game stays where its files are now

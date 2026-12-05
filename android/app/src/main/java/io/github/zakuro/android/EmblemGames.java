@@ -75,6 +75,20 @@ final class EmblemGames {
         return null;
     }
 
+    /**
+     * The entry of the title setup found in the player's file. expected: the title ID of the game being set up again,
+     * which the file must be; null for a first setup, which takes whichever game the file is.
+     */
+    static Entry setupEntry(String found, String expected) throws java.io.IOException {
+        Entry e = entry(found);
+        if (e == null) throw new java.io.IOException("Setup found title " + found + ", which EmblemDS has no entry for. Nothing was changed.");
+        Entry wanted = entry(expected);
+        if (expected != null && !found.equalsIgnoreCase(expected)) throw new java.io.IOException("This file is " + e.name + " (" + found + "), not "
+                + (wanted != null ? wanted.name + " (" + expected + ")" : expected) + ". Choose that game's file to set it up again, or set up "
+                + e.name + " from the game list. Nothing was changed.");
+        return e;
+    }
+
     /** The installed title of an entry, or null when it isn't set up. */
     static String installedId(Context c, Entry e) {
         for (String id : installed(c)) if (entry(id) == e) return id;
