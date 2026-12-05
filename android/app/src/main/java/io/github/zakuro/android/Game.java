@@ -564,17 +564,25 @@ public final class Game extends NativeActivity {
             return "Cannot open saves. " + e.getMessage();
         }
     }
-    static java.io.File pendingSaves(android.content.Context c) { return new java.io.File(c.getFilesDir(), "pending-saves.zip"); }
-    /** A saves ZIP the sidebar's Import saves left; restored under the save lock before any save is opened. A refused file leaves the saves as they were. */
-    private void applyPendingSaves(String id) {
-        java.io.File pending = pendingSaves(this);
-        if (!pending.isFile()) return;
-        String note;
-        try (java.io.InputStream in = new java.io.FileInputStream(pending)) {
-            SaveArchive.restoreZip(getFilesDir(), id, in);
-            note = "Saves imported. Your previous saves are kept as a recovery copy.";
-        } catch (Exception e) { note = "Saves were not imported: " + e.getMessage(); }
-        pending.delete();
+    /**
+     * A saves ZIP the sidebar's Import saves confirmed; restored under the save lock before any save is opened. A refused
+     * file leaves the saves as they were. Throws only when the request itself can't be read or taken.
+     */
+    private void applyPendingSaves(String id) throws java.io.IOException {
+        // up to 0.1.6 the request was one file for every game, written before the player confirmed: never restore it
+        new java.io.File(getFilesDir(), "pending-saves.zip").delete();
+        String note = null;
+        if (SaveArchive.dropInterruptedImport(getFilesDir(), id))
+            note = "A save import was interrupted when the app closed. Check your saves; the copy from before it is kept as a recovery copy.";
+        java.nio.file.Path taken = SaveArchive.takeImport(getFilesDir(), id);
+        if (taken != null) {
+            try (java.io.InputStream in = java.nio.file.Files.newInputStream(taken)) {
+                SaveArchive.restoreZip(getFilesDir(), id, in);
+                note = "Saves imported. Your previous saves are kept as a recovery copy.";
+            } catch (Exception e) { note = "Saves were not imported: " + e.getMessage(); }
+            java.nio.file.Files.deleteIfExists(taken);
+        }
+        if (note == null) return;
         String shown = note;
         runOnUiThread(() -> android.widget.Toast.makeText(this, shown, android.widget.Toast.LENGTH_LONG).show());
     }

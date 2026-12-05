@@ -698,34 +698,50 @@ final class Sidebar {
         }, "exalt-saves").start();
     }
 
-    /** Copies the chosen ZIP aside; Game.prepareSaves restores it at the next start, before the game opens any save. */
+    /**
+     * Copies the chosen ZIP aside as a draft; once the player confirms, Game.prepareSaves restores it at the next start,
+     * before the game opens any save. A draft never confirmed is never restored.
+     */
     private void importFrom(Uri uri) {
         busy = true;
+        java.io.File files = game.getFilesDir();
         new Thread(() -> {
             String error = null;
             try (java.io.InputStream in = game.getContentResolver().openInputStream(uri)) {
                 if (in == null) throw new java.io.IOException("Cannot read the chosen file.");
-                java.io.File pending = Game.pendingSaves(game);
-                try (java.io.FileOutputStream out = new java.io.FileOutputStream(pending)) {
+                java.nio.file.Path draft = SaveArchive.importDraft(files, id);
+                try (java.io.OutputStream out = java.nio.file.Files.newOutputStream(draft)) {
                     byte[] buffer = new byte[65536]; long total = 0; int n;
                     while ((n = in.read(buffer)) > 0) {
                         total += n;
-                        if (total > SaveArchive.MAX_ZIP_BYTES) { pending.delete(); throw new java.io.IOException("This file is too large to be a save export."); }
+                        if (total > SaveArchive.MAX_ZIP_BYTES) throw new java.io.IOException("This file is too large to be a save export.");
                         out.write(buffer, 0, n);
                     }
                 }
-            } catch (Exception e) { error = e.getMessage(); }
+            } catch (Exception e) {
+                error = e.getMessage();
+                discardImport(files);
+            }
             String failed = error;
             game.runOnUiThread(() -> {
                 busy = false;
                 if (failed != null) { toast("Import failed: " + failed); return; }
                 show(new android.app.AlertDialog.Builder(ui()).setTitle("Import saves?")
                         .setMessage("Your current in-game saves are replaced (a recovery copy is kept) and the game restarts. Save states are not touched.")
-                        .setPositiveButton("Import and restart", (d, w) -> { close(true); game.relaunch(); })
-                        .setNegativeButton("Cancel", (d, w) -> Game.pendingSaves(game).delete())
-                        .setOnCancelListener(d -> Game.pendingSaves(game).delete()).create());
+                        .setPositiveButton("Import and restart", (d, w) -> {
+                            try { SaveArchive.confirmImport(files, id); }
+                            catch (java.io.IOException e) { discardImport(files); toast("Import failed: " + e.getMessage()); return; }
+                            close(true); game.relaunch();
+                        })
+                        .setNegativeButton("Cancel", (d, w) -> discardImport(files))
+                        .setOnCancelListener(d -> discardImport(files)).create());
             });
         }, "exalt-saves").start();
+    }
+
+    private void discardImport(java.io.File files) {
+        try { SaveArchive.discardImport(files, id); }
+        catch (java.io.IOException e) { android.util.Log.w("Zakuro", "Discarding a save import draft", e); }
     }
 
     /** True when the result was one of the sidebar's pickers. */

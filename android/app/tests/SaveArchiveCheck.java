@@ -174,11 +174,30 @@ public final class SaveArchiveCheck {
             require(Arrays.equals(Files.readAllBytes(previous), text("do not remove"))); Files.delete(previous);
             testEditorAccess(files, root, user, previous);
             testLinks(files, root, user, exported);
+            testImportRequest(files, exported);
             try (DirectoryStream<Path> children = Files.newDirectoryStream(parent, "user.retired-*")) {
                 require(!children.iterator().hasNext());
             }
         }
         try (SaveArchive.Guard again = SaveArchive.lock(files, TITLE)) { require(true); }
+    }
+    // Import saves: a picked ZIP is restored only once confirmed, at most once, and only for its own game.
+    private static void testImportRequest(File files, byte[] exported) throws Exception {
+        Path draft = SaveArchive.importDraft(files, TITLE);
+        require(SaveArchive.takeImport(files, TITLE) == null);
+        Files.write(draft, exported);
+        require(SaveArchive.takeImport(files, TITLE) == null); // killed while the dialog was open: never restored
+        require(!SaveArchive.dropInterruptedImport(files, TITLE) && !Files.exists(draft));
+        Files.write(draft, exported); SaveArchive.discardImport(files, TITLE); require(!Files.exists(draft));
+        fails(() -> SaveArchive.confirmImport(files, TITLE));
+        Files.write(draft, exported); SaveArchive.confirmImport(files, TITLE); require(!Files.exists(draft));
+        require(SaveArchive.takeImport(files, "000400000012ABCE") == null);
+        Path taken = SaveArchive.takeImport(files, TITLE);
+        require(taken != null && Arrays.equals(Files.readAllBytes(taken), exported));
+        // killed before the restore finished: the next start reports it and never restores it again
+        require(SaveArchive.takeImport(files, TITLE) == null);
+        require(SaveArchive.dropInterruptedImport(files, TITLE) && !Files.exists(taken));
+        require(!SaveArchive.dropInterruptedImport(files, TITLE));
     }
     // The file picker's saves: paths stay inside user/, and an edit is preceded by a backup.
     private static void testEditorAccess(File files, Path root, Path user, Path previous) throws Exception {
