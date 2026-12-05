@@ -261,7 +261,8 @@ fn play(shared: &Arc<(Mutex<Wanted>, Condvar)>, movies: &Weak<Movies>) -> Result
             decoder.flush()?;
             let file = std::fs::File::open(&clip.path).map_err(|e| format!("{}: {e}", clip.path.display()))?;
             let next = clip.key_before(pair as usize);
-            log::debug!("HD movies: {} from unit {next} for pair {pair}", movies.movies[movie].name);
+            let was = playing.as_ref().map(|at| (at.movie, at.next, at.decoded));
+            log::debug!("HD movies: {} from unit {next} for pair {pair}, had it {have}, was at (movie, next, decoded) {was:?}", movies.movies[movie].name);
             playing = Some(Playing { movie, file, next, decoded: None });
         }
         // a seek is made whenever nothing is playing
