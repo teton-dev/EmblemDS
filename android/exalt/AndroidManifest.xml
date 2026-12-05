@@ -14,7 +14,7 @@
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00403000" android:required="true" />
     <application android:label="EmblemDS" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:allowBackup="false" android:extractNativeLibs="true" android:isGame="true" android:theme="@style/Theme.ExaltDS" android:hasCode="true">
         <profileable android:shell="true" />
-        <activity android:name="io.github.zakuro.android.GamePicker" android:exported="true" android:launchMode="singleTask" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <activity android:name="io.github.zakuro.android.GamePicker" android:exported="true" android:launchMode="singleTask" android:screenOrientation="user" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
