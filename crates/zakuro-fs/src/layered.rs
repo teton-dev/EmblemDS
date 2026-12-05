@@ -531,6 +531,24 @@ mod tests {
         std::fs::remove_dir_all(mods).unwrap();
     }
 
+    /// the same game and mod lay out the same every time, which a saved
+    /// state's mark of the layer counts on.
+    #[test]
+    fn a_mod_lays_out_the_same_every_time() {
+        let image = game(&[("Data/a.bin", &[1; 16]), ("Data/b.bin", &[2; 8]), ("c.bin", &[3; 4])]);
+        let romfs = RomFs::parse_level3(&image, 0).unwrap();
+        let mods = folder("same");
+        put(&mods, "romfs/Data/b.bin", &[4; 12]);
+        put(&mods, "romfs/New/d.bin", &[5; 6]);
+        put(&mods, "romfs/e.bin", &[6; 3]);
+        let first = Layered::new(&romfs, &image, &mods).unwrap().unwrap();
+        for _ in 0..4 {
+            let again = Layered::new(&romfs, &image, &mods).unwrap().unwrap();
+            assert_eq!((again.len(), again.metadata()), (first.len(), first.metadata()));
+        }
+        std::fs::remove_dir_all(mods).unwrap();
+    }
+
     #[test]
     fn names_match_without_case_and_keep_the_games() {
         let image = game(&[("Data/Model.bin", b"old")]);

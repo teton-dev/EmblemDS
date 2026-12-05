@@ -254,7 +254,14 @@ impl HostArchive {
     /// of it is not, so the title does not take its save as kept.
     pub fn commit(&self) -> Result<(), ResultCode> {
         sync_tree(&self.root)?;
-        sync(&self.format_path())
+        // an archive need not have the record (the SD card's, one made without formatting it,
+        // see format_info); one that is there and can't be synced is an error
+        let format = self.format_path();
+        match std::fs::OpenOptions::new().write(true).open(&format) {
+            Ok(file) => file.sync_all().map_err(|error| io_error_at("flushing", &format, error)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io_error_at("opening", &format, error)),
+        }
     }
 }
 
@@ -431,6 +438,18 @@ mod tests {
         assert_eq!(listing, vec![DirectoryEntry { name: "data.bin".into(), is_directory: false, size: 6 }]);
         assert_eq!(archive.delete_directory("/dir", false), Err(errors::FS_DIRECTORY_NOT_EMPTY));
         archive.delete_directory("/dir", true).unwrap();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn commit_syncs_an_archive_with_or_without_its_format_record() {
+        let base = scratch("commit");
+        let archive = HostArchive::save_data(&base, 1);
+        archive.format(FormatInfo::default()).unwrap();
+        archive.create_file("/save", 4).unwrap();
+        archive.commit().unwrap();
+        std::fs::remove_file(archive.format_path()).unwrap();
+        archive.commit().unwrap();
         let _ = std::fs::remove_dir_all(base);
     }
 
