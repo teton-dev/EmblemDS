@@ -26,7 +26,17 @@ public final class Game extends NativeActivity {
     private boolean exalt;
     private Sidebar sidebar;
     private PerfOverlay perf;
-    void setPerfLevel(int level) { if (perf != null) perf.setLevel(level); }
+    /** the performance monitor inside the bottom screen's device HUD bar, shown in place of {@link #perf} while that bar is */
+    private PerfOverlay dockedPerf;
+    private int perfLevel;
+    void setPerfLevel(int level) { perfLevel = level; placePerf(); }
+    /** One performance monitor at a time: in the device HUD bar while the bottom screen shows it, else the top-left corner. */
+    private void placePerf() {
+        boolean inBar = dockedPerf != null && secondDisplay != null && hudBar != null && hudBar.getVisibility() == android.view.View.VISIBLE;
+        setPerfLevel(perf, inBar ? 0 : perfLevel);
+        setPerfLevel(dockedPerf, inBar ? perfLevel : 0);
+    }
+    private static void setPerfLevel(PerfOverlay overlay, int level) { if (overlay != null && overlay.level() != level) overlay.setLevel(level); }
     /** ExaltDS's sidebar switch for the device HUD: shown or hidden from the next tick. */
     void setDeviceHud(boolean on) { if (settings != null) settings.values.put("device_hud", on); }
     /** ExaltDS's device HUD on the bottom screen of the second display (the latest one made; see the clock tick). */
@@ -223,6 +233,8 @@ public final class Game extends NativeActivity {
             HudBar bar = new HudBar(presentation.getContext());
             bar.setVisibility(android.view.View.GONE);
             screen.addView(bar, new android.widget.FrameLayout.LayoutParams(-1, -2, android.view.Gravity.BOTTOM));
+            PerfOverlay barPerf = new PerfOverlay(presentation.getContext(), this::nativeFrameTimes);
+            screen.addView(barPerf, new android.widget.FrameLayout.LayoutParams(-2, -2, android.view.Gravity.BOTTOM | android.view.Gravity.START));
             screen.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
                 int width = r - l, height = b - t, free = settings.flag("external_stretch") ? 0 : height - width * 3 / 4;
                 float barPx = HudBar.HEIGHT_DP * getResources().getDisplayMetrics().density;
@@ -232,8 +244,19 @@ public final class Game extends NativeActivity {
                 android.widget.FrameLayout.LayoutParams params = (android.widget.FrameLayout.LayoutParams) bar.getLayoutParams();
                 int gravity = room ? android.view.Gravity.TOP : android.view.Gravity.BOTTOM;
                 if (params.gravity != gravity) { params.gravity = gravity; bar.post(() -> bar.setLayoutParams(params)); }
+                // the performance monitor follows the bar and spans the room between its time and its icons
+                barPerf.post(() -> {
+                    int left = Math.round(bar.leftSide());
+                    barPerf.dock(bar.scale(), width - left - Math.round(bar.rightSide()), bar.barHeight());
+                    android.widget.FrameLayout.LayoutParams perfParams = (android.widget.FrameLayout.LayoutParams) barPerf.getLayoutParams();
+                    if (perfParams.gravity != (gravity | android.view.Gravity.START) || perfParams.leftMargin != left) {
+                        perfParams.gravity = gravity | android.view.Gravity.START; perfParams.leftMargin = left;
+                        barPerf.setLayoutParams(perfParams);
+                    }
+                });
             });
             hudBar = bar;
+            dockedPerf = barPerf;
             presentation.setContentView(screen);
         } else presentation.setContentView(surface);
         presentation.getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -343,6 +366,7 @@ public final class Game extends NativeActivity {
                         bar.setVisibility(on ? android.view.View.VISIBLE : android.view.View.GONE);
                         if (on) bar.update(now, batteryLevel, batteryCharging);
                     }
+                    placePerf();
                     text = on && bar == null ? now + (batteryLevel >= 0 ? "  " + batteryLevel + "%" + (batteryCharging ? "+" : "") : "") : "";
                 } else {
                     text = settings.flag("show_clock") ? now : "";
@@ -396,7 +420,8 @@ public final class Game extends NativeActivity {
         if (exalt) {
             sidebar = new Sidebar(this, id);
             perf = new PerfOverlay(this, this::nativeFrameTimes);
-            perf.setLevel(Exalt.perfLevel(this));
+            perfLevel = Exalt.perfLevel(this);
+            placePerf();
             panel(perf, android.view.Gravity.TOP | android.view.Gravity.START, false, -2, -2, dp(6), dp(6));
             telemetry(ExaltTelemetry.enabled(this));
         }

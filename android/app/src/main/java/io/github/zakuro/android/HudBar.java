@@ -56,6 +56,18 @@ final class HudBar extends View {
         requestLayout(); invalidate();
     }
 
+    /** the size factor setScale chose (1 or more) */
+    float scale() { return u / dp; }
+
+    /** the bar's height in pixels at its current scale */
+    int barHeight() { return Math.round(HEIGHT_DP * u); }
+
+    /** the width its time takes on the left, at its widest, plus a gap, in pixels */
+    float leftSide() { return 10 * u + text.measureText("00:00 PM") + 8 * u; }
+
+    /** the width its network, battery and percentage take on the right, at their widest, plus a gap, in pixels */
+    float rightSide() { return 10 * u + text.measureText("100%") + 5 * u + 20 * u + 10 * u + 14 * u + 8 * u; } // onDraw, drawBattery, drawNetwork
+
     /** Reads the network and takes the time and battery the game already has (level -1 when unknown). */
     void update(String time, int level, boolean charging) {
         this.time = time; this.battery = level; this.charging = charging;
@@ -83,7 +95,7 @@ final class HudBar extends View {
     }
 
     @Override protected void onMeasure(int w, int h) {
-        setMeasuredDimension(MeasureSpec.getSize(w), Math.round(HEIGHT_DP * u));
+        setMeasuredDimension(MeasureSpec.getSize(w), barHeight());
     }
 
     @Override protected void onDraw(Canvas c) {
