@@ -123,6 +123,23 @@ struct State {
     shown: u64,
     late: u64,
     missed: u64,
+    /// textures that matched nothing while a movie was locked, those too
+    /// flat to match among them: each is drawn as the game's own frame.
+    unmatched: u64,
+    flat: u64,
+    /// lookups while a movie is locked, those seen before included, and
+    /// those answered with no HD picture: draws of the game's own frame.
+    lookups: u64,
+    own: u64,
+}
+
+impl State {
+    fn count_lookup(&mut self, frame: &Option<Arc<Frame>>) {
+        if self.locked.is_some() {
+            self.lookups += 1;
+            self.own += frame.is_none() as u64;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -236,24 +253,31 @@ impl Movies {
 
     fn frame_for(self: &Arc<Self>, texels: &Arc<[[u8; 4]]>) -> Option<Arc<Frame>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, frame)) = state.seen.iter().find(|(seen, _)| Arc::ptr_eq(seen, texels)) {
-            return frame.clone();
+        if let Some(frame) = state.seen.iter().find(|(seen, _)| Arc::ptr_eq(seen, texels)).map(|(_, frame)| frame.clone()) {
+            state.count_lookup(&frame);
+            return frame;
         }
+        let was_locked = state.locked.is_some();
         let found = self.identify(&mut state, texels);
         let frame = found.and_then(|(movie, pair)| self.picture(movie, pair));
         match (found, frame.is_some()) {
             (Some(_), true) => state.shown += 1,
             (Some((movie, pair)), false) if self.movies[movie].hd.get(pair as usize).copied().unwrap_or(false) => state.late += 1,
             (Some(_), false) => state.missed += 1,
+            (None, _) if was_locked => state.unmatched += 1,
             (None, _) => {}
         }
         if found.is_some() && (state.shown + state.missed + state.late) % 300 == 299 {
             let (seeks, failed) = self.player.seeks();
             log::info!(
-                "HD movies: {} textures drawn as HD pictures, {} late, {} with none; {seeks} seeks{}",
+                "HD movies: {} textures drawn as HD pictures, {} late, {} with none, {} unmatched while playing ({} flat); {} of {} lookups while playing drawn as the game's own; {seeks} seeks{}",
                 state.shown,
                 state.late,
                 state.missed,
+                state.unmatched,
+                state.flat,
+                state.own,
+                state.lookups,
                 if failed { ", the video stopped" } else { "" }
             );
         }
@@ -261,6 +285,7 @@ impl Movies {
             state.seen.pop_front();
         }
         state.seen.push_back((texels.clone(), frame.clone()));
+        state.count_lookup(&frame);
         frame
     }
 
@@ -273,6 +298,7 @@ impl Movies {
         let Some(thumb) = thumbnail(texels) else {
             if state.locked.is_some() {
                 state.skipped = state.skipped.saturating_add(1);
+                state.flat += 1;
             }
             return None;
         };
