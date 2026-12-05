@@ -509,10 +509,12 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         } else {
             GameStorage.Place place = GameStorage.place(this, id);
             boolean card = GameStorage.card(this) != null;
-            String where = place == GameStorage.Place.CARD ? "Its files are on the microSD card."
-                    : place == GameStorage.Place.CARD_MISSING ? GameStorage.CARD_OUT : "Its files are on internal storage.";
-            String text = entry.note + ". " + where + (EmblemGames.launchFailed(this, id) ? " It stopped last time." : "");
-            noteText.setText(note != null ? note + "\n" + text : text);
+            // no caption for a game that is ready: only why Play is missing or what happened last time
+            String text = ((place == GameStorage.Place.CARD_MISSING ? GameStorage.CARD_OUT + " " : "")
+                    + (EmblemGames.launchFailed(this, id) ? "It stopped last time." : "")).trim();
+            String shown = note == null ? text : text.isEmpty() ? note : note + "\n" + text;
+            noteText.setText(shown);
+            if (shown.isEmpty()) noteText.setVisibility(View.GONE);
             if (place != GameStorage.Place.CARD_MISSING) action(context, "Play", this::play);
             action(context, "Add icon to launcher", () -> addToLauncher(id));
             if (place == GameStorage.Place.INTERNAL && card) action(context, "Move to microSD card", () -> askMove(id, true));
@@ -726,7 +728,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
 
     private void showNote(String text) {
         note = text;
-        if (noteText != null) noteText.setText(text);
+        if (noteText != null) { noteText.setText(text); noteText.setVisibility(View.VISIBLE); }
     }
 
     private void addRow(View view, int gapDp, Runnable run) {

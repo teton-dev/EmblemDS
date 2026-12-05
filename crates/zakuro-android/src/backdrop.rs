@@ -4,8 +4,8 @@
 //! picker keeps the results in its own files.
 //!
 //! The games keep these as textures in two containers: CTPK (Awakening's ui and chapter pictures) and BCH
-//! (Echoes' and Fates' ui materials). Each result is `w` and `h` as little endian u32, then w*h RGBA bytes,
-//! the format cart_art and Logo use.
+//! (Echoes' and Fates' ui materials; Fates' title screen effects keep theirs in an ARC). Each result is `w`
+//! and `h` as little endian u32, then w*h RGBA bytes, the format cart_art and Logo use.
 
 use crate::cart_art::Texture;
 
@@ -49,6 +49,41 @@ pub fn ctpk_textures(ctpk: &[u8]) -> Vec<Texture<'_>> {
             let Some(size) = level_bytes(format, width, height) else { continue };
             let Some(data) = ctpk.get(offset..offset.checked_add(size)?) else { continue };
             found.push(Texture { name, width, height, format, data });
+        }
+        Some(())
+    })();
+    found
+}
+
+/// The files of a Fates ARC (already unpacked), as (name, bytes). Its layout is the games' usual binary: a
+/// 0x20 byte header (file size, data size, pointer count, label count), the data, a pointer table, then labels
+/// (data offset, name offset into the names after them), offsets counted from 0x20. The label "Count" holds
+/// the file count and "Info" a 16 byte record per file: its name (an offset from 0x20), index, size, and where
+/// it starts, counted from 0x80, where the files begin.
+pub fn arc_files(arc: &[u8]) -> Vec<(String, &[u8])> {
+    const BASE: usize = 0x20;
+    const FILES: usize = 0x80;
+    let mut found = Vec::new();
+    let _ = (|| -> Option<()> {
+        if u32_at(arc, 0)? as usize != arc.len() { return None; }
+        let (data, pointers, labels) = (u32_at(arc, 4)? as usize, u32_at(arc, 8)? as usize, u32_at(arc, 12)? as usize);
+        let label_table = BASE.checked_add(data)?.checked_add(pointers.checked_mul(4)?)?;
+        let names = label_table.checked_add(labels.checked_mul(8)?)?;
+        let name_at = |at: usize| arc.get(at..).and_then(|rest| rest.split(|&b| b == 0).next()).map(|n| String::from_utf8_lossy(n).into_owned());
+        // where the label named `wanted` points
+        let label = |wanted: &str| (0..labels.min(64)).find_map(|i| {
+            let entry = label_table + i * 8;
+            if name_at(names.checked_add(u32_at(arc, entry + 4)? as usize)?)? != wanted { return None; }
+            Some(BASE + u32_at(arc, entry)? as usize)
+        });
+        let count = (u32_at(arc, label("Count")?)? as usize).min(256);
+        let info = label("Info")?;
+        for index in 0..count {
+            let record = info.checked_add(index * 16)?;
+            let name = name_at(BASE.checked_add(u32_at(arc, record)? as usize)?)?;
+            let (size, start) = (u32_at(arc, record + 8)? as usize, FILES.checked_add(u32_at(arc, record + 12)? as usize)?);
+            let Some(bytes) = arc.get(start..start.checked_add(size)?) else { continue };
+            found.push((name, bytes));
         }
         Some(())
     })();
@@ -196,16 +231,6 @@ impl Picture {
         Some(Picture { width: (x1 - x0) as u32, height: (y1 - y0) as u32, rgba })
     }
 
-    /// Dark lettering on a light ground (Fates' logo, kept as luminance) as white lettering with the ink as
-    /// its alpha, so it reads on the dark glass.
-    fn ink_to_alpha(mut self) -> Picture {
-        for p in self.rgba.chunks_exact_mut(4) {
-            let lum = (p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000;
-            p.copy_from_slice(&[255, 255, 255, 255 - lum as u8]);
-        }
-        self
-    }
-
     /// The picture at half its size and blurred (three passes of a box blur, about a Gaussian), for the
     /// backdrop behind the picker's glass. Done once, here, so the picker never blurs while it draws.
     pub fn blurred(&self, radius: usize) -> Picture {
@@ -272,8 +297,6 @@ struct Source {
 struct Art {
     backdrop: Source,
     logo: Option<Source>,
-    /// The logo is dark ink on a light ground (to be turned into white lettering).
-    logo_is_ink: bool,
 }
 
 /// The pictures of each game EmblemDS plays (EmblemGames.java), by title ID. The US releases only, which are
@@ -281,19 +304,19 @@ struct Art {
 fn art(program_id: u64) -> Option<Art> {
     Some(match program_id {
         // Awakening: the Exalt's crest on parchment behind its chapter titles; the title screen's wordmark
-        0x0004_0000_000A_0500 => Art { backdrop: Source { file: "chapter/bg/part1.ctpk.lz", texture: "story_009" }, logo: None, logo_is_ink: false },
+        0x0004_0000_000A_0500 => Art { backdrop: Source { file: "chapter/bg/part1.ctpk.lz", texture: "story_009" }, logo: None },
         // Echoes: the title screen (the crest on crimson cloth) and its logo, from the title's material in
         // the North American English folder (the one outside it has the Japanese subtitle)
         0x0004_0000_001B_4000 => Art {
             backdrop: Source { file: "ui/mat/@NOA_EN/Title.bch.lz", texture: "10000" },
             logo: Some(Source { file: "ui/mat/@NOA_EN/Title.bch.lz", texture: "20800" }),
-            logo_is_ink: false,
         },
-        // Fates: the opening's dragon scroll; the "Fire Emblem Fates" title card (black on white)
+        // Fates: the opening's dragon scroll; the title screen's "Fire Emblem Fates" (white lettering with
+        // alpha, the one with no path under it), which HD texture packs redraw. ui/TitleLogo.bch's black on
+        // white card isn't what packs redraw.
         0x0004_0000_0017_9800 => Art {
             backdrop: Source { file: "ui/OP.bch.lz", texture: "0" },
-            logo: Some(Source { file: "ui/TitleLogo.bch.lz", texture: "60000" }),
-            logo_is_ink: true,
+            logo: Some(Source { file: "effect/Tlp_Title_AB.arc.lz", texture: "8e580" }),
         },
         _ => return None,
     })
@@ -314,8 +337,11 @@ fn texture<'a>(textures: &'a [Texture<'a>], name: &str) -> Option<&'a Texture<'a
     textures.iter().find(|t| t.name.eq_ignore_ascii_case(name) || t.name.trim_end_matches(".tga").eq_ignore_ascii_case(name))
 }
 
+/// The textures of a CTPK, a BCH, or the BCH files in an ARC.
 fn textures(file: &[u8]) -> Vec<Texture<'_>> {
-    if file.starts_with(b"CTPK") { ctpk_textures(file) } else { bch_textures(file) }
+    if file.starts_with(b"CTPK") { return ctpk_textures(file); }
+    if file.starts_with(b"BCH\0") { return bch_textures(file); }
+    arc_files(file).into_iter().flat_map(|(_, inner)| bch_textures(inner)).collect()
 }
 
 /// The named texture of an unpacked CTPK or BCH, decoded.
@@ -364,7 +390,7 @@ pub fn read(program_id: u64, read_file: impl Fn(&str) -> Option<Vec<u8>>, look: 
     let named = |file: &str, name: &str| read_file(file).and_then(|f| shown(texture(&textures(&f), name)?, look));
     let backdrop = named(art.backdrop.file, art.backdrop.texture).map(|(p, by)| p.crop(SCREEN.0 * by, SCREEN.1 * by).shrink(by));
     let logo = match &art.logo {
-        Some(source) => named(source.file, source.texture).and_then(|(p, _)| if art.logo_is_ink { p.ink_to_alpha().trim() } else { p.trim() }),
+        Some(source) => named(source.file, source.texture).and_then(|(p, _)| p.trim()),
         // the title screen's picture: the top screen in a larger texture, the rest padding
         None => named("ui/title_E.ctpk.lz", "titleUpper").and_then(|(p, by)| p.crop(SCREEN.0 * by, SCREEN.1 * by).trim()),
     };
@@ -521,15 +547,64 @@ mod tests {
         assert!(bch_textures(&short).is_empty());
     }
 
+    /// `inner` as the one file of a Fates ARC named "model.bch", laid out as Tlp_Title_AB.arc is.
+    fn arc(inner: &[u8]) -> Vec<u8> {
+        let mut a = vec![0u8; 0x80];
+        a.extend_from_slice(inner);
+        let count = a.len() - 0x20;
+        a.extend_from_slice(&1u32.to_le_bytes()); // Count
+        let info = a.len() - 0x20;
+        let names = [&b"Count\0"[..], b"Info\0", b"model.bch\0"];
+        // Info: name (filled in below), index, size, start from 0x80
+        let name_field = a.len();
+        a.extend_from_slice(&[0; 4]);
+        a.extend_from_slice(&0u32.to_le_bytes());
+        a.extend_from_slice(&(inner.len() as u32).to_le_bytes());
+        a.extend_from_slice(&0u32.to_le_bytes());
+        let data = a.len() - 0x20;
+        a.extend_from_slice(&(name_field as u32 - 0x20).to_le_bytes()); // one pointer: the name field
+        let mut name_at = 0u32;
+        for (target, name) in [(count, names[0]), (info, names[1])] {
+            a.extend_from_slice(&(target as u32).to_le_bytes());
+            a.extend_from_slice(&name_at.to_le_bytes());
+            name_at += name.len() as u32;
+        }
+        let file_name = a.len() + names[0].len() + names[1].len() - 0x20;
+        a[name_field..name_field + 4].copy_from_slice(&(file_name as u32).to_le_bytes());
+        for name in names { a.extend_from_slice(name); }
+        let len = a.len() as u32;
+        a[0..4].copy_from_slice(&len.to_le_bytes());
+        a[4..8].copy_from_slice(&(data as u32).to_le_bytes());
+        a[8..12].copy_from_slice(&1u32.to_le_bytes());
+        a[12..16].copy_from_slice(&2u32.to_le_bytes());
+        a
+    }
+
     #[test]
-    fn crop_trim_ink_and_blur() {
+    fn an_arcs_bch_textures_are_found() {
+        let inner = bch();
+        let file = arc(&inner);
+        let files = arc_files(&file);
+        assert_eq!(files.len(), 1);
+        assert_eq!((files[0].0.as_str(), files[0].1), ("model.bch", &inner[..]));
+        assert_eq!(&find(&file, "0").unwrap().rgba[..4], &[1, 2, 3, 255]);
+        // a size that isn't the file's, or a file running past the end, gives nothing
+        let mut wrong = file.clone();
+        wrong[0] ^= 1;
+        assert!(arc_files(&wrong).is_empty());
+        let mut long = file;
+        let record = 0x80 + inner.len() + 4;
+        long[record + 8..record + 12].copy_from_slice(&0x10_0000u32.to_le_bytes());
+        assert!(arc_files(&long).is_empty());
+    }
+
+    #[test]
+    fn crop_trim_and_blur() {
         let mut p = Picture { width: 4, height: 2, rgba: vec![0; 32] };
         p.rgba[(1 * 4 + 2) * 4..][..4].copy_from_slice(&[9, 9, 9, 200]);
         let t = p.trim().unwrap();
         assert_eq!((t.width, t.height, &t.rgba[..]), (1, 1, &[9u8, 9, 9, 200][..]));
         assert_eq!(p.crop(2, 1).rgba.len(), 8);
-        let ink = Picture { width: 1, height: 1, rgba: vec![0, 0, 0, 255] }.ink_to_alpha();
-        assert_eq!(ink.rgba, [255, 255, 255, 255]);
         // a flat picture stays flat when blurred, at half its size
         let flat = Picture { width: 16, height: 8, rgba: [40u8, 80, 120, 255].repeat(128) };
         let blurred = flat.blurred(3);
@@ -596,6 +671,37 @@ mod tests {
                 eprintln!("{rom}: {name} {:?}", found.as_ref().map(|p| (p.width, p.height)));
                 if let Some(p) = found { std::fs::write(format!("{out}/{name}-{n}.bin"), p.bytes()).unwrap(); }
             }
+        }
+    }
+
+    /// Lists every texture of a real dump's RomFS (CTPK, BCH and ARC files, LZ-packed or not) that a texture pack
+    /// has a picture for, to find which of the game's textures a pack replaces: EMBLEM_DUMPS=path;path,
+    /// EMBLEM_PACKS=folder;folder (one per dump), EMBLEM_OUT=folder (matches-N.txt: file, texture, size, format, picture).
+    #[test]
+    #[ignore]
+    fn real_pack_matches() {
+        let (Ok(roms), Ok(packs), Ok(out)) = (std::env::var("EMBLEM_DUMPS"), std::env::var("EMBLEM_PACKS"), std::env::var("EMBLEM_OUT")) else { return };
+        for (n, (rom, pack)) in roms.split(';').zip(packs.split(';')).enumerate() {
+            let title = zakuro_fs::Title::load(std::path::Path::new(rom)).unwrap();
+            let romfs = title.romfs.as_ref().unwrap();
+            let pack = zakuro_gpu::pack::Pack::open(std::path::Path::new(pack)).expect("a texture pack");
+            let mut lines = Vec::new();
+            let mut dirs = vec![(String::new(), romfs.root().unwrap())];
+            while let Some((path, dir)) = dirs.pop() {
+                for (_, sub) in romfs.subdirs(&dir) { dirs.push((format!("{path}{}/", sub.name), sub)); }
+                for (_, file) in romfs.files(&dir) {
+                    let Some(raw) = title.read_romfs(&file, 0, file.data_size as usize) else { continue };
+                    let bytes = exalt_mods::lz::unpack(raw).unwrap_or_else(|_| raw.to_vec());
+                    for t in textures(&bytes) {
+                        let format = zakuro_gpu::texture::TextureFormat::from_raw(t.format);
+                        if let Some(m) = pack.find(t.data, format, t.width, t.height, &mut Vec::new()) {
+                            lines.push(format!("{path}{}\t{}\t{}x{}\tf{}\t{:016X}", file.name, t.name, t.width, t.height, t.format, m.hash()));
+                        }
+                    }
+                }
+            }
+            eprintln!("{rom}: {} textures with a picture", lines.len());
+            std::fs::write(format!("{out}/matches-{n}.txt"), lines.join("\n")).unwrap();
         }
     }
 

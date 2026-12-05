@@ -16,8 +16,8 @@ import java.nio.file.Files;
  * A game's cartridge art for the picker, from the player's own game file (crates/zakuro-android/src/cart_art.rs): its
  * HOME Menu icon and the picture from its HOME Menu banner (the game's logo where the banner has one). Read once,
  * when the game is set up or the first time the picker shows it, and kept in files/emblem/art/&lt;title&gt;. Also
- * paints the cart's label from them: nothing of any game comes with the app, so a game that isn't set up gets a
- * label with just its name.
+ * paints the cart's label from the icon, the art the HOME Menu shows for the cart: nothing of any game comes with
+ * the app, so a game that isn't set up gets a label with just its name.
  */
 final class CartArt {
     static { System.loadLibrary("zakuro_android"); }
@@ -82,9 +82,9 @@ final class CartArt {
     private static final int PAPER = 0xFFF0F0EC, INK = 0xFF1B2238, MUTED = 0xFF6B7287;
 
     /**
-     * The label, as a real one is laid out: a header strip, the game's logo large in the middle, its icon and the
+     * The label, as a real one is laid out: a header strip, the game's HOME Menu icon large in the middle, the
      * cartridge's code along the bottom. aspect is the sticker's width over its height. Without art (not set up)
-     * the game's name stands in for the logo.
+     * the game's name stands in for the icon.
      */
     static Bitmap label(Context c, EmblemGames.Entry game, String id, float aspect) {
         int w = LABEL_WIDTH, h = Math.round(LABEL_WIDTH / aspect);
@@ -105,9 +105,8 @@ final class CartArt {
         canvas.drawLine(w * 0.05f, header, w * 0.95f, header, paint);
 
         Bitmap icon = id == null ? null : icon(c, id);
-        Bitmap banner = id == null ? null : banner(c, id);
         RectF art = new RectF(w * 0.07f, header + h * 0.05f, w * 0.93f, h * 0.76f);
-        if (banner != null) drawLogo(canvas, banner, art, paint);
+        if (icon != null) drawIcon(canvas, icon, art);
         else {
             // the name, as large as fits on up to three lines
             paint.setColor(INK);
@@ -122,15 +121,7 @@ final class CartArt {
             for (String line : lines) { canvas.drawText(line, art.centerX(), y - (paint.ascent() + paint.descent()) / 2, paint); y += size * 1.2f; }
         }
 
-        // bottom: the icon in a frame on the left, the cart's code on the right
-        float side = h * 0.17f, left = w * 0.06f, top = h * 0.79f;
-        if (icon != null) {
-            Paint pixels = new Paint(); pixels.setFilterBitmap(false);
-            canvas.drawBitmap(icon, null, new RectF(left, top, left + side, top + side), pixels);
-            paint.setStyle(Paint.Style.STROKE); paint.setColor(0x33000000); paint.setStrokeWidth(2f);
-            canvas.drawRect(left, top, left + side, top + side, paint);
-            paint.setStyle(Paint.Style.FILL);
-        }
+        // bottom: the cart's code on the right
         paint.setColor(INK);
         paint.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
         paint.setTextAlign(Paint.Align.RIGHT);
@@ -148,24 +139,19 @@ final class CartArt {
     }
 
     /**
-     * The banner's picture in the rectangle, as large as fits. A logo with transparency is drawn as it is; an opaque
-     * picture (Awakening's banner has the Brand, white on black) is drawn as ink, its brightness as coverage, so it
-     * prints on the label rather than sitting on it as a dark square.
+     * The icon (48x48) as large as fits in the rectangle, centred and framed. Scaled by a whole number with no
+     * filtering, so its pixels stay even and sharp rather than blurred.
      */
-    private static void drawLogo(Canvas canvas, Bitmap picture, RectF box, Paint paint) {
-        float scale = Math.min(box.width() / picture.getWidth(), box.height() / picture.getHeight());
-        float w = picture.getWidth() * scale, h = picture.getHeight() * scale;
+    private static void drawIcon(Canvas canvas, Bitmap icon, RectF box) {
+        int scale = Math.max(1, (int) Math.min(box.width() / icon.getWidth(), box.height() / icon.getHeight()));
+        float w = icon.getWidth() * scale, h = icon.getHeight() * scale;
         RectF to = new RectF(box.centerX() - w / 2, box.centerY() - h / 2, box.centerX() + w / 2, box.centerY() + h / 2);
-        if (picture.hasAlpha() && !opaque(picture)) { canvas.drawBitmap(picture, null, to, paint); return; }
-        int pw = picture.getWidth(), ph = picture.getHeight();
-        int[] px = new int[pw * ph];
-        picture.getPixels(px, 0, pw, 0, 0, pw, ph);
-        for (int i = 0; i < px.length; i++) {
-            int p = px[i];
-            int lum = (Color.red(p) * 299 + Color.green(p) * 587 + Color.blue(p) * 114) / 1000;
-            px[i] = lum << 24 | (INK & 0xFFFFFF);
-        }
-        canvas.drawBitmap(Bitmap.createBitmap(px, pw, ph, Bitmap.Config.ARGB_8888), null, to, paint);
+        Paint pixels = new Paint();
+        pixels.setFilterBitmap(false);
+        canvas.drawBitmap(icon, null, to, pixels);
+        Paint frame = new Paint(Paint.ANTI_ALIAS_FLAG);
+        frame.setStyle(Paint.Style.STROKE); frame.setColor(0x33000000); frame.setStrokeWidth(2f);
+        canvas.drawRect(to, frame);
     }
 
     private static boolean opaque(Bitmap b) {
