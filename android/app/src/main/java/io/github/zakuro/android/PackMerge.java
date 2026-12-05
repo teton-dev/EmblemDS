@@ -127,16 +127,22 @@ final class PackMerge {
     /**
      * Puts right an add the app stopped in (closed, killed or switched off): undone when its journal is there, cleaned up
      * when it was made. Each step moves a file only from where it is to where it is not, so stopping in here too is safe.
+     * stages: the folder adds make their stages in; a record naming a stage anywhere else is refused, as recovery deletes it.
      */
-    static void recover(File parent, GameImport.Mover move) throws IOException {
+    static void recover(File parent, File stages, GameImport.Mover move) throws IOException {
         File journal = new File(parent, JOURNAL), done = new File(parent, DONE);
         Files.deleteIfExists(new File(parent, JOURNAL + ".tmp").toPath());
-        if (exists(done)) { finish(parent, read(done)); return; }
+        if (exists(done)) { finish(parent, read(done, stages)); return; }
         if (!exists(journal)) return;
-        Add add = read(journal);
+        Add add = read(journal, stages);
         undo(add, new File(parent, "textures"), move);
         Files.delete(journal.toPath());
         GameImport.remove(add.stage);
+    }
+
+    /** Drops an add's record without putting anything right: for removing the pack an add could not be put right in. */
+    static void forget(File parent) throws IOException {
+        for (String name : new String[]{JOURNAL + ".tmp", JOURNAL, DONE}) Files.deleteIfExists(new File(parent, name).toPath());
     }
 
     /** After the commit point: the displaced pictures and the stage go, then folders an Overwrite emptied, then the record. */
@@ -228,11 +234,11 @@ final class PackMerge {
         } finally { Files.deleteIfExists(temp.toPath()); } // gone once renamed; else a journal never begun
     }
     /** A journal is read back as untrusted (it is on a card): its paths must stay inside the stage and the pack. */
-    static Add read(File journal) throws IOException {
+    static Add read(File journal, File stages) throws IOException {
         try (DataInputStream in = new DataInputStream(new BufferedInputStream(new FileInputStream(journal)))) {
             if (in.readInt() != MAGIC) throw new IOException("Not a texture import journal");
             File stage = new File(in.readUTF());
-            if (!stage.isAbsolute()) throw new IOException("Bad stage path");
+            if (!stage.isAbsolute() || !stages.getAbsoluteFile().equals(stage.getParentFile())) throw new IOException("Bad stage path");
             String staged = checked(in.readUTF());
             List<String> removed = new ArrayList<>();
             for (int n = count(in); n > 0; n--) removed.add(checked(in.readUTF()));

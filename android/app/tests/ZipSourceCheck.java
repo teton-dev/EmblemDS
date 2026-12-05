@@ -283,20 +283,20 @@ public final class ZipSourceCheck {
                 // the app dies after a rename: recovery undoes it, or finishes it once the journal is DONE
                 Case died = new Case(fresh(dir, "crash"), true, over);
                 try { died.add(new Steps(-1, n), new boolean[1]); throw new AssertionError("no crash at " + n); } catch (Crash expectedCrash) { }
-                PackMerge.recover(died.mods.toFile(), GameImport.MOVE);
+                PackMerge.recover(died.mods.toFile(), died.stage.getParent().toFile(), GameImport.MOVE);
                 Map<String, String> after = tree(died.pack);
                 check(after.equals(n == steps - 1 ? expected : before), mode + ": recovered after rename " + n + ": " + after);
                 check(!Files.exists(died.stage) && died.clean(), mode + ": recovery after rename " + n + " cleans up");
-                PackMerge.recover(died.mods.toFile(), GameImport.MOVE);
+                PackMerge.recover(died.mods.toFile(), died.stage.getParent().toFile(), GameImport.MOVE);
                 check(tree(died.pack).equals(after), mode + ": recovering twice changes nothing");
 
                 // ... and dies again while recovering: the next recovery still ends in the same state
                 for (int m = 0; ; m++) {
                     Case twice = new Case(fresh(dir, "twice"), true, over);
                     try { twice.add(new Steps(-1, n), new boolean[1]); } catch (Crash expectedCrash) { }
-                    try { PackMerge.recover(twice.mods.toFile(), new Steps(-1, m)); }
+                    try { PackMerge.recover(twice.mods.toFile(), twice.stage.getParent().toFile(), new Steps(-1, m)); }
                     catch (Crash again) {
-                        PackMerge.recover(twice.mods.toFile(), GameImport.MOVE);
+                        PackMerge.recover(twice.mods.toFile(), twice.stage.getParent().toFile(), GameImport.MOVE);
                         check(tree(twice.pack).equals(after) && twice.clean(), mode + ": died in recovery step " + m + " after rename " + n);
                         continue;
                     }
@@ -321,13 +321,25 @@ public final class ZipSourceCheck {
         // a damaged journal is refused, not followed
         Case damaged = new Case(fresh(dir, "damaged"), true, false);
         Files.write(damaged.mods.resolve(PackMerge.JOURNAL), new byte[]{0x5A, 0x50, 0x41});
-        rejects(() -> PackMerge.recover(damaged.mods.toFile(), GameImport.MOVE), "damaged", "truncated journal");
+        rejects(() -> PackMerge.recover(damaged.mods.toFile(), damaged.stage.getParent().toFile(), GameImport.MOVE), "damaged", "truncated journal");
         rejects(() -> damaged.add(GameImport.MOVE, new boolean[1]), "could not be undone", "add over a journal left behind");
         try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(damaged.mods.resolve(PackMerge.JOURNAL)))) {
             out.writeInt(0x5A504131); out.writeUTF(damaged.stage.toAbsolutePath().toString()); out.writeUTF("data");
             out.writeInt(1); out.writeUTF("../../outside.png"); out.writeInt(0);
         }
-        rejects(() -> PackMerge.recover(damaged.mods.toFile(), GameImport.MOVE), "Bad path", "journal path out of the pack");
+        rejects(() -> PackMerge.recover(damaged.mods.toFile(), damaged.stage.getParent().toFile(), GameImport.MOVE), "Bad path", "journal path out of the pack");
+        // recovery deletes the stage a journal names: one outside the stages folder (the saves, the game) is refused
+        Path elsewhere = Files.createDirectories(dir.resolve("not-a-stage"));
+        write(elsewhere, "keep.txt", "keep");
+        try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(damaged.mods.resolve(PackMerge.JOURNAL)))) {
+            out.writeInt(0x5A504131); out.writeUTF(elsewhere.toAbsolutePath().toString()); out.writeUTF("data");
+            out.writeInt(0); out.writeInt(0);
+        }
+        rejects(() -> PackMerge.recover(damaged.mods.toFile(), damaged.stage.getParent().toFile(), GameImport.MOVE), "Bad stage path", "journal stage outside the stages folder");
+        check(Files.exists(elsewhere.resolve("keep.txt")), "a stage outside the stages folder is not deleted");
+        // Remove texture pack's way out: the record is dropped, so the next add is not refused over it
+        PackMerge.forget(damaged.mods.toFile());
+        check(!Files.exists(damaged.mods.resolve(PackMerge.JOURNAL)) && damaged.clean(), "forget drops the record");
         check(tree(damaged.pack).equals(before), "damaged journal changed nothing");
     }
 
