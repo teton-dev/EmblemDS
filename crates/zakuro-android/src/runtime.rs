@@ -555,7 +555,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut second_rebuilds = 0u32;
     // development A/B switch: adb shell setprop debug.zakuro.second_readback 1
     let force_second_readback = platform::system_property(c"debug.zakuro.second_readback").as_deref() == Some("1");
-    let mut recall = crate::recall::Recall::new();
+    let mut recall = crate::recall::Recall::new(launch.recall_fate);
     // The main presenter while Android has taken its window away (app switch).
     let mut parked: Option<Surface> = None;
     let mut system: Option<System> = None;

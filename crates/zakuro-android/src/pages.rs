@@ -185,6 +185,70 @@ pub fn delta(memories: [&[u8]; MEMORIES], last: &mut Hashes) -> Changed {
     Changed { pages, raw }
 }
 
+/// a checkpoint as Recall Fate's trim sees it (recall.rs keeps the policy's limits)
+#[derive(Clone, Copy, Debug)]
+pub struct Held {
+    pub turn: u16,
+    pub bytes: usize,
+    /// compressed and readable, so it can be merged
+    pub ready: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Trim {
+    /// the oldest turn goes whole
+    OldestTurn,
+    /// the checkpoint at this index (an action's, in the only turn left) goes, merged into the
+    /// next, which keeps the chain from the turn's key whole
+    MergeAction(usize),
+    /// over the bytes, but nothing more can go: the turn's key and the newest checkpoint stay
+    Over,
+}
+
+/// what to drop next so the checkpoints (oldest first) keep to `max_turns` turns and, with
+/// `scratch` (the copy of memory and hashes kept beside them), to `max_bytes`; None when they do
+pub fn next_trim(held: &[Held], scratch: usize, max_turns: usize, max_bytes: usize) -> Option<Trim> {
+    let mut turns: Vec<u16> = held.iter().map(|h| h.turn).collect();
+    turns.dedup();
+    if turns.len() > max_turns {
+        return Some(Trim::OldestTurn);
+    }
+    if held.iter().map(|h| h.bytes).sum::<usize>() + scratch <= max_bytes {
+        return None;
+    }
+    if turns.len() > 1 {
+        return Some(Trim::OldestTurn);
+    }
+    // the only turn: index 0 is its key, the last the newest; an action's checkpoint between them
+    // goes into the next, both compressed (only the newest can still be compressing)
+    match held {
+        [_, older, newer, _, ..] if older.ready && newer.ready => Some(Trim::MergeAction(1)),
+        _ => Some(Trim::Over),
+    }
+}
+
+/// one delta for two following each other (the newer's pages winning), so the checkpoint between
+/// them can go while the chain still rebuilds the newer one. `sizes` are the memories' lengths,
+/// which tell how long each memory's last page is
+pub fn merge(older: &Pages, newer: &Pages, sizes: [usize; MEMORIES]) -> Result<Pages, String> {
+    let mut merged = std::collections::BTreeMap::new();
+    for pages in [older, newer] {
+        let Pages::Delta { pages, data } = pages else { return Err("only deltas can be merged, not a key".into()) };
+        let raw = lz4_flex::decompress_size_prepended(data).map_err(|e| format!("a checkpoint is damaged, {e}"))?;
+        let mut at = 0;
+        for &(m, p) in pages {
+            let size = *sizes.get(m as usize).ok_or("a checkpoint names a memory that is not there")?;
+            let start = p as usize * PAGE;
+            let len = size.min(start + PAGE).checked_sub(start).ok_or("a checkpoint names a page that is not there")?;
+            merged.insert((m, p), raw.get(at..at + len).ok_or("a checkpoint is short")?.to_vec());
+            at += len;
+        }
+    }
+    let pages: Vec<(u8, u32)> = merged.keys().copied().collect();
+    let raw: Vec<u8> = merged.into_values().flatten().collect();
+    Ok(Pages::Delta { pages, data: lz4_flex::compress_prepend_size(&raw) })
+}
+
 /// the memories at the end of a chain: a key, then the deltas after it, oldest first
 pub fn rebuild(chain: &[&Pages]) -> Result<Memories, String> {
     let Some(Pages::Key(key)) = chain.first() else { return Err("the checkpoint's turn has no key".into()) };
@@ -233,6 +297,67 @@ mod tests {
         assert_eq!(rebuild(&[&k, &d1, &d2, &d3]).unwrap(), now);
         assert!(rebuild(&[&d1]).is_err());
         assert!(k.bytes() < now.iter().map(Vec::len).sum::<usize>());
+    }
+
+    const MB: usize = 1 << 20;
+
+    fn held(turn: u16, mb: usize) -> Held {
+        Held { turn, bytes: mb * MB, ready: true }
+    }
+
+    #[test]
+    fn the_oldest_turn_goes_past_the_turns() {
+        let kept = [held(1, 24), held(1, 5), held(2, 24), held(3, 24)];
+        assert_eq!(next_trim(&kept, 0, 3, 512 * MB), None);
+        assert_eq!(next_trim(&kept, 0, 2, 512 * MB), Some(Trim::OldestTurn));
+    }
+
+    /// checkpoints still compressing and the copy of memory beside them count against the bytes
+    #[test]
+    fn compressing_checkpoints_and_scratch_count() {
+        let mut kept = vec![held(1, 200), held(2, 200)];
+        assert_eq!(next_trim(&kept, 0, 5, 512 * MB), None);
+        assert_eq!(next_trim(&kept, 135 * MB, 5, 512 * MB), Some(Trim::OldestTurn), "the copy of memory kept for the next key");
+        kept.push(Held { turn: 3, bytes: 135 * MB, ready: false });
+        assert_eq!(next_trim(&kept, 0, 5, 512 * MB), Some(Trim::OldestTurn), "a key still compressing");
+    }
+
+    /// one turn over the bytes loses its oldest action, never its key or newest checkpoint
+    #[test]
+    fn one_turn_over_the_bytes_loses_its_oldest_action() {
+        let kept = [held(4, 24), held(4, 100), held(4, 100), held(4, 100)];
+        assert_eq!(next_trim(&kept, 0, 5, 300 * MB), Some(Trim::MergeAction(1)));
+        assert_eq!(next_trim(&kept, 0, 5, 400 * MB), None);
+        // only the key, one action and the newest (still compressing): nothing can go
+        let few = [held(4, 24), held(4, 100), Held { turn: 4, bytes: 200 * MB, ready: false }];
+        assert_eq!(next_trim(&few, 0, 5, 300 * MB), Some(Trim::Over));
+        assert_eq!(next_trim(&few[..2], 0, 5, 100 * MB), Some(Trim::Over));
+        // a lost checkpoint cannot be merged
+        let lost = [held(4, 24), Held { turn: 4, bytes: 0, ready: false }, held(4, 300), held(4, 1)];
+        assert_eq!(next_trim(&lost, 0, 5, 300 * MB), Some(Trim::Over));
+    }
+
+    /// two deltas merged rebuild the newer checkpoint as the two did, the short last page too;
+    /// a key cannot be merged
+    #[test]
+    fn merged_deltas_rebuild_the_newer_checkpoint() {
+        let mut now: Memories = [vec![0u8; 10 * PAGE], vec![7u8; 3 * PAGE + 100], vec![1u8; PAGE], vec![2u8; 50]];
+        let sizes = now.each_ref().map(Vec::len);
+        let (k, mut last) = key(refs(&now));
+        now[0][5 * PAGE + 3] = 9;
+        now[1][3 * PAGE + 99] = 4;
+        let d1 = delta(refs(&now), &mut last).compress();
+        now[0][5 * PAGE + 3] = 6; // the same page again: the newer wins
+        now[3][10] = 8;
+        let d2 = delta(refs(&now), &mut last).compress();
+        let merged = merge(&d1, &d2, sizes).unwrap();
+        assert_eq!(merged.changed(), [1, 1, 0, 1]);
+        assert_eq!(rebuild(&[&k, &merged]).unwrap(), now);
+        now[2][0] = 3;
+        let d3 = delta(refs(&now), &mut last).compress();
+        assert_eq!(rebuild(&[&k, &merged, &d3]).unwrap(), now);
+        assert!(merge(&k, &d2, sizes).is_err());
+        assert!(merge(&d1, &d2, [0; MEMORIES]).is_err(), "pages past the memories");
     }
 
     /// the pool's hashes are each page's own, the short last page's too, and differ where one

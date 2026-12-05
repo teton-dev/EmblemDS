@@ -550,6 +550,11 @@ public final class Game extends NativeActivity {
                 }, () -> nativeCommand(RESUME),null,null,null);
         } catch(Exception e) { showNativeMessage(e.getMessage()); nativeCommand(RESUME); }
     }
+    /** Called by the native runtime at launch: Recall Fate saves battles only with this game's Naga's Tear layer on. */
+    public boolean recallFate() {
+        Exalt.Layer naga = Exalt.naga(this, getIntent().getStringExtra("game_id"));
+        return naga != null && naga.on;
+    }
     private String runtimeError;
     private volatile SaveArchive.Guard saveGuard;
     /** Called before the native runtime opens any save files. */
