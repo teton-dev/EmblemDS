@@ -1,4 +1,6 @@
-//! Naga's Tear introduction for Fire Emblem Awakening USA (00040000000A0500) rev0.
+//! Naga's Tear introduction for Fire Emblem Awakening USA (00040000000A0500) and EUR
+//! (000400000009F100) rev0. Their scripts are the same bytes; the messages and the icon sheet are
+//! per language folder (`languages`), each written with Naga's Tear's English text.
 //!
 //! Builds, from the user's own decrypted dump, the RomFS layer that adds the game-side part of the
 //! Naga's Tear introduction (NAGA_TEAR_PLAN.md, NT-02/NT-03):
@@ -8,7 +10,7 @@
 //!   Naga's Tear. A new script function `bev::NagaTear` returns at once when the flag is set;
 //!   otherwise it suspends the world map, plays Robin and Chrom's conversation (`ev::Talk`), shows
 //!   the two tutorial boxes (`ev::TutorialDialogMustShow`), sets the flag and resumes the map.
-//! - `m/E/GMAP.bin.lz`: the world map's messages, plus the conversation and the two boxes.
+//! - `m/<language>/GMAP.bin.lz`: the world map's messages, plus the conversation and the two boxes.
 //!
 //! - The trigger is data too: `Command.cmb` also gets `bev::GMAP_ON_<chapter>` for every chapter
 //!   script without an arrival scene of its own (all but 004, 007, 010, 011), each running
@@ -31,7 +33,18 @@ use crate::lz;
 
 use std::path::Path;
 
-use crate::USA;
+use crate::{EUR, USA};
+
+/// The language folders a release has (`m/<L>/`, `systems/icon_<L>`), the one the console's
+/// language picks being the one the game reads: USA's English (E); EUR's English (U), French,
+/// German, Italian and Spanish. None for a title that isn't Awakening.
+pub fn languages(program_id: u64) -> Option<&'static [&'static str]> {
+    match program_id {
+        USA => Some(&["E"]),
+        EUR => Some(&["U", "F", "G", "I", "S"]),
+        _ => None,
+    }
+}
 
 /// "G_ナーガの涙" in Shift-JIS: global flags must start with "G_" (ev::FlagEntryGlobal checks).
 pub const FLAG: &[u8] = b"G_\x83\x69\x81\x5B\x83\x4B\x82\xCC\x97\xDC";
@@ -184,7 +197,7 @@ pub fn gmap_messages(original: &[u8]) -> Result<Vec<u8>, String> {
     Ok(archive.write())
 }
 
-pub fn build(files: &[String], read: &dyn Fn(&str) -> Result<Vec<u8>, String>, out: &Path) -> Result<(), String> {
+pub fn build(files: &[String], read: &dyn Fn(&str) -> Result<Vec<u8>, String>, out: &Path, languages: &[&str]) -> Result<(), String> {
     // the chapters whose script has no arrival scene of its own
     let mut arrivals = Vec::new();
     let mut own = Vec::new(); // chapters with a scene of their own: the call goes in front of it
@@ -202,24 +215,28 @@ pub fn build(files: &[String], read: &dyn Fn(&str) -> Result<Vec<u8>, String>, o
     }
     arrivals.sort();
     let command = command_script(&read("scripts/Command.cmb")?, &arrivals)?;
-    let gmap = lz::unpack(&read("m/E/GMAP.bin.lz")?)?;
-    let gmap = gmap_messages(&gmap)?;
     // check what was written reads back as meant
     let script = cmb::Script::parse(&command).map_err(|e| e.to_string())?;
     let added = script.find(FUNCTION).ok_or("bev::NagaTear missing after writing")?;
-    let archive = mess::Archive::parse(&gmap).map_err(|e| e.to_string())?;
-    for (mid, text) in [(MID_INTRO, INTRO), (MID_OBTAINED, OBTAINED), (MID_TUTORIAL, TUTORIAL)] {
-        let i = archive.find(mid.as_bytes()).ok_or(format!("{mid} missing after writing"))?;
-        if archive.text(i).as_deref() != Some(text) {
-            return Err(format!("{mid} reads back differently"));
+    let mut written = vec![("scripts/Command.cmb".to_owned(), command.clone())];
+    for language in languages {
+        let path = format!("m/{language}/GMAP.bin.lz");
+        let gmap = gmap_messages(&lz::unpack(&read(&path)?)?).map_err(|e| format!("{path}: {e}"))?;
+        let archive = mess::Archive::parse(&gmap).map_err(|e| e.to_string())?;
+        for (mid, text) in [(MID_INTRO, INTRO), (MID_OBTAINED, OBTAINED), (MID_TUTORIAL, TUTORIAL)] {
+            let i = archive.find(mid.as_bytes()).ok_or(format!("{path}: {mid} missing after writing"))?;
+            if archive.text(i).as_deref() != Some(text) {
+                return Err(format!("{path}: {mid} reads back differently"));
+            }
         }
-    }
-    let packed = lz::lz11(&gmap, 64);
-    if lz::unpack(&packed)? != gmap {
-        return Err("GMAP.bin.lz does not unpack to what was packed".into());
+        let packed = lz::lz11(&gmap, 64);
+        if lz::unpack(&packed)? != gmap {
+            return Err(format!("{path} does not unpack to what was packed"));
+        }
+        written.push((path, packed));
     }
     let romfs = out.join("romfs");
-    for (path, bytes) in [("scripts/Command.cmb", &command), ("m/E/GMAP.bin.lz", &packed)] {
+    for (path, bytes) in &written {
         let file = romfs.join(path);
         std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
         std::fs::write(&file, bytes).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -251,16 +268,24 @@ pub fn build(files: &[String], read: &dyn Fn(&str) -> Result<Vec<u8>, String>, o
     Ok(())
 }
 
-/// Recall Fate's clock icon (icons.rs): `systems/icon_E.ctpk.lz`, and with an HD pack its sheet
-/// for the new menu.tga in `textures/`.
-pub fn build_icons(read: &dyn Fn(&str) -> Result<Vec<u8>, String>, out: &Path, hd: Option<&Path>) -> Result<(), String> {
-    let ctpk = lz::unpack(&read("systems/icon_E.ctpk.lz")?)?;
-    let icons = icons::build(&ctpk)?;
+/// Recall Fate's clock icon (icons.rs): `systems/icon_<language>.ctpk.lz` for each language, and
+/// with an HD pack its sheet for the new menu.tga in `textures/`.
+pub fn build_icons(read: &dyn Fn(&str) -> Result<Vec<u8>, String>, out: &Path, hd: Option<&Path>, languages: &[&str]) -> Result<(), String> {
+    for language in languages {
+        build_icon(read, out, hd, language)?;
+    }
+    Ok(())
+}
+
+fn build_icon(read: &dyn Fn(&str) -> Result<Vec<u8>, String>, out: &Path, hd: Option<&Path>, language: &str) -> Result<(), String> {
+    let path = format!("systems/icon_{language}.ctpk.lz");
+    let ctpk = lz::unpack(&read(&path)?)?;
+    let icons = icons::build(&ctpk).map_err(|e| format!("{path}: {e}"))?;
     let packed = lz::lz13(&icons.ctpk);
     if lz::unpack(&packed)? != icons.ctpk {
-        return Err("icon_E.ctpk.lz does not unpack to what was packed".into());
+        return Err(format!("{path} does not unpack to what was packed"));
     }
-    let file = out.join("romfs/systems/icon_E.ctpk.lz");
+    let file = out.join("romfs").join(&path);
     std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(&file, &packed).map_err(|e| format!("{}: {e}", file.display()))?;
     println!("{} ({} bytes): menu.tga 256x512, the clock at {:?}", file.display(), packed.len(), icons::CLOCK_CELL);
@@ -300,9 +325,8 @@ mod tests {
 
 /// The whole layer from the game: the scripts, the messages and the icon sheet (no HD sheet).
 pub fn layer(title: &zakuro_fs::Title, out: &Path) -> Result<(), String> {
-    if title.program_id() != USA {
-        return Err(format!("{:016X} is not Fire Emblem Awakening USA (00040000000A0500)", title.program_id()));
-    }
+    let languages = languages(title.program_id())
+        .ok_or_else(|| format!("{:016X} is not Fire Emblem Awakening (USA 00040000000A0500 or EUR 000400000009F100)", title.program_id()))?;
     let romfs = title.romfs.as_ref().ok_or("the game has no RomFS")?;
     let read = |path: &str| -> Result<Vec<u8>, String> {
         let file = romfs.lookup(path).map_err(|e| format!("{path}: {e}"))?;
@@ -310,6 +334,6 @@ pub fn layer(title: &zakuro_fs::Title, out: &Path) -> Result<(), String> {
     };
     let mut files = Vec::new();
     all_files(romfs, &romfs.root().map_err(|e| e.to_string())?, "", &mut files);
-    build(&files, &read, out)?;
-    build_icons(&read, out, None)
+    build(&files, &read, out, languages)?;
+    build_icons(&read, out, None, languages)
 }
