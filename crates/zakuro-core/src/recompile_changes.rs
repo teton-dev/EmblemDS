@@ -47,7 +47,7 @@ impl Changes {
             _ => Vec::new(),
         };
         if let (Some(layered), Some(game)) = (&title.layered, &title.romfs) {
-            for (path, bytes) in layered.modded_files(|path| is_module(path) && game.lookup(path).is_ok()) {
+            for (path, bytes) in mods_modules(layered, |path| is_module(path) && game.lookup(path).is_ok()) {
                 modules.retain(|(at, _)| !at.eq_ignore_ascii_case(&path));
                 modules.push((path, bytes));
             }
@@ -71,7 +71,7 @@ impl Changes {
 /// that version's bytes, with the mods over the update when there are any.
 fn update_modules(update: &zakuro_fs::Title, game: &zakuro_fs::RomFs) -> Vec<(String, Vec<u8>)> {
     let Some(romfs) = &update.romfs else { return Vec::new() };
-    let modded: Vec<(String, Vec<u8>)> = update.layered.as_ref().map(|layered| layered.modded_files(is_module)).unwrap_or_default();
+    let modded: Vec<(String, Vec<u8>)> = update.layered.as_ref().map(|layered| mods_modules(layered, is_module)).unwrap_or_default();
     let mut modules = Vec::new();
     let Ok(root) = romfs.root() else { return modules };
     let mut pending = vec![(String::new(), root)];
@@ -92,6 +92,16 @@ fn update_modules(update: &zakuro_fs::Title, game: &zakuro_fs::RomFs) -> Vec<(St
         }
     }
     modules
+}
+
+/// the modules a layer's mods put in, the ones wanted takes. none when one can't be read: its
+/// bytes are not there to recompile, so the game's own are, which the interpreter runs past when
+/// the mod's differ.
+fn mods_modules(layered: &zakuro_fs::layered::Layered, wanted: impl Fn(&str) -> bool) -> Vec<(String, Vec<u8>)> {
+    layered.modded_files(wanted).unwrap_or_else(|error| {
+        log::error!("mods: the mods' modules can't be read, recompiling the game's: {error}");
+        Vec::new()
+    })
 }
 
 /// whether the RomFS file at path is code 3dsrecomp reads, a CRO module or
