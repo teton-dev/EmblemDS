@@ -553,6 +553,8 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let mut second_join_tried = false;
     // how often this second-display window's surface was rebuilt after a present error
     let mut second_rebuilds = 0u32;
+    // which of Game's second-display surfaces `second` draws to (closeSecondDisplay names it)
+    let mut second_generation = 0i32;
     // development A/B switch: adb shell setprop debug.zakuro.second_readback 1
     let force_second_readback = platform::system_property(c"debug.zakuro.second_readback").as_deref() == Some("1");
     let mut recall = crate::recall::Recall::new();
@@ -859,8 +861,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 _ => {}
             }
         }
-        if let Some(window) = bridge::second_surface() {
+        if let Some((window, generation)) = bridge::second_surface() {
             second = None;
+            second_generation = generation;
             second_join_tried = false;
             second_rebuilds = 0;
             if settings.dual_display {
@@ -886,8 +889,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                     match made {
                         Ok(external) => second = Some(external),
                         Err(error) => {
-                            platform::message(app, &format!("Second display unavailable: {error}"));
-                            platform::close_second_display(app);
+                            platform::close_second_display(app, second_generation, &format!("Second display unavailable: {error}"));
                         }
                     }
                 }
@@ -920,8 +922,7 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                             match Surface::new(window, &external_settings, driver.entry.clone()) {
                                 Ok(again) => second = Some(again),
                                 Err(error) => {
-                                    platform::message(app, &format!("Second display unavailable: {error}"));
-                                    platform::close_second_display(app);
+                                    platform::close_second_display(app, second_generation, &format!("Second display unavailable: {error}"));
                                     if let Some(main) = &mut surface {
                                         main.configure(&geometry::display(&settings, false, false));
                                     }
@@ -1217,10 +1218,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                                 Some(Err(rebuild)) => format!("{error}; rebuilding it failed: {rebuild}"),
                                 _ => error.to_string(),
                             };
-                            platform::message(app, &format!("Second display disconnected: {reason}"));
                             s.configure(&geometry::display(&settings, false, false));
                             bridge::clear_input();
-                            platform::close_second_display(app);
+                            platform::close_second_display(app, second_generation, &format!("Second display disconnected: {reason}"));
                         }
                     }
                 }
