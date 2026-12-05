@@ -175,12 +175,160 @@ public final class ZipSourceCheck {
         Map<String, List<String>> keys = PackMerge.installed(installed.toFile());
         check(keys.size() == 2, "layer pictures are not the pack's: " + keys.keySet());
         check(keys.containsKey(PackMerge.key(picture("AA").replace("_AA_", "_00000000000000AA_"))), "installed key");
-        int removed = PackMerge.removeKeys(installed.toFile(), new HashSet<>(Collections.singletonList(PackMerge.key(picture("00000000000000AA")))));
-        check(removed == 1 && !Files.exists(installed.resolve("Old/Deep")), "overwritten picture removed with its emptied folder");
-        check(Files.exists(installed.resolve("Old/" + picture("00000000000000EE"))), "other pictures stay");
-        check(Files.exists(installed.resolve(PackMerge.LAYERS + "/Naga/" + picture("00000000000000BB"))), "layer pictures stay");
+        packAdd(Files.createDirectory(dir.resolve("add")));
 
         System.out.println("ZIP source and pack merge checks passed: " + checks + " checks.");
+    }
+
+    // ---- adding to an installed pack in place (PackMerge.add, recover) ----
+    private static final String AA = picture("00000000000000AA");
+    /** Process death right after a rename: nothing in PackMerge may catch it. */
+    private static final class Crash extends Error { }
+    /** Renames like the app, counting them; fails rename number failBefore once (the undo's renames work), or dies after number crashAfter. */
+    private static final class Steps implements GameImport.Mover {
+        int failBefore; final int crashAfter; int done;
+        Steps(int failBefore, int crashAfter) { this.failBefore = failBefore; this.crashAfter = crashAfter; }
+        public void move(File from, File to) throws IOException {
+            if (done == failBefore) { failBefore = -1; throw new IOException("rename " + done + " failed"); }
+            GameImport.MOVE.move(from, to);
+            if (done++ == crashAfter) throw new Crash();
+        }
+    }
+    /** One add's folders: the game's mods folder (pack in textures) and the stage, with the staged pack in it. */
+    private static final class Case {
+        final Path mods, pack, stage, staged; final List<String> removed;
+        Case(Path base, boolean installed, boolean overwrite) throws IOException {
+            mods = Files.createDirectories(base.resolve("mods")); pack = mods.resolve("textures");
+            stage = base.resolve("stage"); staged = Files.createDirectories(stage.resolve("data/mods/" + TITLE + "/textures"));
+            if (installed) {
+                write(pack, "UI/" + AA, "old AA");
+                write(pack, "Other/Deep/" + AA.replace("64x64", "32x32"), "old AA, second picture"); // one texture, two files
+                write(pack, "UI/" + picture("00000000000000CC"), "old CC");
+                write(pack, "pack.json", "old json");
+                write(pack, PackMerge.LAYERS + "/Naga/" + picture("00000000000000BB"), "layer BB");
+            }
+            // the new pack spells UI in lower case, as a pack made elsewhere may
+            if (overwrite || !installed) { write(staged, "ui/" + AA, "new AA"); write(staged, "pack.json", "new json"); }
+            write(staged, "ui/" + picture("00000000000000DD"), "new DD");
+            write(staged, "Fresh/Deeper/" + picture("00000000000000EE"), "new EE");
+            removed = new ArrayList<>();
+            if (installed && overwrite) {
+                Map<String, List<String>> keys = PackMerge.installed(pack.toFile());
+                for (String key : new String[]{PackMerge.key(AA), PackMerge.key("pack.json")}) removed.addAll(keys.get(key));
+            }
+        }
+        void add(GameImport.Mover move, boolean[] uncertain) throws IOException {
+            PackMerge.add(mods.toFile(), stage.toFile(), staged.toFile(), removed, move, uncertain);
+        }
+        boolean clean() {
+            for (String name : new String[]{PackMerge.JOURNAL, PackMerge.DONE, PackMerge.JOURNAL + ".tmp"})
+                if (Files.exists(mods.resolve(name))) return false;
+            return true;
+        }
+    }
+    private static void write(Path root, String path, String text) throws IOException {
+        Path file = root.resolve(path); Files.createDirectories(file.getParent());
+        Files.write(file, text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+    /** A folder's files and folders by path (folders end in /), each file with its text. */
+    private static Map<String, String> tree(Path root) throws IOException {
+        Map<String, String> out = new TreeMap<>();
+        if (!Files.exists(root)) return out;
+        try (java.util.stream.Stream<Path> walk = Files.walk(root)) {
+            for (Path path : (Iterable<Path>) walk::iterator) {
+                if (path.equals(root)) continue;
+                String name = root.relativize(path).toString().replace('\\', '/');
+                out.put(Files.isDirectory(path) ? name + "/" : name, Files.isDirectory(path) ? "" : new String(Files.readAllBytes(path), java.nio.charset.StandardCharsets.UTF_8));
+            }
+        }
+        return out;
+    }
+    private static Path fresh(Path dir, String name) throws IOException {
+        Path base = dir.resolve(name);
+        if (Files.exists(base)) GameImport.remove(base.toFile());
+        return Files.createDirectories(base);
+    }
+
+    private static void packAdd(Path dir) throws Exception {
+        // what Skip and Overwrite make: the result the old copy-and-merge gave on the same packs
+        Map<String, String> skip = tree(new Case(fresh(dir, "expect"), true, false).pack);
+        skip.put("UI/" + picture("00000000000000DD"), "new DD");
+        skip.put("Fresh/", ""); skip.put("Fresh/Deeper/", ""); skip.put("Fresh/Deeper/" + picture("00000000000000EE"), "new EE");
+        Map<String, String> overwrite = new TreeMap<>(skip);
+        overwrite.put("UI/" + AA, "new AA"); overwrite.put("pack.json", "new json");
+        // the second picture of the replaced texture goes, and with it the folders it emptied
+        overwrite.remove("Other/"); overwrite.remove("Other/Deep/"); overwrite.remove("Other/Deep/" + AA.replace("64x64", "32x32"));
+
+        for (boolean over : new boolean[]{false, true}) {
+            String mode = over ? "overwrite" : "skip";
+            Map<String, String> expected = over ? overwrite : skip;
+            Case done = new Case(fresh(dir, "whole"), true, over); boolean[] uncertain = {false};
+            Steps counted = new Steps(-1, -1);
+            done.add(counted, uncertain);
+            check(tree(done.pack).equals(expected), mode + ": pack after the add " + tree(done.pack));
+            check(!Files.exists(done.stage) && done.clean() && !uncertain[0], mode + ": stage and journal gone");
+            // journal in, each removed picture out (Overwrite: 3), each new entry in (Skip: UI/DD and Fresh; Overwrite: also
+            // UI/AA and pack.json), journal to DONE. Nothing of the installed pack is copied or moved besides.
+            int steps = counted.done;
+            check(steps == (over ? 1 + 3 + 4 + 1 : 1 + 2 + 1), mode + ": renames " + steps);
+
+            for (int step = 0; step < steps; step++) {
+                final int n = step;
+                // a rename fails: everything is put back at once
+                Case failed = new Case(fresh(dir, "fail"), true, over);
+                Map<String, String> before = tree(failed.pack), stagedBefore = tree(failed.staged);
+                rejects(() -> failed.add(new Steps(n, -1), new boolean[1]), "rename " + n + " failed", mode + ": failing rename " + n);
+                check(tree(failed.pack).equals(before) && tree(failed.staged).equals(stagedBefore) && failed.clean(), mode + ": failed rename " + n + " undone: " + tree(failed.pack) + " staged " + tree(failed.staged) + " vs " + stagedBefore);
+
+                // the app dies after a rename: recovery undoes it, or finishes it once the journal is DONE
+                Case died = new Case(fresh(dir, "crash"), true, over);
+                try { died.add(new Steps(-1, n), new boolean[1]); throw new AssertionError("no crash at " + n); } catch (Crash expectedCrash) { }
+                PackMerge.recover(died.mods.toFile(), GameImport.MOVE);
+                Map<String, String> after = tree(died.pack);
+                check(after.equals(n == steps - 1 ? expected : before), mode + ": recovered after rename " + n + ": " + after);
+                check(!Files.exists(died.stage) && died.clean(), mode + ": recovery after rename " + n + " cleans up");
+                PackMerge.recover(died.mods.toFile(), GameImport.MOVE);
+                check(tree(died.pack).equals(after), mode + ": recovering twice changes nothing");
+
+                // ... and dies again while recovering: the next recovery still ends in the same state
+                for (int m = 0; ; m++) {
+                    Case twice = new Case(fresh(dir, "twice"), true, over);
+                    try { twice.add(new Steps(-1, n), new boolean[1]); } catch (Crash expectedCrash) { }
+                    try { PackMerge.recover(twice.mods.toFile(), new Steps(-1, m)); }
+                    catch (Crash again) {
+                        PackMerge.recover(twice.mods.toFile(), GameImport.MOVE);
+                        check(tree(twice.pack).equals(after) && twice.clean(), mode + ": died in recovery step " + m + " after rename " + n);
+                        continue;
+                    }
+                    break; // recovery made fewer than m renames
+                }
+            }
+        }
+
+        // no pack yet: the staged pack is moved in whole (one rename besides the journal's)
+        Case first = new Case(fresh(dir, "first"), false, false); Steps counted = new Steps(-1, -1);
+        Map<String, String> staged = tree(first.staged);
+        first.add(counted, new boolean[1]);
+        check(tree(first.pack).equals(staged) && counted.done == 3 && first.clean(), "first pack moved in whole");
+
+        // the pack changed after it was inspected (a picture Skip should have left out is now in the way): nothing changes
+        Case changed = new Case(fresh(dir, "changed"), true, false);
+        write(changed.staged, "UI/" + picture("00000000000000CC"), "clash not seen");
+        Map<String, String> before = tree(changed.pack);
+        rejects(() -> changed.add(GameImport.MOVE, new boolean[1]), "changed while importing", "staged picture over an installed one");
+        check(tree(changed.pack).equals(before) && changed.clean(), "changed pack left as it was");
+
+        // a damaged journal is refused, not followed
+        Case damaged = new Case(fresh(dir, "damaged"), true, false);
+        Files.write(damaged.mods.resolve(PackMerge.JOURNAL), new byte[]{0x5A, 0x50, 0x41});
+        rejects(() -> PackMerge.recover(damaged.mods.toFile(), GameImport.MOVE), "damaged", "truncated journal");
+        rejects(() -> damaged.add(GameImport.MOVE, new boolean[1]), "could not be undone", "add over a journal left behind");
+        try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(damaged.mods.resolve(PackMerge.JOURNAL)))) {
+            out.writeInt(0x5A504131); out.writeUTF(damaged.stage.toAbsolutePath().toString()); out.writeUTF("data");
+            out.writeInt(1); out.writeUTF("../../outside.png"); out.writeInt(0);
+        }
+        rejects(() -> PackMerge.recover(damaged.mods.toFile(), GameImport.MOVE), "Bad path", "journal path out of the pack");
+        check(tree(damaged.pack).equals(before), "damaged journal changed nothing");
     }
 
     /** ZIPs made to exhaust memory or storage: each is refused before it can, with nothing left in the temporary folder. */
