@@ -73,6 +73,9 @@ pub enum FsError {
     #[error("malformed RomFS: {0}")]
     BadRomFs(&'static str),
 
+    #[error("malformed RomFS: {problem} (entry 0x{offset:X})")]
+    BadRomFsEntry { problem: &'static str, offset: u32 },
+
     #[error("path not found in RomFS: {0}")]
     PathNotFound(String),
 
