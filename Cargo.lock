@@ -4713,6 +4713,7 @@ dependencies = [
  "lz4_flex",
  "ndk",
  "ndk-sys",
+ "png",
  "raw-window-handle",
  "rayon",
  "recomp3ds",

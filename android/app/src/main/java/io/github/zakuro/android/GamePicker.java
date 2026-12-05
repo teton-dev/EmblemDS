@@ -226,11 +226,14 @@ public final class GamePicker extends Activity implements DisplayManager.Display
                     else handler.post(() -> { if (!isDestroyed()) refreshCarts(); });
                 }, "emblem-cart-art").start();
             }
-            if (id != null && !Backdrop.extracted(this, id)) {
+            // not read yet, or read before the game's texture pack changed (shown meanwhile)
+            if (id != null && !Backdrop.current(this, id)) {
                 Context app = getApplicationContext();
                 new Thread(() -> {
                     if (Backdrop.extract(app, id) == null) handler.post(() -> {
                         if (isDestroyed() || starting) return;
+                        // the old pictures may still be on screen: dropped, not recycled
+                        backdrops.remove(id); logos.remove(id); details.remove(id);
                         loadArt();
                         showGame();
                         if (listColumn != null && !moving && confirmMove == null) fillList();

@@ -145,6 +145,31 @@ impl Picture {
         Some(Picture { width: texture.width, height: texture.height, rgba: crate::cart_art::decode(texture)? })
     }
 
+    /// The picture `by` times smaller, each pixel the average of `by` x `by`, the colours weighed by their
+    /// alpha so clear pixels don't darken the edges.
+    fn shrink(&self, by: u32) -> Picture {
+        if by <= 1 { return self.clone(); }
+        let (w, h, by) = ((self.width / by).max(1), (self.height / by).max(1), by as usize);
+        let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let (mut sum, mut alpha, mut n) = ([0u64; 3], 0u64, 0u64);
+                for dy in 0..by {
+                    for dx in 0..by {
+                        let (sx, sy) = ((x * by + dx).min(self.width as usize - 1), (y * by + dy).min(self.height as usize - 1));
+                        let p = &self.rgba[(sy * self.width as usize + sx) * 4..][..4];
+                        for c in 0..3 { sum[c] += p[c] as u64 * p[3] as u64; }
+                        alpha += p[3] as u64;
+                        n += 1;
+                    }
+                }
+                let colour = |c: usize| if alpha == 0 { 0 } else { (sum[c] / alpha) as u8 };
+                rgba.extend_from_slice(&[colour(0), colour(1), colour(2), (alpha / n) as u8]);
+            }
+        }
+        Picture { width: w, height: h, rgba }
+    }
+
     /// The `w` x `h` rectangle at the top left (a top screen picture is 400x240 in a 512x256 texture).
     fn crop(&self, w: u32, h: u32) -> Picture {
         let (w, h) = (w.min(self.width), h.min(self.height));
@@ -242,8 +267,8 @@ struct Source {
     texture: &'static str,
 }
 
-/// What the picker shows for a game: its backdrop, and its logo (None: the game's title screen wordmark,
-/// read as Logo does).
+/// What the picker shows for a game: its backdrop, and its logo (None: the title screen's picture
+/// "titleUpper", cut to the wordmark, as Logo does).
 struct Art {
     backdrop: Source,
     logo: Option<Source>,
@@ -274,24 +299,79 @@ fn art(program_id: u64) -> Option<Art> {
     })
 }
 
-/// The named texture of an unpacked CTPK or BCH, decoded.
-fn find(file: &[u8], texture: &str) -> Option<Picture> {
-    let textures = if file.starts_with(b"CTPK") { ctpk_textures(file) } else { bch_textures(file) };
-    Picture::of(textures.iter().find(|t| t.name.eq_ignore_ascii_case(texture) || t.name.trim_end_matches(".tga").eq_ignore_ascii_case(texture))?)
+/// Where the picker's pictures come from: the game's own textures, or the pictures a texture pack draws in
+/// their place (when it has them).
+pub enum Look<'p> {
+    Own,
+    Pack(&'p zakuro_gpu::pack::Pack),
 }
 
-/// Reads a game's backdrop and logo with `read_file` (a RomFS path to its unpacked bytes). Either may be
-/// missing: the picker then does without it.
-pub fn read(program_id: u64, read_file: impl Fn(&str) -> Option<Vec<u8>>) -> Result<(Option<Picture>, Option<Picture>), String> {
-    let art = art(program_id).ok_or_else(|| format!("no backdrop is known for title {program_id:016X}"))?;
-    let backdrop = read_file(art.backdrop.file).and_then(|f| find(&f, art.backdrop.texture)).map(|p| p.crop(SCREEN.0, SCREEN.1));
-    let logo = match &art.logo {
-        Some(source) => read_file(source.file).and_then(|f| find(&f, source.texture)).and_then(|p| {
-            if art.logo_is_ink { p.ink_to_alpha().trim() } else { p.trim() }
-        }),
-        None => read_file("ui/title_E.ctpk.lz").and_then(|f| crate::logo::wordmark(&f, "titleUpper").ok())
-            .map(|(width, height, rgba)| Picture { width, height, rgba }),
+/// The largest logo kept: a pack's picture is halved until it fits (Backdrop.java reads at most 8 MiB).
+const LOGO_MAX: u32 = 2048;
+
+/// The named texture of an unpacked CTPK or BCH.
+fn texture<'a>(textures: &'a [Texture<'a>], name: &str) -> Option<&'a Texture<'a>> {
+    textures.iter().find(|t| t.name.eq_ignore_ascii_case(name) || t.name.trim_end_matches(".tga").eq_ignore_ascii_case(name))
+}
+
+fn textures(file: &[u8]) -> Vec<Texture<'_>> {
+    if file.starts_with(b"CTPK") { ctpk_textures(file) } else { bch_textures(file) }
+}
+
+/// The named texture of an unpacked CTPK or BCH, decoded.
+#[cfg(test)]
+fn find(file: &[u8], name: &str) -> Option<Picture> {
+    Picture::of(texture(&textures(file), name)?)
+}
+
+/// A texture as `look` shows it, and how many times the texture's size that picture is. None when the
+/// pack has no picture for it (matched as the renderer matches them: zakuro_gpu::pack) or its picture
+/// isn't a whole multiple of the texture's size.
+fn shown(t: &Texture, look: &Look) -> Option<(Picture, u32)> {
+    let pack = match look {
+        Look::Own => return Some((Picture::of(t)?, 1)),
+        Look::Pack(pack) => pack,
     };
+    let format = zakuro_gpu::texture::TextureFormat::from_raw(t.format);
+    let Some(material) = pack.find(t.data, format, t.width, t.height, &mut Vec::new()) else {
+        log::info!("EmblemDS: the texture pack has no picture for the {}x{} texture {}", t.width, t.height, t.name);
+        return None;
+    };
+    let hd = match material.read_now(u32::MAX) {
+        Ok(hd) => hd,
+        Err(error) => {
+            log::warn!("EmblemDS: the texture pack's picture {:016X} can't be read: {error}", material.hash());
+            return None;
+        }
+    };
+    let by = hd.width / t.width;
+    if by == 0 || hd.width != t.width * by || hd.height != t.height * by {
+        log::warn!("EmblemDS: the texture pack's {}x{} picture for the {}x{} texture {} isn't a multiple of it", hd.width, hd.height, t.width, t.height, t.name);
+        return None;
+    }
+    log::info!("EmblemDS: the texture {} ({}x{}) is drawn {by}x larger from the texture pack", t.name, t.width, t.height);
+    // the first level: the picture at its own size
+    let rgba = hd.texels[..hd.width as usize * hd.height as usize * 4].to_vec();
+    Some((Picture { width: hd.width, height: hd.height, rgba }, by))
+}
+
+/// Reads a game's backdrop and logo with `read_file` (a RomFS path to its unpacked bytes), as `look` shows
+/// them. Either may be missing: the picker then does without it (or, for a pack, uses the game's own). The
+/// backdrop comes out at the texture's own size whatever the look (it is blurred anyway), the logo as large as
+/// its picture.
+pub fn read(program_id: u64, read_file: impl Fn(&str) -> Option<Vec<u8>>, look: &Look) -> Result<(Option<Picture>, Option<Picture>), String> {
+    let art = art(program_id).ok_or_else(|| format!("no backdrop is known for title {program_id:016X}"))?;
+    let named = |file: &str, name: &str| read_file(file).and_then(|f| shown(texture(&textures(&f), name)?, look));
+    let backdrop = named(art.backdrop.file, art.backdrop.texture).map(|(p, by)| p.crop(SCREEN.0 * by, SCREEN.1 * by).shrink(by));
+    let logo = match &art.logo {
+        Some(source) => named(source.file, source.texture).and_then(|(p, _)| if art.logo_is_ink { p.ink_to_alpha().trim() } else { p.trim() }),
+        // the title screen's picture: the top screen in a larger texture, the rest padding
+        None => named("ui/title_E.ctpk.lz", "titleUpper").and_then(|(p, by)| p.crop(SCREEN.0 * by, SCREEN.1 * by).trim()),
+    };
+    let logo = logo.map(|mut logo| {
+        while logo.width > LOGO_MAX || logo.height > LOGO_MAX { logo = logo.shrink(2); }
+        logo
+    });
     Ok((backdrop, logo))
 }
 
@@ -313,8 +393,10 @@ mod jni_bridge {
 
     /// Writes the backdrop, blurred, to `backdrop` and the logo to `logo` (each removed when the game has
     /// none the picker can use), and the game's own details to `info`: its HOME Menu name and publisher,
-    /// product code and title ID, a `key=value` line each. An error only when the game file can't be read.
-    fn extract(rom: &Path, backdrop: &Path, logo: &Path, info: &Path) -> Result<(), String> {
+    /// product code and title ID, a `key=value` line each. With a texture pack (`textures`, a folder as the
+    /// game reads it), what the pack draws in their place goes to `hd_backdrop` and `hd_logo` (each removed
+    /// when the pack has no picture for it). An error only when the game file can't be read.
+    fn extract(rom: &Path, [backdrop, logo, info]: [&Path; 3], textures: Option<&Path>, [hd_backdrop, hd_logo]: [&Path; 2]) -> Result<(), String> {
         let title = zakuro_fs::Title::load(rom).map_err(|e| format!("The game file can't be read: {e}"))?;
         let smdh = title.exefs_file("icon").and_then(zakuro_fs::smdh::Smdh::parse);
         let clean = |s: &str| s.replace(['\n', '\r', '='], " ").trim().to_owned();
@@ -331,12 +413,19 @@ mod jni_bridge {
             let file = romfs.lookup(name).ok()?;
             exalt_mods::lz::unpack(title.read_romfs(&file, 0, file.data_size as usize)?).ok()
         };
-        let (picture, wordmark) = super::read(title.program_id(), read_file)?;
-        for (path, found) in [(backdrop, picture.map(|p| p.blurred(super::BLUR_RADIUS))), (logo, wordmark)] {
+        let (picture, wordmark) = super::read(title.program_id(), &read_file, &super::Look::Own)?;
+        let pack = textures.and_then(zakuro_gpu::pack::Pack::open);
+        let (hd_picture, hd_wordmark) = match &pack {
+            Some(pack) => super::read(title.program_id(), &read_file, &super::Look::Pack(pack))?,
+            None => (None, None),
+        };
+        let blur = |p: Option<super::Picture>| p.map(|p| p.blurred(super::BLUR_RADIUS));
+        for (path, found, hd) in [(backdrop, blur(picture), false), (logo, wordmark, false), (hd_backdrop, blur(hd_picture), true), (hd_logo, hd_wordmark, true)] {
             match found {
                 Some(p) => write(path, &p.bytes())?,
                 None => {
-                    log::warn!("EmblemDS: {} has no {} the picker can use", rom.display(), path.display());
+                    // a pack without a picture for it is usual: the picker shows the game's own
+                    if !hd { log::warn!("EmblemDS: {} has no {} the picker can use", rom.display(), path.display()); }
                     let _ = std::fs::remove_file(path);
                 }
             }
@@ -346,10 +435,15 @@ mod jni_bridge {
 
     /// Null when the game was read (each picture written when the game has it), else what went wrong.
     #[no_mangle]
-    pub extern "system" fn Java_io_github_zakuro_android_Backdrop_nativeExtract<'a>(mut env: JNIEnv<'a>, _: JClass<'a>, rom: JString<'a>, backdrop: JString<'a>, logo: JString<'a>, info: JString<'a>) -> jstring {
+    pub extern "system" fn Java_io_github_zakuro_android_Backdrop_nativeExtract<'a>(mut env: JNIEnv<'a>, _: JClass<'a>, rom: JString<'a>, backdrop: JString<'a>, logo: JString<'a>, info: JString<'a>, textures: JString<'a>, hd_backdrop: JString<'a>, hd_logo: JString<'a>) -> jstring {
+        // the picker's process starts no game: its log goes to logcat from here on
+        crate::platform::init_log();
         let text = |env: &mut JNIEnv<'a>, s: &JString<'a>| env.get_string(s).map(String::from).unwrap_or_default();
-        let [rom, backdrop, logo, info] = [&rom, &backdrop, &logo, &info].map(|s| PathBuf::from(text(&mut env, s)));
-        let result = std::panic::catch_unwind(|| extract(&rom, &backdrop, &logo, &info)).unwrap_or_else(|_| Err("Reading the game's backdrop failed unexpectedly.".to_owned()));
+        let [rom, backdrop, logo, info, textures, hd_backdrop, hd_logo] =
+            [&rom, &backdrop, &logo, &info, &textures, &hd_backdrop, &hd_logo].map(|s| PathBuf::from(text(&mut env, s)));
+        // no texture pack: an empty path
+        let textures = (!textures.as_os_str().is_empty()).then_some(textures.as_path());
+        let result = std::panic::catch_unwind(|| extract(&rom, [&backdrop, &logo, &info], textures, [&hd_backdrop, &hd_logo])).unwrap_or_else(|_| Err("Reading the game's backdrop failed unexpectedly.".to_owned()));
         match result {
             Ok(()) => std::ptr::null_mut(),
             Err(error) => env.new_string(error).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
@@ -443,8 +537,40 @@ mod tests {
         assert!(blurred.rgba.chunks(4).all(|p| p == [40, 80, 120, 255]));
     }
 
+    #[test]
+    fn a_texture_packs_picture_takes_the_textures_place() {
+        let file = ctpk([10, 20, 30, 255]);
+        let textures = ctpk_textures(&file);
+        let t = &textures[0];
+        let dir = std::env::temp_dir().join(format!("emblem-pack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // a picture twice the texture's size, named for it as Citra dumps them
+        let hash = zakuro_gpu::pack::hash(zakuro_gpu::pack::Hashing::Rows, t.data, zakuro_gpu::texture::TextureFormat::Rgba8, 8, 8, &mut Vec::new()).unwrap();
+        let mut texels = [200u8, 100, 50, 255].repeat(256);
+        texels[..4].copy_from_slice(&[0, 0, 0, 0]);
+        let png = std::fs::File::create(dir.join(format!("tex1_8x8_{hash:016X}_0.png"))).unwrap();
+        let mut encoder = png::Encoder::new(png, 16, 16);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.write_header().unwrap().write_image_data(&texels).unwrap();
+        let pack = zakuro_gpu::pack::Pack::open(&dir).unwrap();
+        let (hd, by) = shown(t, &Look::Pack(&pack)).unwrap();
+        assert_eq!((hd.width, hd.height, by), (16, 16, 2));
+        assert_eq!(&hd.rgba[4..8], &[200, 100, 50, 255]);
+        // shrunk back, the clear pixel lowers the alpha but doesn't darken the colour
+        let small = hd.shrink(2);
+        assert_eq!((small.width, small.height), (8, 8));
+        assert_eq!(&small.rgba[..4], &[200, 100, 50, 191]);
+        // a texture the pack has no picture for: the game's own is used instead (by the caller)
+        let other = ctpk([1, 2, 3, 255]);
+        assert!(shown(&ctpk_textures(&other)[0], &Look::Pack(&pack)).is_none());
+        let (own, by) = shown(&ctpk_textures(&other)[0], &Look::Own).unwrap();
+        assert_eq!((own.width, by, &own.rgba[..4]), (8, 1, &[1u8, 2, 3, 255][..]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Reads the backdrop and logo of real dumps as setup does: EMBLEM_DUMPS=path;path, EMBLEM_OUT=folder
-    /// (backdrop-N.bin, blurred-N.bin, logo-N.bin).
+    /// (backdrop-N.bin, blurred-N.bin, logo-N.bin). With EMBLEM_PACKS=folder;folder (a texture pack for each
+    /// dump, or empty), also what each pack draws in their place (hd-backdrop-N.bin, hd-logo-N.bin).
     #[test]
     #[ignore]
     fn real_dumps() {
@@ -456,12 +582,20 @@ mod tests {
                 let file = romfs.lookup(name).ok()?;
                 exalt_mods::lz::unpack(title.read_romfs(&file, 0, file.data_size as usize)?).ok()
             };
-            let (backdrop, logo) = read(title.program_id(), read_file).unwrap();
+            let (backdrop, logo) = read(title.program_id(), &read_file, &Look::Own).unwrap();
             let (backdrop, logo) = (backdrop.expect("a backdrop"), logo.expect("a logo"));
             eprintln!("{rom}: backdrop {}x{}, logo {}x{}", backdrop.width, backdrop.height, logo.width, logo.height);
             std::fs::write(format!("{out}/backdrop-{n}.bin"), backdrop.bytes()).unwrap();
             std::fs::write(format!("{out}/blurred-{n}.bin"), backdrop.blurred(BLUR_RADIUS).bytes()).unwrap();
             std::fs::write(format!("{out}/logo-{n}.bin"), logo.bytes()).unwrap();
+            let packs = std::env::var("EMBLEM_PACKS").unwrap_or_default();
+            let Some(pack) = packs.split(';').nth(n).filter(|p| !p.is_empty()) else { continue };
+            let pack = zakuro_gpu::pack::Pack::open(std::path::Path::new(pack)).expect("a texture pack");
+            let (backdrop, logo) = read(title.program_id(), &read_file, &Look::Pack(&pack)).unwrap();
+            for (name, found) in [("hd-backdrop", backdrop), ("hd-logo", logo)] {
+                eprintln!("{rom}: {name} {:?}", found.as_ref().map(|p| (p.width, p.height)));
+                if let Some(p) = found { std::fs::write(format!("{out}/{name}-{n}.bin"), p.bytes()).unwrap(); }
+            }
         }
     }
 
