@@ -363,7 +363,7 @@ public final class ExaltHome extends Activity {
                 }
                 try (java.io.InputStream in = app.getContentResolver().openInputStream(uri)) {
                     if (in == null) throw new java.io.IOException("Cannot read the chosen file.");
-                    head = SaveArchive.readUpTo(in, 4);
+                    head = Streams.readUpTo(in, 4);
                 }
                 if (slots.isEmpty()) throw new java.io.IOException("This game has no saves yet. Start the game and save once, or restore a full backup ZIP first.");
                 int guess = Math.max(-1, slots.indexOf(SaveArchive.suggestSlot(slots, name, head)));

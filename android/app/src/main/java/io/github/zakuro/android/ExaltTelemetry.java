@@ -212,7 +212,7 @@ final class ExaltTelemetry {
         try {
             Process p = new ProcessBuilder("logcat", "-b", "crash", "-d", "-v", "time").redirectErrorStream(true).start();
             String log;
-            try (InputStream in = p.getInputStream()) { log = new String(in.readAllBytes(), StandardCharsets.UTF_8); }
+            try (InputStream in = p.getInputStream()) { log = new String(Streams.readAll(in), StandardCharsets.UTF_8); }
             String last = Exalt.prefs(context).getString("telemetry_crash", "");
             String[] lines = log.split("\n");
             JSONObject crash = null;
@@ -308,7 +308,7 @@ final class ExaltTelemetry {
             c.setRequestProperty("X-Somniel-Key", key);
             try (OutputStream out = c.getOutputStream()) { out.write(body); }
             int code = c.getResponseCode();
-            try (InputStream in = code < 400 ? c.getInputStream() : c.getErrorStream()) { if (in != null) in.readAllBytes(); }
+            try (InputStream in = code < 400 ? c.getInputStream() : c.getErrorStream()) { if (in != null) Streams.readAll(in); }
             return code >= 500 ? -1 : code;
         } catch (Exception e) {
             return -1;

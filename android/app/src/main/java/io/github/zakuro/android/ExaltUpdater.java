@@ -296,6 +296,6 @@ final class ExaltUpdater {
 
     private static String get(String url, String accept) throws IOException {
         HttpURLConnection conn = open(url, accept);
-        try (InputStream in = conn.getInputStream()) { return new String(in.readAllBytes(), StandardCharsets.UTF_8); } finally { conn.disconnect(); }
+        try (InputStream in = conn.getInputStream()) { return new String(Streams.readAll(in), StandardCharsets.UTF_8); } finally { conn.disconnect(); }
     }
 }

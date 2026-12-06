@@ -113,7 +113,7 @@ final class SaveArchive {
                 copy(in, output, MAX_ZIP_BYTES); output.getFD().sync();
             }
             byte[] head;
-            try (InputStream first = Files.newInputStream(archive)) { head = readUpTo(first, 4); }
+            try (InputStream first = Files.newInputStream(archive)) { head = Streams.readUpTo(first, 4); }
             if (head.length < 4 || head[0] != 'P' || head[1] != 'K')
                 throw new IOException("This isn't a save backup ZIP. For one save file use Import one save file; for Azahar's save folder use Import saves from Azahar.");
             List<CentralEntry> entries = centralDirectory(archive);
@@ -193,8 +193,8 @@ final class SaveArchive {
             Path user = parent.resolve("user"), target = user.resolve("savedata").resolve(titleId).resolve(slot);
             long oldSize = Files.size(target);
             byte[] oldHead, newHead;
-            try (InputStream old = Files.newInputStream(target)) { oldHead = readUpTo(old, 4); }
-            try (InputStream chosen = Files.newInputStream(loose)) { newHead = readUpTo(chosen, 4); }
+            try (InputStream old = Files.newInputStream(target)) { oldHead = Streams.readUpTo(old, 4); }
+            try (InputStream chosen = Files.newInputStream(loose)) { newHead = Streams.readUpTo(chosen, 4); }
             if (isPmoc(oldHead) != isPmoc(newHead))
                 throw new IOException(isPmoc(newHead) ? "This is a Global file, not a chapter save, so it can't replace " + slot + "."
                         : slot + " is a Global file and this isn't one.");
@@ -261,7 +261,7 @@ final class SaveArchive {
             if (totals[1] == 0) throw new IOException("The Azahar save folder holds no save files.");
             if (metadata.size > 4096) throw new IOException("Unexpected Azahar save metadata size: " + metadata.size);
             try (InputStream in = Channels.newInputStream(source.open(metadata.id))) {
-                byte[] format = readUpTo(in, 4097);
+                byte[] format = Streams.readUpTo(in, 4097);
                 if (format.length == 0 || format.length > 4096) throw new IOException("Unexpected Azahar save metadata size: " + format.length);
                 Files.write(savedata.resolve(titleId + ".format"), format);
             }
@@ -288,14 +288,6 @@ final class SaveArchive {
     }
 
     private static final long MAX_RAW_BYTES = 16L * 1024 * 1024;
-
-    // InputStream.readNBytes needs API 33; the app supports API 30.
-    static byte[] readUpTo(InputStream in, int max) throws IOException {
-        byte[] buffer = new byte[max];
-        int total = 0, n;
-        while (total < max && (n = in.read(buffer, total, max - total)) > 0) total += n;
-        return Arrays.copyOf(buffer, total);
-    }
 
     // Plain copy of the live tree; symlinks are refused like everywhere else in this class.
     private static void copyTree(Path from, Path to) throws IOException {
