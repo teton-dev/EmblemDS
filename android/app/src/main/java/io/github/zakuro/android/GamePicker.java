@@ -37,6 +37,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
@@ -430,7 +431,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     }
 
     private void showStatus() {
-        if (statusName != null) statusName.setText(EmblemGames.ALL[game].name + " " + EmblemGames.ALL[game].regionTag());
+        if (statusName != null) statusName.setText(EmblemGames.ALL[game].name);
         String time = DateFormat.getTimeFormat(this).format(new Date()).replace(' ', '\u202F');
         Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         int level = battery == null ? -1 : battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
@@ -452,9 +453,11 @@ public final class GamePicker extends Activity implements DisplayManager.Display
             GameStorage.Place place = id == null ? null : GameStorage.place(this, id);
             String where = place == null ? null : place == GameStorage.Place.INTERNAL ? Showcase.INTERNAL
                     : place == GameStorage.Place.CARD ? "On microSD card" : "microSD card not in";
+            File version = id == null ? null : EmblemGames.version(this, id);
             showcase.show(new Showcase.Shown(entry, id, backdrop, id == null ? null : logos.get(id),
                     info == null ? null : info.get("name"), info == null ? null : info.get("publisher"),
-                    info == null ? null : info.get("product"), where, id != null && EmblemGames.launchFailed(this, id)));
+                    info == null ? null : info.get("product"), where, id != null && EmblemGames.launchFailed(this, id),
+                    id != null && GameSettings.hasTextures(version, id), id != null && GameSettings.hasMovies(version, id)));
         }
         showStatus();
     }
@@ -586,17 +589,10 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         Bitmap icon = id == null ? null : CartArt.icon(context, id);
         int size = dp(context, 32);
         if (logo != null) {
-            // the logo names the game, the release's tag under it; together as low as the neighbours
+            // the logo names the game
             picture.setImageBitmap(logo);
             picture.setAdjustViewBounds(true);
             cell.addView(picture, new LinearLayout.LayoutParams(-2, dp(context, 42)));
-            TextView tag = new TextView(context);
-            tag.setText(entry.regionTag());
-            tag.setTextColor(Glass.INK);
-            tag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            tag.setTypeface(Typeface.DEFAULT_BOLD);
-            tag.setGravity(Gravity.CENTER);
-            cell.addView(tag, new LinearLayout.LayoutParams(-2, -2));
         } else if (icon != null) {
             picture.setImageBitmap(icon);
             picture.getDrawable().setFilterBitmap(false);
@@ -604,7 +600,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         }
         if (logo == null) {
             TextView name = new TextView(context);
-            name.setText((chosen ? entry.name : EmblemGames.shortName(entry)) + " " + entry.regionTag());
+            name.setText(chosen ? entry.name : EmblemGames.shortName(entry));
             name.setTextColor(chosen ? Glass.INK : Glass.MUTED);
             name.setTextSize(TypedValue.COMPLEX_UNIT_SP, chosen ? 14 : 12);
             name.setTypeface(chosen ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);

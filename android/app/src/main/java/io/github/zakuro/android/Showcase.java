@@ -31,11 +31,12 @@ final class Showcase extends FrameLayout {
         final String id;
         final Bitmap backdrop, logo;
         final String name, publisher, product, place;
-        final boolean failed;
+        final boolean failed, hdTextures, hdMovies;
 
-        Shown(EmblemGames.Entry game, String id, Bitmap backdrop, Bitmap logo, String name, String publisher, String product, String place, boolean failed) {
+        Shown(EmblemGames.Entry game, String id, Bitmap backdrop, Bitmap logo, String name, String publisher, String product, String place, boolean failed,
+                boolean hdTextures, boolean hdMovies) {
             this.game = game; this.id = id; this.backdrop = backdrop; this.logo = logo; this.name = name; this.publisher = publisher;
-            this.product = product; this.place = place; this.failed = failed;
+            this.product = product; this.place = place; this.failed = failed; this.hdTextures = hdTextures; this.hdMovies = hdMovies;
         }
     }
 
@@ -44,7 +45,7 @@ final class Showcase extends FrameLayout {
     private final Glass.Ground[] groundArt = {new Glass.Ground(), new Glass.Ground()};
     private final ImageView logo;
     private final TextView title, name, publisher, legend;
-    private final LinearLayout chips;
+    private final ChipFlow chips;
     private final TextView brand, clock;
     private Shown shown;
 
@@ -99,8 +100,7 @@ final class Showcase extends FrameLayout {
         publisher.setSingleLine(true); publisher.setEllipsize(TextUtils.TruncateAt.END);
         publisher.setPadding(0, dp(2), 0, 0);
         pane.addView(publisher);
-        chips = new LinearLayout(c);
-        chips.setOrientation(LinearLayout.HORIZONTAL);
+        chips = new ChipFlow(c, dp(8), dp(8));
         LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-1, -2);
         cp.topMargin = dp(14);
         pane.addView(chips, cp);
@@ -118,7 +118,8 @@ final class Showcase extends FrameLayout {
     /** Shows a game (the same one again changes nothing). */
     void show(Shown next) {
         if (shown != null && shown.game == next.game && shown.id == next.id && shown.backdrop == next.backdrop && shown.logo == next.logo
-                && TextUtils.equals(shown.place, next.place) && shown.failed == next.failed) return;
+                && TextUtils.equals(shown.place, next.place) && shown.failed == next.failed
+                && shown.hdTextures == next.hdTextures && shown.hdMovies == next.hdMovies) return;
         boolean newGround = shown == null || shown.backdrop != next.backdrop;
         Shown previous = shown;
         shown = next;
@@ -145,6 +146,7 @@ final class Showcase extends FrameLayout {
         chips.removeAllViews();
         List<String[]> facts = new ArrayList<>();
         facts.add(new String[]{next.product != null && !next.product.isEmpty() ? next.product : next.game.code, ""});
+        facts.add(new String[]{next.game.regionBadge(), ""});
         if (next.id == null) facts.add(new String[]{"Not set up", ""});
         else {
             // only what is worth a glance: trouble, and files away from internal storage
@@ -152,12 +154,11 @@ final class Showcase extends FrameLayout {
             if (next.place != null && !next.place.equals(INTERNAL)) facts.add(new String[]{next.place, "gold"});
             if (next.game.wide != null) facts.add(new String[]{"16:9", ""});
             if (next.game.combat.length > 0) facts.add(new String[]{"60 fps combat", ""});
-            if (next.game.hdMovies) facts.add(new String[]{"HD movies", ""});
+            if (next.hdTextures) facts.add(new String[]{"HD textures", ""});
+            if (next.hdMovies) facts.add(new String[]{"HD Movies", ""});
         }
         for (String[] fact : facts) {
-            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
-            p.rightMargin = dp(8);
-            chips.addView(Glass.chip(getContext(), fact[0], !fact[1].isEmpty()), p);
+            chips.addView(Glass.chip(getContext(), fact[0], !fact[1].isEmpty()));
         }
         legend.setText((next.id == null ? "A  Set up" : "A  Play") + "      ◀ ▶  Game      B  Close");
     }
@@ -168,5 +169,36 @@ final class Showcase extends FrameLayout {
         for (View g : grounds) g.animate().cancel();
         logo.setImageDrawable(null);
         shown = null;
+    }
+
+    /** Chips left to right, wrapping to a new line instead of running off the screen. */
+    private static final class ChipFlow extends android.view.ViewGroup {
+        private final int hGap, vGap;
+
+        ChipFlow(Context c, int hGap, int vGap) { super(c); this.hGap = hGap; this.vGap = vGap; }
+
+        @Override protected void onMeasure(int widthSpec, int heightSpec) {
+            int width = MeasureSpec.getSize(widthSpec), x = 0, y = 0, line = 0;
+            for (int i = 0; i < getChildCount(); i++) {
+                View chip = getChildAt(i);
+                chip.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.AT_MOST), MeasureSpec.UNSPECIFIED);
+                if (x > 0 && x + chip.getMeasuredWidth() > width) { x = 0; y += line + vGap; line = 0; }
+                x += chip.getMeasuredWidth() + hGap;
+                line = Math.max(line, chip.getMeasuredHeight());
+            }
+            setMeasuredDimension(width, y + line);
+        }
+
+        @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            int width = r - l, x = 0, y = 0, line = 0;
+            for (int i = 0; i < getChildCount(); i++) {
+                View chip = getChildAt(i);
+                int w = chip.getMeasuredWidth(), h = chip.getMeasuredHeight();
+                if (x > 0 && x + w > width) { x = 0; y += line + vGap; line = 0; }
+                chip.layout(x, y, x + w, y + h);
+                x += w + hGap;
+                line = Math.max(line, h);
+            }
+        }
     }
 }
