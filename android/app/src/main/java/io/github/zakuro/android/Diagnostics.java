@@ -34,7 +34,7 @@ final class Diagnostics {
     /** An app can read its own uid's log without any permission; both of our processes share that uid. */
     static String log() {
         try {
-            Process process = new ProcessBuilder("logcat", "-d", "-t", String.valueOf(LOG_LINES)).redirectErrorStream(true).start();
+            Process process = new ProcessBuilder("logcat", "-d", "-b", "main,system,crash,events", "-t", String.valueOf(LOG_LINES)).redirectErrorStream(true).start();
             ByteArrayOutputStream log = new ByteArrayOutputStream();
             try (InputStream in = process.getInputStream()) {
                 byte[] buffer = new byte[8192]; int n;
