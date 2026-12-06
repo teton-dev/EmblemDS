@@ -617,6 +617,9 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
     let (mut bench_game, mut bench_distinct, mut bench_counts) = (hud_game, hud_distinct, (0u64, 0u64, 0u64));
     let hint_target = if emulation_interval.is_zero() { frame_time / 4 } else { emulation_interval };
     platform::start_performance_hints(app, hint_target.as_nanos() as i64);
+    // what keeps the game from running, logged on every change: a screen that stays black after the lid or an app switch
+    // otherwise leaves no trace of which of the four was missing
+    let mut logged_run_state = None;
     loop {
         let active = resumed && focused && !paused && surface.is_some();
         let timeout = if active {
@@ -739,6 +742,15 @@ pub fn run(app: &AndroidApp) -> Result<(), String> {
                 present_time = Duration::ZERO;
             }
         });
+        let run_state = (resumed, focused, paused, surface.is_some());
+        if logged_run_state != Some(run_state) {
+            log::info!(
+                "run state: resumed={} focused={} menu_paused={} has_surface={} -> {}",
+                run_state.0, run_state.1, run_state.2, run_state.3,
+                if resumed && focused && !paused && run_state.3 { "running" } else { "not running" }
+            );
+            logged_run_state = Some(run_state);
+        }
         for command in bridge::pending() {
             match command {
                 Command::Pause => {
