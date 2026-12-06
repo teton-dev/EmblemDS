@@ -24,7 +24,7 @@ import java.util.Locale;
 public final class ExaltHome extends Activity {
     /** The installed game's title ID; or, with none, EXTRA_ENTRY: the game to set up (EmblemGames.ALL's index). */
     static final String EXTRA_GAME = "emblem_game", EXTRA_ENTRY = "emblem_entry";
-    private static final int PICK_GAME = 1, EXPORT_SAVES = 2, RESTORE_SAVES = 3, PICK_DLC = 4, IMPORT_AZAHAR = 5;
+    private static final int PICK_GAME = 1, EXPORT_SAVES = 2, RESTORE_SAVES = 3, PICK_DLC = 4, IMPORT_AZAHAR = 5, IMPORT_FILE = 6;
     private TextView heading, status;
     private ProgressBar progress;
     private LinearLayout actions;
@@ -195,6 +195,7 @@ public final class ExaltHome extends Activity {
             actions.addView(button("Export in-game saves", false, v -> pickSaves(true)));
             actions.addView(button("Restore in-game saves", false, v -> pickSaves(false)));
             actions.addView(button("Import saves from Azahar", false, v -> pickAzahar()));
+            actions.addView(button("Import one save file", false, v -> pickSaveFile()));
             actions.addView(button("Back to the games", false, v -> games()));
         }
         View first = actions.getChildAt(setupOpen && !busy ? 1 : 0);
@@ -338,6 +339,67 @@ public final class ExaltHome extends Activity {
         startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), IMPORT_AZAHAR);
     }
 
+    private void pickSaveFile() {
+        if (busy) return;
+        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), IMPORT_FILE);
+    }
+
+    /** A loose save file replaces one slot of the game's save, which the player names: nothing here guesses it. */
+    private void chooseSlotFor(Uri uri, String saves) {
+        android.content.Context app = getApplicationContext();
+        String name = ExaltSetup.displayName(app, uri);
+        new Thread(() -> {
+            try {
+                java.io.File files = app.getFilesDir();
+                java.util.List<String> slots;
+                byte[] head;
+                try (SaveArchive.Guard ignored = SaveArchive.lock(files, saves)) {
+                    SaveArchive.recover(files, saves);
+                    slots = SaveArchive.slots(files, saves);
+                }
+                try (java.io.InputStream in = app.getContentResolver().openInputStream(uri)) {
+                    if (in == null) throw new java.io.IOException("Cannot read the chosen file.");
+                    head = SaveArchive.readUpTo(in, 4);
+                }
+                if (slots.isEmpty()) throw new java.io.IOException("This game has no saves yet. Start the game and save once, or restore a full backup ZIP first.");
+                int guess = Math.max(-1, slots.indexOf(SaveArchive.suggestSlot(slots, name, head)));
+                runOnUiThread(() -> askSlot(uri, saves, name, slots, guess));
+            } catch (Exception e) {
+                runOnUiThread(() -> status.setText(e.getMessage() == null ? e.toString() : e.getMessage()));
+            }
+        }, "save-file-slots").start();
+    }
+
+    private void askSlot(Uri uri, String saves, String name, java.util.List<String> slots, int guess) {
+        int[] chosen = {guess};
+        AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Replace which save slot with " + name + "?")
+                .setSingleChoiceItems(slots.toArray(new String[0]), guess, (d, which) -> {
+                    chosen[0] = which;
+                    ((AlertDialog) d).getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(true);
+                })
+                .setPositiveButton("Replace", (d, w) -> importFile(uri, saves, slots.get(chosen[0])))
+                .setNegativeButton("Cancel", null).create();
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(guess >= 0);
+    }
+
+    private void importFile(Uri uri, String saves, String slot) {
+        android.content.Context app = getApplicationContext();
+        run("Importing " + slot + "…", work -> {
+            java.io.File files = app.getFilesDir();
+            try (SaveArchive.Guard ignored = SaveArchive.lock(files, saves)) {
+                SaveArchive.recover(files, saves);
+                try (java.io.InputStream in = app.getContentResolver().openInputStream(uri)) {
+                    if (in == null) throw new java.io.IOException("Cannot read the chosen file.");
+                    SaveArchive.restoreFile(files, saves, slot, in);
+                }
+            }
+            return slot + " replaced. Your previous saves are kept as a recovery copy.";
+        });
+    }
+
     private void pickSaves(boolean export) {
         if (busy) return;
         Intent i = new Intent(export ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(export ? "application/zip" : "*/*");
@@ -474,6 +536,7 @@ public final class ExaltHome extends Activity {
         String saves = id;
         if (saves == null) return;
         android.content.Context app = getApplicationContext();
+        if (request == IMPORT_FILE) { chooseSlotFor(uri, saves); return; }
         if (request == IMPORT_AZAHAR) { run("Importing Azahar saves…", work -> {
             java.io.File files = app.getFilesDir();
             try (SaveArchive.Guard ignored = SaveArchive.lock(files, saves)) {
@@ -492,7 +555,7 @@ public final class ExaltHome extends Activity {
                     SaveArchive.exportZip(files, saves, out);
                 } else try (java.io.InputStream in = app.getContentResolver().openInputStream(uri)) {
                     if (in == null) throw new java.io.IOException("Cannot read the chosen file.");
-                    SaveArchive.restore(files, saves, ExaltSetup.displayName(app, uri), in);
+                    SaveArchive.restoreZip(files, saves, in);
                 }
             }
             return request == EXPORT_SAVES ? "Saves exported." : "Saves restored. Your previous saves are kept as a recovery copy.";

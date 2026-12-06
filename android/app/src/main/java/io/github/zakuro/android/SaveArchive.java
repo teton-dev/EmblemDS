@@ -104,16 +104,6 @@ final class SaveArchive {
         }
     }
 
-    /** Restores a picked backup: a ZIP (starts "PK") as a whole backup, anything else as one loose save slot. */
-    static void restore(File filesDir, String titleId, String displayName, InputStream in) throws IOException {
-        BufferedInputStream buffered = new BufferedInputStream(in);
-        buffered.mark(4);
-        byte[] head = readUpTo(buffered, 4);
-        buffered.reset();
-        boolean zip = head.length == 4 && head[0] == 'P' && head[1] == 'K' && head[2] == 3 && head[3] == 4;
-        if (zip) restoreZip(filesDir, titleId, buffered); else restoreFile(filesDir, titleId, displayName, buffered);
-    }
-
     static void restoreZip(File filesDir, String titleId, InputStream in) throws IOException {
         Path parent = parent(filesDir, titleId);
         Path work = Files.createTempDirectory(parent, "save-stage-");
@@ -122,6 +112,10 @@ final class SaveArchive {
             try (FileOutputStream output = new FileOutputStream(archive.toFile())) {
                 copy(in, output, MAX_ZIP_BYTES); output.getFD().sync();
             }
+            byte[] head;
+            try (InputStream first = Files.newInputStream(archive)) { head = readUpTo(first, 4); }
+            if (head.length < 4 || head[0] != 'P' || head[1] != 'K')
+                throw new IOException("This isn't a save backup ZIP. For one save file use Import one save file; for Azahar's save folder use Import saves from Azahar.");
             List<CentralEntry> entries = centralDirectory(archive);
             Files.createDirectory(staged);
             extract(archive, staged, titleId, entries);
@@ -154,13 +148,36 @@ final class SaveArchive {
         if (retired != null) cleanup(retired);
     }
 
+    /** The game's save slot files (savedata/<title>/*): the only places a loose save file may go. */
+    static List<String> slots(File filesDir, String titleId) throws IOException {
+        Path folder = parent(filesDir, titleId).resolve("user").resolve("savedata").resolve(titleId);
+        List<String> names = new ArrayList<>();
+        if (!Files.isDirectory(folder, NOFOLLOW)) return names;
+        try (DirectoryStream<Path> children = Files.newDirectoryStream(folder)) {
+            for (Path child : children) if (Files.isRegularFile(child, NOFOLLOW)) names.add(child.getFileName().toString());
+        }
+        Collections.sort(names);
+        return names;
+    }
+
+    /** A pre-selected slot for the picker, or null: the file's name (Save.bin, Chapter0.sav ...) or Awakening's PMOC header names it. */
+    static String suggestSlot(List<String> slots, String displayName, byte[] head) {
+        String name = displayName == null ? "" : displayName.replaceAll("(?i)\\.(bin|sav|dat)$", "");
+        for (String slot : slots) if (slot.equalsIgnoreCase(name)) return slot;
+        return isPmoc(head) && slots.contains("Global") ? "Global" : null;
+    }
+
+    private static boolean isPmoc(byte[] head) {
+        return head.length >= 4 && head[0] == 'P' && head[1] == 'M' && head[2] == 'O' && head[3] == 'C';
+    }
+
     /**
-     * Best guess for a loose save file (e.g. Azahar's .bin): it replaces that one slot in the existing save data and
-     * leaves every other slot alone. The slot comes from the file name (Global, Chapter0, ...), or from the "PMOC"
-     * magic that starts Awakening's Global file; any other file is taken as Chapter0. Needs an existing save folder
-     * for the game, which holds the .format files this can't make up.
+     * Replaces one existing save slot with a loose save file (Azahar's or another tool's), leaving every other slot
+     * alone. The player chooses the slot; the file must still look like the slot it replaces: a Global file ("PMOC"
+     * header) only replaces a Global slot and never a chapter, and its size must be near the old one's. The old
+     * saves are kept in user.previous like any restore.
      */
-    static void restoreFile(File filesDir, String titleId, String displayName, InputStream in) throws IOException {
+    static void restoreFile(File filesDir, String titleId, String slot, InputStream in) throws IOException {
         Path parent = parent(filesDir, titleId);
         Path work = Files.createTempDirectory(parent, "save-stage-");
         try {
@@ -168,13 +185,21 @@ final class SaveArchive {
             try (FileOutputStream output = new FileOutputStream(loose.toFile())) {
                 copy(in, output, MAX_RAW_BYTES); output.getFD().sync();
             }
-            if (Files.size(loose) == 0) throw new IOException("The chosen save file is empty.");
-            String slot = slotName(displayName, loose);
+            long size = Files.size(loose);
+            if (size == 0) throw new IOException("The chosen save file is empty.");
             recover(filesDir, titleId);
-            Path user = parent.resolve("user"), slots = user.resolve("savedata").resolve(titleId);
-            if (!Files.isDirectory(slots, NOFOLLOW))
-                throw new IOException("No existing save folder for this game. Start the game once, or restore a full backup ZIP, then import "
-                        + slot + " again.");
+            if (!slots(filesDir, titleId).contains(slot))
+                throw new IOException("This game has no save slot called " + slot + ". Start the game once, or restore a full backup ZIP.");
+            Path user = parent.resolve("user"), target = user.resolve("savedata").resolve(titleId).resolve(slot);
+            long oldSize = Files.size(target);
+            byte[] oldHead, newHead;
+            try (InputStream old = Files.newInputStream(target)) { oldHead = readUpTo(old, 4); }
+            try (InputStream chosen = Files.newInputStream(loose)) { newHead = readUpTo(chosen, 4); }
+            if (isPmoc(oldHead) != isPmoc(newHead))
+                throw new IOException(isPmoc(newHead) ? "This is a Global file, not a chapter save, so it can't replace " + slot + "."
+                        : slot + " is a Global file and this isn't one.");
+            if (size > Math.max(oldSize * 8, 64 * 1024))
+                throw new IOException("This file (" + size + " bytes) is far larger than " + slot + " (" + oldSize + " bytes): it is probably not a save for this game.");
             copyTree(user, staged);
             Files.copy(loose, staged.resolve("savedata").resolve(titleId).resolve(slot), StandardCopyOption.REPLACE_EXISTING);
             commit(filesDir, titleId, parent, staged);
@@ -184,16 +209,19 @@ final class SaveArchive {
     /**
      * Imports Azahar's save folder. Azahar keeps a game's save as sdmc/Nintendo 3DS/<id0>/<id1>/title/<high>/<low>/data/00000001/
      * (the slot files) beside data/00000001.metadata, which is byte for byte our savedata/<title>.format. The picked
-     * folder may be anything from Azahar's own folder down to that data folder. Extdata is left as it is. The
-     * game's other saves are replaced as a whole, with the old copy kept in user.previous like any restore.
+     * folder may be anything from Azahar's own folder down to title/ itself, as long as the path names this game;
+     * more than one match is refused. Extdata is left as it is. The game's save slots are replaced as a whole,
+     * with the old copy kept in user.previous like any restore.
      */
     static void restoreAzahar(File filesDir, String titleId, ImportPlan.Source source, String rootId) throws IOException {
         Path parent = parent(filesDir, titleId);
         String high = titleId.substring(0, 8).toLowerCase(Locale.ROOT), low = titleId.substring(8).toLowerCase(Locale.ROOT);
-        ImportPlan.Entry slots = null, metadata = null;
+        String[] chain = {"title", high, low, "data"};
+        List<ImportPlan.Entry[]> found = new ArrayList<>();
+        List<String> where = new ArrayList<>();
         Deque<Object[]> queue = new ArrayDeque<>();
         queue.add(new Object[]{rootId, new ArrayList<String>()});
-        for (int visited = 0; !queue.isEmpty() && slots == null; visited++) {
+        for (int visited = 0; !queue.isEmpty(); visited++) {
             if (visited > MAX_ENTRIES) throw new IOException("The chosen folder is too big to search for an Azahar save. Choose Azahar's sdmc folder.");
             Object[] item = queue.poll();
             @SuppressWarnings("unchecked") List<String> names = (List<String>) item[1];
@@ -203,21 +231,23 @@ final class SaveArchive {
                 if (kid.directory && kid.name.equals("00000001")) slot = kid;
                 if (!kid.directory && kid.name.equals("00000001.metadata")) meta = kid;
             }
-            // The chosen folder's own name is unknown, so a short path only has to match the end of title/<high>/<low>/data.
-            String[] chain = {"title", high, low, "data"};
-            int n = Math.min(names.size(), chain.length);
-            boolean dataFolder = true;
-            for (int k = 1; k <= n; k++)
-                if (!names.get(names.size() - k).equalsIgnoreCase(chain[chain.length - k])) dataFolder = false;
-            if (slot != null && meta != null && dataFolder) { slots = slot; metadata = meta; break; }
+            // Only a path that names this game (title/<high>/<low>/data) counts: a data folder picked on its own
+            // doesn't say which game it belongs to, and could be another game's or another region's save.
+            boolean thisGame = names.size() >= chain.length;
+            for (int k = 1; thisGame && k <= chain.length; k++)
+                thisGame = names.get(names.size() - k).equalsIgnoreCase(chain[chain.length - k]);
+            if (slot != null && meta != null && thisGame) { found.add(new ImportPlan.Entry[]{slot, meta}); where.add(String.join("/", names)); continue; }
             if (names.size() >= 14) continue;
             for (ImportPlan.Entry kid : kids) if (kid.directory) {
                 List<String> next = new ArrayList<>(names); next.add(kid.name);
                 queue.add(new Object[]{kid.id, next});
             }
         }
-        if (slots == null) throw new IOException("No Azahar save for " + titleId + " in the chosen folder. Choose Azahar's sdmc folder (or the "
-                + "title/" + high + "/" + low + "/data folder); the game must have been saved in Azahar.");
+        if (found.isEmpty()) throw new IOException("No Azahar save for this game (title/" + high + "/" + low + "/data) in the chosen folder. "
+                + "Choose Azahar's sdmc folder, or the Nintendo 3DS folder inside it, so the game can be checked; the game must have been saved in Azahar.");
+        if (found.size() > 1) throw new IOException("Found " + found.size() + " Azahar saves for this game (" + String.join(", ", where)
+                + "). Choose the folder of the one you want, such as its <id1> folder.");
+        ImportPlan.Entry slots = found.get(0)[0], metadata = found.get(0)[1];
         Path work = Files.createTempDirectory(parent, "save-stage-");
         try {
             Path staged = work.resolve("user"), savedata = staged.resolve("savedata");
@@ -247,6 +277,7 @@ final class SaveArchive {
             ImportPlan.safeName(kid.name);
             if (++totals[0] > MAX_ENTRIES) throw new IOException("Too many save entries");
             Path to = target.resolve(kid.name);
+            if (exists(to)) throw new IOException("The chosen folder lists \"" + kid.name + "\" twice.");
             if (kid.directory) { copyFrom(source, kid, to, depth + 1, totals); continue; }
             try (InputStream in = Channels.newInputStream(source.open(kid.id)); OutputStream out = new FileOutputStream(to.toFile())) {
                 long size = copy(in, out, MAX_BYTES - totals[2]);
@@ -258,18 +289,8 @@ final class SaveArchive {
 
     private static final long MAX_RAW_BYTES = 16L * 1024 * 1024;
 
-    private static String slotName(String displayName, Path loose) throws IOException {
-        String name = displayName == null ? "" : displayName.replaceAll("(?i)\\.(bin|sav|dat)$", "");
-        if (name.equals("Global") || name.matches("Chapter[0-9]{1,2}")) return name;
-        try (InputStream in = Files.newInputStream(loose)) {
-            if (new String(readUpTo(in, 4), StandardCharsets.ISO_8859_1).equals("PMOC")) return "Global";
-        }
-        // Nothing in the name or header says which slot it is; Chapter0 is the game's main save.
-        return "Chapter0";
-    }
-
     // InputStream.readNBytes needs API 33; the app supports API 30.
-    private static byte[] readUpTo(InputStream in, int max) throws IOException {
+    static byte[] readUpTo(InputStream in, int max) throws IOException {
         byte[] buffer = new byte[max];
         int total = 0, n;
         while (total < max && (n = in.read(buffer, total, max - total)) > 0) total += n;
