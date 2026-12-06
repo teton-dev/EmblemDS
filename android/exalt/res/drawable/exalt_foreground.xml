@@ -1,8 +1,85 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- ExaltDS launcher foreground: a gold sword (Somniel's placeholder symbol), inside the adaptive-icon safe zone. -->
+<!-- EmblemDS launcher foreground: the ember on a heraldic shield from branding/emblemds-icon.svg, in the SVG's own
+     path units (shield 192x212), scaled so its top corners stay inside the adaptive icon's 66dp safe circle. The SVG's
+     blurred shadows are offset copies here (vectors have no filters). -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <group android:translateX="16" android:translateY="16" android:scaleX="0.296875" android:scaleY="0.296875">
-        <path android:fillColor="#FFE2B455" android:pathData="m 210.35584,45.644161 c -5.02604,-0.000005 -11.99452,-1.263729 -17.63347,4.375223 -5.63895,5.638953 -5.19282,12.308078 -5.19282,12.308078 l -9.8111,9.811106 c -3.37848,-1.295991 -7.59342,-1.105514 -11.86614,0.419845 l -11.07064,-16.99266 -22.56113,-0.817592 -10.98225,15.62264 5.01604,21.854019 9.34707,-18.009126 6.65122,0.375651 6.38606,12.484854 -4.44152,12.750019 -82.996654,68.633552 -15.556349,41.89607 41.896077,-15.55635 68.633556,-82.99665 12.75001,-4.44152 12.48486,6.38606 0.37565,6.65122 -18.00913,9.34707 21.85402,5.01604 15.62264,-10.98225 -0.81759,-22.56113 -16.99266,-11.070636 c 1.52536,-4.272724 1.71584,-8.487656 0.41985,-11.866136 l 9.8111,-9.811106 c 0,0 6.66913,0.446137 12.30808,-5.192816 5.63895,-5.638952 4.37522,-12.607443 4.37522,-17.633475 z M 172.7908,83.209209 c 2.30924,2.309248 0.90763,7.445063 -3.11569,11.468388 -4.02333,4.023325 -9.15914,5.424933 -11.46839,3.115689 -2.30925,-2.309248 -0.90764,-7.445063 3.11569,-11.468388 4.02332,-4.023324 9.15914,-5.424937 11.46839,-3.115689 z" />
+    <group android:translateX="26.4" android:translateY="25.02" android:scaleX="0.23" android:scaleY="0.23">
+        <!-- drop shadow -->
+        <group android:translateY="9">
+            <path android:fillColor="#26000000" android:pathData="M24 20 H216 V120 C216 180 170 214 120 232 C70 214 24 180 24 120 Z" />
+        </group>
+        <group android:translateY="5">
+            <path android:fillColor="#33000000" android:pathData="M24 20 H216 V120 C216 180 170 214 120 232 C70 214 24 180 24 120 Z" />
+        </group>
+        <!-- rim -->
+        <path android:pathData="M24 20 H216 V120 C216 180 170 214 120 232 C70 214 24 180 24 120 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:type="linear" android:startX="24" android:startY="20" android:endX="81.6" android:endY="232">
+                    <item android:offset="0" android:color="#FFFFFFFF" />
+                    <item android:offset="0.5" android:color="#FFE4E8EE" />
+                    <item android:offset="1" android:color="#FFA9B3BF" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <group android:pivotX="120" android:pivotY="126" android:scaleX="0.985" android:scaleY="0.985">
+            <path android:strokeColor="#E6FFFFFF" android:strokeWidth="2" android:pathData="M24 20 H216 V120 C216 180 170 214 120 232 C70 214 24 180 24 120 Z" />
+        </group>
+        <!-- face, with the ember's glow inside it -->
+        <group android:pivotX="120" android:pivotY="126" android:scaleX="0.84" android:scaleY="0.84">
+            <group android:translateY="3">
+                <path android:fillColor="#4D3A4656" android:pathData="M24 20 H216 V120 C216 180 170 214 120 232 C70 214 24 180 24 120 Z" />
+            </group>
+            <path android:pathData="M24 20 H216 V120 C216 180 170 214 120 232 C70 214 24 180 24 120 Z">
+                <aapt:attr name="android:fillColor">
+                    <gradient android:type="linear" android:startX="120" android:startY="20" android:endX="120" android:endY="232">
+                        <item android:offset="0" android:color="#FFD3D9E1" />
+                        <item android:offset="1" android:color="#FFF7F8FA" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+            <clip-path android:pathData="M24 20 H216 V120 C216 180 170 214 120 232 C70 214 24 180 24 120 Z" />
+            <path android:pathData="M120 71.24 A92.86 83.33 0 1 1 120 237.9 A92.86 83.33 0 1 1 120 71.24 Z">
+                <aapt:attr name="android:fillColor">
+                    <gradient android:type="radial" android:centerX="120" android:centerY="174.6" android:gradientRadius="88">
+                        <item android:offset="0" android:color="#8CFF8A3D" />
+                        <item android:offset="1" android:color="#00FF8A3D" />
+                    </gradient>
+                </aapt:attr>
+            </path>
+        </group>
+        <!-- flame, its contact shadow, its core and highlight -->
+        <group android:translateY="2">
+            <path android:fillColor="#40000000" android:pathData="M120 52 C150 88 172 112 166 150 C162 178 142 196 120 198 C98 196 78 178 74 150 C70 124 88 108 98 92 C102 112 108 120 116 124 C112 98 112 76 120 52 Z" />
+        </group>
+        <path android:pathData="M120 52 C150 88 172 112 166 150 C162 178 142 196 120 198 C98 196 78 178 74 150 C70 124 88 108 98 92 C102 112 108 120 116 124 C112 98 112 76 120 52 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:type="linear" android:startX="90.4" android:startY="52" android:endX="131.2" android:endY="198">
+                    <item android:offset="0" android:color="#FFFF9A4A" />
+                    <item android:offset="0.55" android:color="#FFEE5A24" />
+                    <item android:offset="1" android:color="#FFB8301A" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path android:pathData="M120 118 C134 138 142 150 140 166 C138 180 130 188 120 188 C110 188 102 180 100 166 C99 154 106 146 112 138 C114 148 118 152 122 154 C120 142 118 132 120 118 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:type="linear" android:startX="111.9" android:startY="118" android:endX="120.5" android:endY="188">
+                    <item android:offset="0" android:color="#FFFFF3C4" />
+                    <item android:offset="0.6" android:color="#FFFFC94D" />
+                    <item android:offset="1" android:color="#FFFF9F2E" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path android:strokeColor="#B3FFD9B0" android:strokeWidth="5" android:strokeLineCap="round" android:pathData="M104 104 C96 118 88 132 90 152" />
+        <!-- gloss across the top -->
+        <path android:pathData="M24 20 H216 V70 C160 86 80 86 24 70 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient android:type="linear" android:startX="120" android:startY="20" android:endX="120" android:endY="82">
+                    <item android:offset="0" android:color="#43FFFFFF" />
+                    <item android:offset="1" android:color="#00FFFFFF" />
+                </gradient>
+            </aapt:attr>
+        </path>
     </group>
 </vector>
