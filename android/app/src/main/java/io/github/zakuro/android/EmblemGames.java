@@ -142,6 +142,16 @@ final class EmblemGames {
     static boolean autoStart(Context c) { return prefs(c).getBoolean("auto_start_last", false); }
     static void setAutoStart(Context c, boolean on) { prefs(c).edit().putBoolean("auto_start_last", on).apply(); }
 
+    // ---- a setup that was cut short (per game) ----
+
+    /**
+     * Set before a setup can make its new version active and cleared after its last step (layers, mods, the move to a
+     * card). Still set when the player returns means the app was closed or failed in between: the game's layers or
+     * files may be incomplete, so the game page offers only setting it up again.
+     */
+    static boolean setupUnfinished(Context c, String id) { return prefs(c).getBoolean("setup_unfinished_" + id, false); }
+    static void setSetupUnfinished(Context c, String id, boolean unfinished) { prefs(c).edit().putBoolean("setup_unfinished_" + id, unfinished).commit(); }
+
     // ---- a game's start failed last time (per game) ----
 
     static boolean launchFailed(Context c, String id) { return prefs(c).getBoolean("launch_failed_" + id, false); }

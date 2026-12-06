@@ -187,10 +187,13 @@ public final class ExaltHome extends Activity {
             if (id != null) actions.addView(button("Cancel", false, v -> { setupOpen = false; status.setText(""); refresh(); }));
             else actions.addView(button("Back to the games", false, v -> games()));
         } else {
-            if (status.getText().length() == 0) status.setText(EmblemGames.launchFailed(this, id)
+            boolean unfinished = EmblemGames.setupUnfinished(this, id);
+            if (status.getText().length() == 0) status.setText(unfinished
+                    ? "Setup didn't finish, so the game's mods or files may be incomplete. Set it up again."
+                    : EmblemGames.launchFailed(this, id)
                     ? "The game stopped last time. Set it up again if its files are damaged, or try again." : "Ready.");
-            actions.addView(button("Play", true, v -> { EmblemGames.setLaunchFailed(this, id, false); play(); }));
-            if (Exalt.codePending(this, id)) actions.addView(button("Rebuild for these mods (5-15 minutes)", false, v -> rebuild()));
+            if (!unfinished) actions.addView(button("Play", true, v -> { EmblemGames.setLaunchFailed(this, id, false); play(); }));
+            if (!unfinished && Exalt.codePending(this, id)) actions.addView(button("Rebuild for these mods (5-15 minutes)", false, v -> rebuild()));
             actions.addView(button("Set up the game again", false, v -> { setupOpen = true; status.setText(setupText()); refresh(); }));
             actions.addView(button("Export in-game saves", false, v -> pickSaves(true)));
             actions.addView(button("Restore in-game saves", false, v -> pickSaves(false)));

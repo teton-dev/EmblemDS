@@ -198,6 +198,7 @@ final class ExaltSetup {
     static void rebuild(Context c, String id, Ui ui) throws Exception {
         Workspace job = Workspace.begin(new File(c.getFilesDir(), "setup"));
         File setup = job.dir;
+        boolean installed = false;
         try {
             File version = GameImport.active(c, id);
             File rom = new File(version, "game/game.3ds"), dlc = new File(version, "dlc/dlc.cia");
@@ -220,9 +221,14 @@ final class ExaltSetup {
             ui.say("Checking the mods…");
             build(c, id, romFile, setup, false, false, ui);
             ui.say("Installing…");
+            EmblemGames.setSetupUnfinished(c, id, true);
             GameImport.installBuilt(c, id, EmblemGames.entry(id).name, romFile, new File(setup, "work/title.so"), dlcFile, card);
+            installed = true;
             finish(c, id);
+            EmblemGames.setSetupUnfinished(c, id, false);
         } finally {
+            // failed before the new version was active: the game is as it was
+            if (!installed) EmblemGames.setSetupUnfinished(c, id, false);
             job.end();
         }
     }
@@ -285,6 +291,7 @@ final class ExaltSetup {
             if (card != null && cardSetup == null) throw new IOException(game.name + " is kept on the microSD card. Set it up again with the card chosen.");
             File built = build(c, id, romFile, setup, awakening, awakening && naga, ui);
             ui.say("Installing…");
+            EmblemGames.setSetupUnfinished(c, id, true);
             GameImport.installBuilt(c, id, game.name, romFile, new File(setup, "work/title.so"), dlcFile, card);
             installed = true;
             if (awakening) {
@@ -310,11 +317,14 @@ final class ExaltSetup {
             }
             Exalt.firstSetup(c, id);
             CartArt.refresh(c, id);
+            EmblemGames.setSetupUnfinished(c, id, false);
             EmblemGames.setLaunchFailed(c, id, false);
             EmblemGames.setCurrent(c, id);
             return id;
         } finally {
             job.end();
+            // failed before the new version was active: the game is as it was
+            if (!installed && id != null) EmblemGames.setSetupUnfinished(c, id, false);
             // a first setup that failed after its game file went to the card: that copy goes too
             if (!installed && id != null && cardGames != null && !EmblemGames.installed(c).contains(id)) GameImport.remove(new File(cardGames, id));
         }

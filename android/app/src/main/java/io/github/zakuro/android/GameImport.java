@@ -332,8 +332,15 @@ final class GameImport {
             throw new IOException("The record of an interrupted setup of " + id + " is damaged: " + record);
         File from = names[0].isEmpty() ? null : child(imports, names[0]), to = child(imports, names[1]);
         if (names[1].equals(active)) {
-            if (from != null && from.exists()) { moveData(from, to); remove(from); }
+            if (from != null && from.exists()) {
+                for (File backup : cardBackups(from)) Files.deleteIfExists(backup.toPath());
+                moveData(from, to); remove(from);
+            }
         } else if (from == null || names[0].equals(active)) {
+            if (from != null) for (File backup : cardBackups(from)) {
+                // the old game file goes back over the new one the setup put in its place
+                if (backup.isFile()) Files.move(backup.toPath(), new File(backup.getParentFile(), backup.getName().replace(CARD_BACKUP, "")).toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
             if (from != null && to.exists()) moveData(to, from);
             remove(to);
         }
@@ -397,8 +404,22 @@ final class GameImport {
     private static File onCard(File file, File folder, String name) throws Exception {
         mkdir(folder);
         File target = new File(folder, name);
-        if (!file.getCanonicalFile().equals(target.getCanonicalFile())) Os.rename(file.getPath(), target.getPath());
+        if (!file.getCanonicalFile().equals(target.getCanonicalFile())) {
+            // the version still active points at target: keep its file until the new version is active (settleSetup)
+            if (target.exists()) Os.rename(target.getPath(), target.getPath() + CARD_BACKUP);
+            Os.rename(file.getPath(), target.getPath());
+        }
         return folder;
+    }
+
+    /** Suffix of the old game file or DLC that a setup replaced on the card, kept until the new version is active. */
+    private static final String CARD_BACKUP = ".previous";
+
+    /** The card files of a version that a setup may have set aside (none for a version kept on internal storage). */
+    private static File[] cardBackups(File version) {
+        File card = GameStorage.cardFolder(version);
+        if (card == null) return new File[0];
+        return new File[]{new File(card, "game/game.3ds" + CARD_BACKUP), new File(card, "dlc/dlc.cia" + CARD_BACKUP)};
     }
     /**
      * A folder to stage an import in, on the storage it ends up on (the swap that puts it in place is a rename): the

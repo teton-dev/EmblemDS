@@ -80,6 +80,23 @@ public final class SetupRecoveryCheck {
             catch (IOException expected) { checks++; }
             requireData(new File(imports, OLD), "after a damaged record");
 
+            // a setup on a card sets the old game file aside; it goes back when the setup is undone, goes when it finishes
+            for (boolean activated : new boolean[]{false, true}) {
+                imports = new File(root, "card" + activated);
+                old = installed(imports);
+                File cardGame = new File(root, "card-data" + activated + "/" + ID + "/game");
+                write(new File(cardGame, "game.3ds"), "old rom");
+                try { Files.createSymbolicLink(new File(old, "game").toPath(), cardGame.toPath()); }
+                catch (IOException | UnsupportedOperationException noLinks) { System.out.println("symlinks unavailable: card check skipped"); break; }
+                GameImport.writeSetupRecord(imports, ID, OLD, NEW);
+                Files.move(new File(cardGame, "game.3ds").toPath(), new File(cardGame, "game.3ds.previous").toPath());
+                write(new File(cardGame, "game.3ds"), "new rom");
+                write(new File(imports, NEW + "/code/title.so"), "so");
+                GameImport.settleSetup(imports, ID, activated ? NEW : OLD);
+                require(read(new File(cardGame, "game.3ds")).equals(activated ? "new rom" : "old rom"), "card game file, activated=" + activated);
+                require(!new File(cardGame, "game.3ds.previous").exists(), "the set-aside copy is gone, activated=" + activated);
+            }
+
             System.out.println("SetupRecoveryCheck: " + checks + " checks passed");
         } finally {
             GameImport.remove(root);

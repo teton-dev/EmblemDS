@@ -123,7 +123,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         // with its card out; and from an icon, not over another game still running (the picker asks first).
         if ((direct != null || !choosing && current != null && (installed.size() == 1 || EmblemGames.autoStart(this)))
                 && GameStorage.place(this, current) != GameStorage.Place.CARD_MISSING) {
-            if (EmblemGames.launchFailed(this, current)) {
+            if (EmblemGames.launchFailed(this, current) || EmblemGames.setupUnfinished(this, current)) {
                 startActivity(new Intent(this, ExaltHome.class).putExtra(ExaltHome.EXTRA_GAME, current));
                 finish();
                 return;
@@ -518,7 +518,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
             boolean card = GameStorage.card(this) != null;
             // no caption for a game that is ready: only why Play is missing or what happened last time
             String text = ((place == GameStorage.Place.CARD_MISSING ? GameStorage.CARD_OUT + " " : "")
-                    + (EmblemGames.launchFailed(this, id) ? "It stopped last time." : "")).trim();
+                    + (EmblemGames.setupUnfinished(this, id) ? "Setup didn't finish." : EmblemGames.launchFailed(this, id) ? "It stopped last time." : "")).trim();
             String shown = note == null ? text : text.isEmpty() ? note : note + "\n" + text;
             noteText.setText(shown);
             if (shown.isEmpty()) noteText.setVisibility(View.GONE);
@@ -801,7 +801,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         String id = ids.get(game);
         if (id == null || starting || moving) return;
         if (GameStorage.place(this, id) == GameStorage.Place.CARD_MISSING) { refill(); return; }
-        if (EmblemGames.launchFailed(this, id)) { openPage(id); return; }
+        if (EmblemGames.launchFailed(this, id) || EmblemGames.setupUnfinished(this, id)) { openPage(id); return; }
         String running = runningGame(this);
         if (running != null && !running.equals(id)) {
             new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Switch games?")
