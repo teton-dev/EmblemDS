@@ -154,8 +154,20 @@ final class EmblemGames {
 
     // ---- a game's start failed last time (per game) ----
 
-    static boolean launchFailed(Context c, String id) { return prefs(c).getBoolean("launch_failed_" + id, false); }
-    static void setLaunchFailed(Context c, String id, boolean failed) { prefs(c).edit().putBoolean("launch_failed_" + id, failed).commit(); }
+    /**
+     * Whether the game's start failed last time: it reported an error, or it began starting (setLaunchAttempt) and the
+     * app's game process went away before the start was done, as a native crash does without reporting anything.
+     */
+    static boolean launchFailed(Context c, String id) {
+        return prefs(c).getBoolean("launch_failed_" + id, false) || prefs(c).getBoolean("launch_attempt_" + id, false);
+    }
+    static void setLaunchFailed(Context c, String id, boolean failed) {
+        android.content.SharedPreferences.Editor edit = prefs(c).edit().putBoolean("launch_failed_" + id, failed);
+        if (!failed) edit.putBoolean("launch_attempt_" + id, false);
+        edit.commit();
+    }
+    /** The game began starting (set) or got far enough to count as started, or ended on purpose (cleared). */
+    static void setLaunchAttempt(Context c, String id, boolean attempting) { prefs(c).edit().putBoolean("launch_attempt_" + id, attempting).commit(); }
 
     /**
      * Carries settings from ExaltDS (one game, Awakening) over: its "launch_failed" becomes Awakening's own. Once; any

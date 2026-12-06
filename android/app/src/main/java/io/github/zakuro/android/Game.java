@@ -648,6 +648,8 @@ public final class Game extends NativeActivity {
     }
     private String runtimeError;
     private volatile SaveArchive.Guard saveGuard;
+    /** How long a game must keep running for its start to count as done (EmblemGames.setLaunchAttempt). */
+    private static final long LAUNCH_SETTLE_MS = 20000;
     /** Called before the native runtime opens any save files. */
     public String prepareSaves() {
         try {
@@ -655,6 +657,12 @@ public final class Game extends NativeActivity {
             saveGuard = SaveArchive.lock(getFilesDir(), id);
             SaveArchive.recover(getFilesDir(), id);
             applyPendingSaves(id);
+            if (exalt) {
+                // a game process that dies in its start (a native crash reports nothing) leaves this set: the picker then
+                // opens the game's page instead of starting it again on every open
+                EmblemGames.setLaunchAttempt(this, id, true);
+                hud.postDelayed(() -> EmblemGames.setLaunchAttempt(this, id, false), LAUNCH_SETTLE_MS);
+            }
             return null;
         } catch (Exception e) {
             return "Cannot open saves. " + e.getMessage();
@@ -743,6 +751,8 @@ public final class Game extends NativeActivity {
         catch (Throwable e) { android.util.Log.w("Zakuro", "reportActualWorkDuration", e); hintSession = null; }
     }
     @Override protected void onDestroy() {
+        // closed by the player (or by the error dialog, which marks the failure itself) before the settle time
+        if (exalt && isFinishing() && getIntent().getStringExtra("game_id") != null) EmblemGames.setLaunchAttempt(this, getIntent().getStringExtra("game_id"), false);
         if (hintSession != null) {
             try { hintSession.close(); } catch (Throwable e) { android.util.Log.w("Zakuro", "Closing hint session", e); }
             hintSession = null;

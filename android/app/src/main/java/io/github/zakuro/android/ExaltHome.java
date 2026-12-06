@@ -51,8 +51,23 @@ public final class ExaltHome extends Activity {
         int index = getIntent().getIntExtra(EXTRA_ENTRY, -1);
         entry = id != null ? EmblemGames.entry(id) : index >= 0 && index < EmblemGames.ALL.length ? EmblemGames.ALL[index] : null;
         setupOpen = id == null;
+        if (state != null) {
+            // what the player chose before the page was made again (turned, or back from the background)
+            setupOpen = state.getBoolean("setupOpen", setupOpen);
+            String g = state.getString("game"), d = state.getString("dlc");
+            game = g == null ? null : Uri.parse(g); dlc = d == null ? null : Uri.parse(d);
+            naga = state.getBoolean("naga", naga); toCard = state.getBoolean("toCard", toCard);
+        }
         build();
         Work.attach(workPage, pageKey());
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBoolean("setupOpen", setupOpen);
+        if (game != null) state.putString("game", game.toString());
+        if (dlc != null) state.putString("dlc", dlc.toString());
+        state.putBoolean("naga", naga); state.putBoolean("toCard", toCard);
     }
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
@@ -149,7 +164,8 @@ public final class ExaltHome extends Activity {
         actions.removeAllViews();
         heading.setText(setupOpen ? "Set up " + (entry != null ? entry.name : "a game") : name());
         if (busy) {
-            actions.addView(button("Stop", false, v -> { ExaltSetup.nativeCancel(); status.setText("Stopping…"); }));
+            // only for a job that looks at it (setup, rebuild); a short save import just finishes
+            if (shownWork != null && shownWork.cancellable) actions.addView(button("Stop", false, v -> { shownWork.stop(); ExaltSetup.nativeCancel(); status.setText("Stopping…"); }));
         } else if (setupOpen) {
             if (status.getText().length() == 0) status.setText(setupText());
             actions.addView(step("1", "Your game file", game == null ? "A decrypted .3ds, .cci or .cia" : ExaltSetup.displayName(this, game)));
@@ -199,6 +215,7 @@ public final class ExaltHome extends Activity {
             actions.addView(button("Restore in-game saves", false, v -> pickSaves(false)));
             actions.addView(button("Import saves from Azahar", false, v -> pickAzahar()));
             actions.addView(button("Import one save file", false, v -> pickSaveFile()));
+            if (hasEarlierSaves()) actions.addView(button("Undo the last restore or import", false, v -> undoRestore()));
             actions.addView(button("Back to the games", false, v -> games()));
         }
         View first = actions.getChildAt(setupOpen && !busy ? 1 : 0);
@@ -463,13 +480,26 @@ public final class ExaltHome extends Activity {
         boolean done, succeeded;
         /** a setup: the title it set up (written by the worker before its result is posted) */
         volatile String made;
+        /** whether Stop can end the job, and whether the player pressed it */
+        final boolean cancellable;
+        private volatile boolean stopRequested;
 
-        private Work(String page, String status, java.util.concurrent.Executor ui) { this.page = page; this.status = status; this.ui = ui; }
+        private Work(String page, String status, java.util.concurrent.Executor ui, boolean cancellable) {
+            this.page = page; this.status = status; this.ui = ui; this.cancellable = cancellable;
+        }
+
+        void stop() { stopRequested = true; }
+        @Override public boolean cancelled() { return stopRequested; }
 
         /** Runs task on a worker thread for the page; null while another job runs. A result nobody saw is dropped. */
         static Work start(Page shown, String page, String working, java.util.concurrent.Executor ui, Task task) {
+            return start(shown, page, working, ui, false, task);
+        }
+
+        /** The same; cancellable: the job looks at Stop (ExaltSetup.Ui.cancelled), so the page offers it. */
+        static Work start(Page shown, String page, String working, java.util.concurrent.Executor ui, boolean cancellable, Task task) {
             if (current != null && !current.done) return null;
-            Work work = new Work(page, working, ui);
+            Work work = new Work(page, working, ui, cancellable);
             current = work;
             work.shown = shown;
             new Thread(() -> {
@@ -508,15 +538,20 @@ public final class ExaltHome extends Activity {
     /** Which page this is, as it was opened: a page made again finds its job by it. */
     private String pageKey() { return getIntent().getStringExtra(EXTRA_GAME) + "|" + getIntent().getIntExtra(EXTRA_ENTRY, -1); }
 
-    private void run(String working, Work.Task task) {
+    private void run(String working, Work.Task task) { run(working, false, task); }
+
+    private void run(String working, boolean cancellable, Work.Task task) {
         // the main thread's own handler, not this page's: the job may outlive the page
         android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
-        if (Work.start(workPage, pageKey(), working, main::post, task) == null) status.setText(ExaltSetup.BUSY);
+        if (Work.start(workPage, pageKey(), working, main::post, cancellable, task) == null) status.setText(ExaltSetup.BUSY);
     }
 
     /** The job's progress, or its result once done. */
+    private Work shownWork;
+
     private void show(Work work) {
         if (isDestroyed()) return;
+        shownWork = work;
         if (!work.done) {
             status.setText(work.status);
             if (busy) return;
@@ -532,11 +567,27 @@ public final class ExaltHome extends Activity {
         status.setText(work.status); refresh();
     }
 
+    /** Whether the saves from before the last restore or import are still kept (SaveArchive.undoRestore). */
+    private boolean hasEarlierSaves() {
+        try { return SaveArchive.hasPrevious(getFilesDir(), id); }
+        catch (java.io.IOException e) { return false; }
+    }
+
+    private void undoRestore() {
+        if (busy) return;
+        String saves = id;
+        android.content.Context app = getApplicationContext();
+        run("Going back to your earlier saves…", work -> {
+            try (SaveArchive.Guard ignored = SaveArchive.lock(app.getFilesDir(), saves)) { SaveArchive.undoRestore(app.getFilesDir(), saves); }
+            return "Your earlier saves are back. The saves you had are kept: undo again to bring them back.";
+        });
+    }
+
     private void rebuild() {
         if (busy) return;
         String rebuilt = id;
         android.content.Context app = getApplicationContext();
-        run("Starting the rebuild…", work -> {
+        run("Starting the rebuild…", true, work -> {
             ExaltSetup.rebuild(app, rebuilt, work);
             return "The game's code is rebuilt for your mods. Press Play.";
         });
@@ -551,7 +602,7 @@ public final class ExaltHome extends Activity {
         // set up again: only this game's file is taken (another game's would replace it)
         String again = id;
         android.content.Context app = getApplicationContext();
-        run("Starting setup…", work -> {
+        run("Starting setup…", true, work -> {
             String made = ExaltSetup.run(app, g, d, n, card, again, work);
             EmblemGames.Entry madeEntry = EmblemGames.entry(made);
             work.say("Reading the game's pictures for the game list…");

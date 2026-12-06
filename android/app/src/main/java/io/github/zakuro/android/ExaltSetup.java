@@ -35,7 +35,11 @@ final class ExaltSetup {
     /** about what setup needs besides the game and DLC: the C (~200 MB), objects, the layers and some room */
     private static final long WORK_BYTES = 1L << 30;
 
-    interface Ui { void say(String text); }
+    interface Ui {
+        void say(String text);
+        /** The player pressed Stop for this job (checked between steps that can be stopped). */
+        default boolean cancelled() { return false; }
+    }
 
     private ExaltSetup() { }
 
@@ -106,6 +110,7 @@ final class ExaltSetup {
             if (in == null) throw new IOException("The " + what + " can't be read.");
             byte[] buffer = new byte[1 << 20];
             for (int n; (n = in.read(buffer)) > 0; ) {
+                if (ui.cancelled()) throw new IOException("Stopped.");
                 out.write(buffer, 0, n);
                 done += n;
                 long now = System.currentTimeMillis();
@@ -163,6 +168,8 @@ final class ExaltSetup {
      */
     private static File build(Context c, String id, File game, File setup, boolean feet, boolean naga, Ui ui) throws Exception {
         File kit = kit(c, ui);
+        // the native build starts with its own cancel flag cleared: a Stop pressed before it is looked at here
+        if (ui.cancelled()) throw new IOException("Stopped.");
         File work = new File(setup, "work"), layers = new File(setup, "layers"), data = new File(setup, "data");
         GameImport.mkdir(work); GameImport.mkdir(layers);
         File mods = GameImport.modsDir(setup, id);
@@ -272,6 +279,7 @@ final class ExaltSetup {
             File romFile = new File(from, "game.3ds"), dlcFile = dlc == null ? null : new File(from, "dlc.cia");
             copy(c, rom, romFile, "game", ui);
             if (dlc != null) copy(c, dlc, dlcFile, "DLC", ui);
+            if (ui.cancelled()) throw new IOException("Stopped.");
             ui.say("Checking the game…");
             // the title ID when the files can be used, else why not
             String answer = nativeInspect(romFile.getAbsolutePath(), dlcFile == null ? "" : dlcFile.getAbsolutePath());

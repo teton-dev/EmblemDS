@@ -147,6 +147,26 @@ final class SaveArchive {
         if (retired != null) cleanup(retired);
     }
 
+    /** Whether a restore or import left the earlier saves as user.previous, which undoRestore puts back. */
+    static boolean hasPrevious(File filesDir, String titleId) throws IOException {
+        Path parent = parent(filesDir, titleId);
+        return exists(parent.resolve("user.previous")) && exists(parent.resolve("user"));
+    }
+
+    /**
+     * Puts the saves from before the last restore or import back, keeping the current ones as the new user.previous (so
+     * undoing twice goes forward again). A cut-short swap leaves the current saves in user.swap-*, which is never swept.
+     */
+    static void undoRestore(File filesDir, String titleId) throws IOException {
+        recover(filesDir, titleId);
+        Path parent = parent(filesDir, titleId), user = parent.resolve("user"), previous = parent.resolve("user.previous");
+        if (!exists(previous)) throw new IOException("There are no earlier saves to go back to.");
+        Path swap = parent.resolve("user.swap-" + UUID.randomUUID());
+        Files.move(user, swap);
+        Files.move(previous, user);
+        Files.move(swap, previous);
+    }
+
     /** The game's save slot files (savedata/<title>/*): the only places a loose save file may go. */
     static List<String> slots(File filesDir, String titleId) throws IOException {
         Path folder = parent(filesDir, titleId).resolve("user").resolve("savedata").resolve(titleId);

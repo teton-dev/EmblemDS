@@ -443,11 +443,24 @@ fn without_comments(text: &str) -> String {
 /// are followed, to a folder not scanned already.
 fn scan(dir: &Path, depth: u32, scanned: &mut HashSet<PathBuf>, files: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut entries: Vec<(String, PathBuf)> =
-        entries.filter_map(Result::ok).map(|entry| (entry.file_name().to_string_lossy().to_uppercase(), entry.path())).collect();
+    // the kind of each entry comes with the listing: a stat of every picture is slow where the pack is kept (a microSD
+    // card's folder takes about 10 ms each), and this runs while the game starts. Only a link needs a stat, to see
+    // what it points to.
+    let mut entries: Vec<(String, PathBuf, bool)> = entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let path = entry.path();
+            let is_dir = match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => path.is_dir(),
+                Ok(kind) => kind.is_dir(),
+                Err(_) => path.is_dir(),
+            };
+            (entry.file_name().to_string_lossy().to_uppercase(), path, is_dir)
+        })
+        .collect();
     entries.sort();
-    for (_, path) in entries {
-        if path.is_dir() {
+    for (_, path, is_dir) in entries {
+        if is_dir {
             let new = path.canonicalize().is_ok_and(|real| scanned.insert(real));
             if new && depth < 64 {
                 scan(&path, depth + 1, scanned, files);
