@@ -134,7 +134,7 @@ EmblemDS targets the Thor and the Retroid Pocket Duo first, and it will stay tha
 |  |  |
 | - | - |
 | **Device** | AYN Thor, RP Duo, other dual-screen devices. 64-bit ARM, Android 11 or newer, Vulkan 1.3. |
-| **Games** | US releases, each as a decrypted `.3ds`/`.cci` or `.cia`: Fire Emblem Awakening (`00040000000A0500`), Fire Emblem Echoes: Shadows of Valentia (`00040000001B4000`), Fire Emblem Fates Special Edition (`0004000000179800`). |
+| **Games** | US releases, and Awakening's European release, each as a decrypted `.3ds`/`.cci` or `.cia`: Fire Emblem Awakening (`00040000000A0500`; European `000400000009F100`), Fire Emblem Echoes: Shadows of Valentia (`00040000001B4000`), Fire Emblem Fates Special Edition (`0004000000179800`). |
 | **DLC** | Optional: each game's decrypted DLC `.cia`. |
 | **Storage** | Per game: its size plus about 1 GB free during setup; its size plus about 0.3 GB after. |
 | **Memory** | 6 GB of RAM minimum; 8 GB or more recommended. Setup runs a compiler on every core. Tested with 8GB and 16 GB. |

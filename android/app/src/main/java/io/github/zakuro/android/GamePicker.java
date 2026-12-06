@@ -430,7 +430,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     }
 
     private void showStatus() {
-        if (statusName != null) statusName.setText(EmblemGames.ALL[game].name);
+        if (statusName != null) statusName.setText(EmblemGames.ALL[game].name + " " + EmblemGames.ALL[game].regionTag());
         String time = DateFormat.getTimeFormat(this).format(new Date()).replace(' ', '\u202F');
         Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         int level = battery == null ? -1 : battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
@@ -586,10 +586,17 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         Bitmap icon = id == null ? null : CartArt.icon(context, id);
         int size = dp(context, 32);
         if (logo != null) {
-            // the logo alone: it names the game, and the strip stays as low as its neighbours
+            // the logo names the game, the release's tag under it; together as low as the neighbours
             picture.setImageBitmap(logo);
             picture.setAdjustViewBounds(true);
-            cell.addView(picture, new LinearLayout.LayoutParams(-2, dp(context, 56)));
+            cell.addView(picture, new LinearLayout.LayoutParams(-2, dp(context, 42)));
+            TextView tag = new TextView(context);
+            tag.setText(entry.regionTag());
+            tag.setTextColor(Glass.INK);
+            tag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            tag.setTypeface(Typeface.DEFAULT_BOLD);
+            tag.setGravity(Gravity.CENTER);
+            cell.addView(tag, new LinearLayout.LayoutParams(-2, -2));
         } else if (icon != null) {
             picture.setImageBitmap(icon);
             picture.getDrawable().setFilterBitmap(false);
@@ -597,7 +604,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         }
         if (logo == null) {
             TextView name = new TextView(context);
-            name.setText(chosen ? entry.name : EmblemGames.shortName(entry));
+            name.setText((chosen ? entry.name : EmblemGames.shortName(entry)) + " " + entry.regionTag());
             name.setTextColor(chosen ? Glass.INK : Glass.MUTED);
             name.setTextSize(TypedValue.COMPLEX_UNIT_SP, chosen ? 14 : 12);
             name.setTypeface(chosen ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);

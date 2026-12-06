@@ -53,6 +53,9 @@ final class EmblemGames {
                 default: return "USA";
             }
         }
+
+        /** The release's tag beside its name in the picker: "(NA)", "(EUR)", "(JPN)". */
+        String regionTag() { String r = region(); return "(" + (r.equals("USA") ? "NA" : r) + ")"; }
     }
 
     private static final String[][] AWAKENING_COMBAT =
