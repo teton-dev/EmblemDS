@@ -1,6 +1,7 @@
 package io.github.zakuro.android;
 
 import java.io.*;
+import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
@@ -157,8 +158,8 @@ final class SaveArchive {
     /**
      * Best guess for a loose save file (e.g. Azahar's .bin): it replaces that one slot in the existing save data and
      * leaves every other slot alone. The slot comes from the file name (Global, Chapter0, ...), or from the "PMOC"
-     * magic that starts Awakening's Global file. Needs an existing save folder for the game, which holds the
-     * .format files this can't make up.
+     * magic that starts Awakening's Global file; any other file is taken as Chapter0. Needs an existing save folder
+     * for the game, which holds the .format files this can't make up.
      */
     static void restoreFile(File filesDir, String titleId, String displayName, InputStream in) throws IOException {
         Path parent = parent(filesDir, titleId);
@@ -181,6 +182,79 @@ final class SaveArchive {
         } finally { cleanup(work); }
     }
 
+    /**
+     * Imports Azahar's save folder. Azahar keeps a game's save as sdmc/Nintendo 3DS/<id0>/<id1>/title/<high>/<low>/data/00000001/
+     * (the slot files) beside data/00000001.metadata, which is byte for byte our savedata/<title>.format. The picked
+     * folder may be anything from Azahar's own folder down to that data folder. Extdata is left as it is. The
+     * game's other saves are replaced as a whole, with the old copy kept in user.previous like any restore.
+     */
+    static void restoreAzahar(File filesDir, String titleId, ImportPlan.Source source, String rootId) throws IOException {
+        Path parent = parent(filesDir, titleId);
+        String high = titleId.substring(0, 8).toLowerCase(Locale.ROOT), low = titleId.substring(8).toLowerCase(Locale.ROOT);
+        ImportPlan.Entry slots = null, metadata = null;
+        Deque<Object[]> queue = new ArrayDeque<>();
+        queue.add(new Object[]{rootId, new ArrayList<String>()});
+        for (int visited = 0; !queue.isEmpty() && slots == null; visited++) {
+            if (visited > MAX_ENTRIES) throw new IOException("The chosen folder is too big to search for an Azahar save. Choose Azahar's sdmc folder.");
+            Object[] item = queue.poll();
+            @SuppressWarnings("unchecked") List<String> names = (List<String>) item[1];
+            List<ImportPlan.Entry> kids = source.children((String) item[0]);
+            ImportPlan.Entry slot = null, meta = null;
+            for (ImportPlan.Entry kid : kids) {
+                if (kid.directory && kid.name.equals("00000001")) slot = kid;
+                if (!kid.directory && kid.name.equals("00000001.metadata")) meta = kid;
+            }
+            // The chosen folder's own name is unknown, so a short path only has to match the end of title/<high>/<low>/data.
+            String[] chain = {"title", high, low, "data"};
+            int n = Math.min(names.size(), chain.length);
+            boolean dataFolder = true;
+            for (int k = 1; k <= n; k++)
+                if (!names.get(names.size() - k).equalsIgnoreCase(chain[chain.length - k])) dataFolder = false;
+            if (slot != null && meta != null && dataFolder) { slots = slot; metadata = meta; break; }
+            if (names.size() >= 14) continue;
+            for (ImportPlan.Entry kid : kids) if (kid.directory) {
+                List<String> next = new ArrayList<>(names); next.add(kid.name);
+                queue.add(new Object[]{kid.id, next});
+            }
+        }
+        if (slots == null) throw new IOException("No Azahar save for " + titleId + " in the chosen folder. Choose Azahar's sdmc folder (or the "
+                + "title/" + high + "/" + low + "/data folder); the game must have been saved in Azahar.");
+        Path work = Files.createTempDirectory(parent, "save-stage-");
+        try {
+            Path staged = work.resolve("user"), savedata = staged.resolve("savedata");
+            Path user = parent.resolve("user");
+            recover(filesDir, titleId);
+            if (exists(user)) copyTree(user, staged); else Files.createDirectories(savedata);
+            Path target = savedata.resolve(titleId);
+            if (exists(target)) deleteTree(target);
+            long[] totals = new long[3]; // entries, nonempty files, bytes
+            copyFrom(source, slots, target, 0, totals);
+            if (totals[1] == 0) throw new IOException("The Azahar save folder holds no save files.");
+            if (metadata.size > 4096) throw new IOException("Unexpected Azahar save metadata size: " + metadata.size);
+            try (InputStream in = Channels.newInputStream(source.open(metadata.id))) {
+                Files.write(savedata.resolve(titleId + ".format"), in.readNBytes(4097));
+            }
+            commit(filesDir, titleId, parent, staged);
+        } finally { cleanup(work); }
+    }
+
+    // Copies a source folder with the same name, depth, count and size limits as a ZIP backup.
+    private static void copyFrom(ImportPlan.Source source, ImportPlan.Entry dir, Path target, int depth, long[] totals) throws IOException {
+        if (depth > MAX_DEPTH) throw new IOException("Azahar save folder too deep");
+        Files.createDirectories(target);
+        for (ImportPlan.Entry kid : source.children(dir.id)) {
+            ImportPlan.safeName(kid.name);
+            if (++totals[0] > MAX_ENTRIES) throw new IOException("Too many save entries");
+            Path to = target.resolve(kid.name);
+            if (kid.directory) { copyFrom(source, kid, to, depth + 1, totals); continue; }
+            try (InputStream in = Channels.newInputStream(source.open(kid.id)); OutputStream out = new FileOutputStream(to.toFile())) {
+                long size = copy(in, out, MAX_BYTES - totals[2]);
+                totals[2] += size;
+                if (size > 0) totals[1]++;
+            }
+        }
+    }
+
     private static final long MAX_RAW_BYTES = 16L * 1024 * 1024;
 
     private static String slotName(String displayName, Path loose) throws IOException {
@@ -188,7 +262,8 @@ final class SaveArchive {
         if (name.equals("Global") || name.matches("Chapter[0-9]{1,2}")) return name;
         byte[] head = new byte[4];
         try (InputStream in = Files.newInputStream(loose)) { if (in.readNBytes(head, 0, 4) == 4 && new String(head, StandardCharsets.ISO_8859_1).equals("PMOC")) return "Global"; }
-        throw new IOException("Can't tell which save slot \"" + displayName + "\" is. Rename it to Global, Chapter0, Chapter1 ... (as in an exported backup's savedata folder), or import a full backup ZIP.");
+        // Nothing in the name or header says which slot it is; Chapter0 is the game's main save.
+        return "Chapter0";
     }
 
     // Plain copy of the live tree; symlinks are refused like everywhere else in this class.

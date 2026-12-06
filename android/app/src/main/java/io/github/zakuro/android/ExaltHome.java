@@ -24,7 +24,7 @@ import java.util.Locale;
 public final class ExaltHome extends Activity {
     /** The installed game's title ID; or, with none, EXTRA_ENTRY: the game to set up (EmblemGames.ALL's index). */
     static final String EXTRA_GAME = "emblem_game", EXTRA_ENTRY = "emblem_entry";
-    private static final int PICK_GAME = 1, EXPORT_SAVES = 2, RESTORE_SAVES = 3, PICK_DLC = 4;
+    private static final int PICK_GAME = 1, EXPORT_SAVES = 2, RESTORE_SAVES = 3, PICK_DLC = 4, IMPORT_AZAHAR = 5;
     private TextView heading, status;
     private ProgressBar progress;
     private LinearLayout actions;
@@ -194,6 +194,7 @@ public final class ExaltHome extends Activity {
             actions.addView(button("Set up the game again", false, v -> { setupOpen = true; status.setText(setupText()); refresh(); }));
             actions.addView(button("Export in-game saves", false, v -> pickSaves(true)));
             actions.addView(button("Restore in-game saves", false, v -> pickSaves(false)));
+            actions.addView(button("Import saves from Azahar", false, v -> pickAzahar()));
             actions.addView(button("Back to the games", false, v -> games()));
         }
         View first = actions.getChildAt(setupOpen && !busy ? 1 : 0);
@@ -321,6 +322,12 @@ public final class ExaltHome extends Activity {
         if (busy) return;
         startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), request);
+    }
+
+    // Azahar's save is a folder, so this picks one: its sdmc folder, or anything down to title/<high>/<low>/data.
+    private void pickAzahar() {
+        if (busy) return;
+        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), IMPORT_AZAHAR);
     }
 
     private void pickSaves(boolean export) {
@@ -459,6 +466,15 @@ public final class ExaltHome extends Activity {
         String saves = id;
         if (saves == null) return;
         android.content.Context app = getApplicationContext();
+        if (request == IMPORT_AZAHAR) { run("Importing Azahar saves…", work -> {
+            java.io.File files = app.getFilesDir();
+            try (SaveArchive.Guard ignored = SaveArchive.lock(files, saves)) {
+                SaveArchive.recover(files, saves);
+                SaveArchive.restoreAzahar(files, saves, new GameImport.DocumentsSource(app.getContentResolver(), uri),
+                        android.provider.DocumentsContract.getTreeDocumentId(uri));
+            }
+            return "Azahar saves imported. Your previous saves are kept as a recovery copy.";
+        }); return; }
         if (request == EXPORT_SAVES || request == RESTORE_SAVES) run(request == EXPORT_SAVES ? "Exporting saves…" : "Restoring saves…", work -> {
             java.io.File files = app.getFilesDir();
             try (SaveArchive.Guard ignored = SaveArchive.lock(files, saves)) {
