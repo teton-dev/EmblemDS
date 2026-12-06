@@ -213,18 +213,19 @@ final class SaveArchive {
      * more than one match is refused. Extdata is left as it is. The game's save slots are replaced as a whole,
      * with the old copy kept in user.previous like any restore.
      */
-    static void restoreAzahar(File filesDir, String titleId, ImportPlan.Source source, String rootId) throws IOException {
+    static String restoreAzahar(File filesDir, String titleId, ImportPlan.Source source, String rootId) throws IOException {
         Path parent = parent(filesDir, titleId);
         String high = titleId.substring(0, 8).toLowerCase(Locale.ROOT), low = titleId.substring(8).toLowerCase(Locale.ROOT);
         String[] chain = {"title", high, low, "data"};
         List<ImportPlan.Entry[]> found = new ArrayList<>();
         List<String> where = new ArrayList<>();
+        List<String> profiles = new ArrayList<>(); // per find: the id of its <id1> folder, which holds extdata beside title
         Deque<Object[]> queue = new ArrayDeque<>();
-        queue.add(new Object[]{rootId, new ArrayList<String>()});
+        queue.add(new Object[]{rootId, new ArrayList<String>(), new ArrayList<String>(Arrays.asList(rootId))});
         for (int visited = 0; !queue.isEmpty(); visited++) {
             if (visited > MAX_ENTRIES) throw new IOException("The chosen folder is too big to search for an Azahar save. Choose Azahar's sdmc folder.");
             Object[] item = queue.poll();
-            @SuppressWarnings("unchecked") List<String> names = (List<String>) item[1];
+            @SuppressWarnings("unchecked") List<String> names = (List<String>) item[1], ids = (List<String>) item[2];
             List<ImportPlan.Entry> kids = source.children((String) item[0]);
             ImportPlan.Entry slot = null, meta = null;
             for (ImportPlan.Entry kid : kids) {
@@ -236,11 +237,16 @@ final class SaveArchive {
             boolean thisGame = names.size() >= chain.length;
             for (int k = 1; thisGame && k <= chain.length; k++)
                 thisGame = names.get(names.size() - k).equalsIgnoreCase(chain[chain.length - k]);
-            if (slot != null && meta != null && thisGame) { found.add(new ImportPlan.Entry[]{slot, meta}); where.add(String.join("/", names)); continue; }
+            if (slot != null && meta != null && thisGame) {
+                found.add(new ImportPlan.Entry[]{slot, meta}); where.add(String.join("/", names));
+                profiles.add(ids.get(ids.size() - 1 - chain.length)); // chain's first name is a child of <id1>
+                continue;
+            }
             if (names.size() >= 14) continue;
             for (ImportPlan.Entry kid : kids) if (kid.directory) {
-                List<String> next = new ArrayList<>(names); next.add(kid.name);
-                queue.add(new Object[]{kid.id, next});
+                List<String> next = new ArrayList<>(names), nextIds = new ArrayList<>(ids);
+                next.add(kid.name); nextIds.add(kid.id);
+                queue.add(new Object[]{kid.id, next, nextIds});
             }
         }
         if (found.isEmpty()) throw new IOException("No Azahar save for this game (title/" + high + "/" + low + "/data) in the chosen folder. "
@@ -267,6 +273,33 @@ final class SaveArchive {
             }
             commit(filesDir, titleId, parent, staged);
         } finally { cleanup(work); }
+        return unimportedExtdata(parent.resolve("user/extdata"), source, profiles.get(0));
+    }
+
+    /**
+     * A note when Azahar holds extra data (extdata) for this game, which the import doesn't carry over: a game keeps some
+     * of its saves there (Fates' extra slots). The game's extdata ID is the one the game formatted here; null when it
+     * hasn't made one, or Azahar has none. The save itself was imported either way, so a failure to look is no error.
+     */
+    private static String unimportedExtdata(Path ours, ImportPlan.Source source, String profileId) {
+        try {
+            String id = null;
+            if (Files.isDirectory(ours)) try (DirectoryStream<Path> kids = Files.newDirectoryStream(ours, "????????????????.format")) {
+                for (Path kid : kids) { if (id != null) return null; id = kid.getFileName().toString().substring(0, 16).toLowerCase(Locale.ROOT); }
+            }
+            if (id == null) return null;
+            ImportPlan.Entry extdata = child(source, profileId, "extdata");
+            ImportPlan.Entry high = extdata == null ? null : child(source, extdata.id, id.substring(0, 8));
+            ImportPlan.Entry low = high == null ? null : child(source, high.id, id.substring(8));
+            if (low == null || source.children(low.id).isEmpty()) return null;
+            return "Azahar also has extra data for this game (extdata " + id + "), which isn't imported. "
+                    + "If the game's other save slots look empty or old, they are in that data.";
+        } catch (IOException | RuntimeException e) { return null; }
+    }
+
+    private static ImportPlan.Entry child(ImportPlan.Source source, String parentId, String name) throws IOException {
+        for (ImportPlan.Entry kid : source.children(parentId)) if (kid.directory && kid.name.equalsIgnoreCase(name)) return kid;
+        return null;
     }
 
     // Copies a source folder with the same name, depth, count and size limits as a ZIP backup.

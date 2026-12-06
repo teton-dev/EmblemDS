@@ -561,10 +561,10 @@ public final class ExaltHome extends Activity {
             java.io.File files = app.getFilesDir();
             try (SaveArchive.Guard ignored = SaveArchive.lock(files, saves)) {
                 SaveArchive.recover(files, saves);
-                SaveArchive.restoreAzahar(files, saves, new GameImport.DocumentsSource(app.getContentResolver(), uri),
+                String extra = SaveArchive.restoreAzahar(files, saves, new GameImport.DocumentsSource(app.getContentResolver(), uri),
                         android.provider.DocumentsContract.getTreeDocumentId(uri));
+                return "Azahar saves imported. Your previous saves are kept as a recovery copy." + (extra == null ? "" : "\n" + extra);
             }
-            return "Azahar saves imported. Your previous saves are kept as a recovery copy.";
         }); return; }
         if (request == EXPORT_SAVES || request == RESTORE_SAVES) run(request == EXPORT_SAVES ? "Exporting saves…" : "Restoring saves…", work -> {
             java.io.File files = app.getFilesDir();
