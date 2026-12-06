@@ -1,0 +1,78 @@
+name: Correct EmblemDS Discord editorial note
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Remove the exact editorial sentence from the identified release messages
+        type: boolean
+        default: false
+permissions: {}
+concurrency:
+  group: correct-emblemds-discord-note
+  cancel-in-progress: false
+jobs:
+  correct:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Inspect or correct the exact Discord sentence
+        env:
+          DISCORD_RELEASE_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+          
+          IDS=['1578951968456712284','1579090651306393601']
+          PATTERN=re.compile(r'Paste into the GitHub release on `?teton-dev/EmblemDS`?\.\s+versionCode 10\.\s+The `?SHA-256:`? line must stay: the in-app updater refuses a release without it\.')
+          
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): raise RuntimeError('Redirect refused')
+          
+          def clean(text):
+              updated,count=PATTERN.subn('',text)
+              # Remove an otherwise empty quote/emphasis wrapper around the removed note.
+              if count:
+                  updated='\n'.join(line for line in updated.split('\n') if line.strip() not in ('>','**','*','__'))
+                  updated=re.sub(r'\n{3,}','\n\n',updated).strip()
+              hashes=lambda value: re.findall(r'^[ \t]*(SHA-256:[ \t]*[a-fA-F0-9]+)[ \t]*$',value,re.M)
+              if hashes(text)!=hashes(updated): raise RuntimeError('Checksum preservation check failed')
+              return updated,count
+          
+          def main():
+              hook=os.environ['DISCORD_RELEASE_WEBHOOK'].strip()
+              if not re.fullmatch(r'https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9._-]+',hook): raise RuntimeError('Invalid webhook configuration')
+              with open(os.environ['GITHUB_EVENT_PATH'],encoding='utf-8') as f: event=json.load(f)
+              apply=str(event.get('inputs',{}).get('apply','false')).lower()=='true'
+              opener=urllib.request.build_opener(NoRedirect())
+              def call(method,mid,body=None):
+                  data=None if body is None else json.dumps(body).encode()
+                  req=urllib.request.Request(hook+'/messages/'+mid,data=data,method=method,
+                      headers={'Content-Type':'application/json','User-Agent':'EmblemDSReleaseCorrection/1.0'})
+                  with opener.open(req,timeout=30) as response: return json.loads(response.read())
+              total=0
+              for mid in IDS:
+                  msg=call('GET',mid)
+                  if msg['channel_id']!='1578155963297308833': raise RuntimeError('Channel mismatch')
+                  updated,count=clean(msg.get('content',''))
+                  print('Message',mid,'matching instructions:',count,'checksum unchanged: true')
+                  if count:
+                      total+=count
+                      if apply:
+                          call('PATCH',mid,{'content':updated,'allowed_mentions':{'parse':[]}})
+                          verified=call('GET',mid)
+                          if verified['content']!=updated: raise RuntimeError('Post-edit verification failed')
+                          print('EDIT VERIFIED:',mid)
+              print('Complete. Apply:',apply,'matching instructions:',total)
+          
+          if __name__=='__main__':
+              try: main()
+              except Exception:
+                  print('Correction stopped. Sensitive error details suppressed; inspect before retrying.',file=sys.stderr)
+                  sys.exit(1)
+          PY
