@@ -271,9 +271,17 @@ public final class ExaltHome extends Activity {
         return row.getCurrent();
     }
 
+    private boolean aPressedHere;
+
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
+        // A press that opened this page (the picker acts on key down) goes on here as key repeats and ends as a key up;
+        // only a key down that starts on this page may click, or the held button would click the focused Play.
         if (e.getKeyCode() == KeyEvent.KEYCODE_BUTTON_A) {
-            if (e.getAction() == KeyEvent.ACTION_UP && getCurrentFocus() != null) getCurrentFocus().performClick();
+            if (e.getAction() == KeyEvent.ACTION_DOWN) { if (e.getRepeatCount() == 0) aPressedHere = true; }
+            else if (e.getAction() == KeyEvent.ACTION_UP) {
+                boolean click = aPressedHere; aPressedHere = false;
+                if (click && getCurrentFocus() != null) getCurrentFocus().performClick();
+            }
             return true;
         }
         if (e.getKeyCode() == KeyEvent.KEYCODE_BUTTON_B) { if (e.getAction() == KeyEvent.ACTION_UP && !busy) games(); return true; }
