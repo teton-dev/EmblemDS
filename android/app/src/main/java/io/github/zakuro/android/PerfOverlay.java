@@ -16,6 +16,9 @@ import android.view.View;
  * The graph's middle line is the frame-time target (16.7 ms, or 33.3 ms while the game runs at 30), and its height is
  * twice that, so a frame that takes 4 ms too long moves a bar an eighth of the graph: hitches stand out, jitter shows.
  * Numbers change twice a second so they can be read; the graph moves ten times a second.
+ * Docked ({@link #dock}), the same readout sits inside the device HUD bar on the bottom screen, centred in the span the
+ * bar leaves between its time and its icons: no box of its own, the bar's height, and a graph that narrows to fit, then
+ * everything smaller together.
  */
 final class PerfOverlay extends View {
     interface Source { int frameTimes(int[] out); }
@@ -31,6 +34,12 @@ final class PerfOverlay extends View {
             fill = new Paint(Paint.ANTI_ALIAS_FLAG), line = new Paint(Paint.ANTI_ALIAS_FLAG), bar = new Paint();
     private final RectF box = new RectF();
     private final float d;
+    private boolean docked;
+    /** docked: the bar's size factor, and the span (this view's width) and height it gives, in pixels */
+    private float size = 1f;
+    private int span = Integer.MAX_VALUE, dockedHeight;
+    /** the size factor of the current fit (size, or less where the span is narrow) and the graph's width (onMeasure) */
+    private float k = 1f, graphW;
     private final Runnable tick = new Runnable() {
         @Override public void run() { if (level > 0) { sample(); invalidate(); postDelayed(this, 100); } }
     };
@@ -40,8 +49,9 @@ final class PerfOverlay extends View {
         this.source = source;
         d = c.getResources().getDisplayMetrics().density;
         Typeface face = Typeface.create("sans-serif-medium", Typeface.NORMAL);
-        text.setTypeface(face); text.setTextSize(13 * d); text.setColor(Exalt.INK); text.setFontFeatureSettings("tnum");
-        unit.setTypeface(face); unit.setTextSize(10 * d); unit.setColor(Exalt.MUTED); unit.setFontFeatureSettings("tnum");
+        text.setTypeface(face); text.setColor(Exalt.INK); text.setFontFeatureSettings("tnum");
+        unit.setTypeface(face); unit.setColor(Exalt.MUTED); unit.setFontFeatureSettings("tnum");
+        textSize(1f);
         fill.setColor(0xB30A0F22);
         line.setColor(Exalt.GOLD_SOFT); line.setStrokeWidth(Math.max(1, d));
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -56,6 +66,24 @@ final class PerfOverlay extends View {
         if (level > 0) post(tick);
         requestLayout(); invalidate();
     }
+
+    int level() { return level; }
+
+    /** Draws inside the device HUD bar: {@code scale} is the bar's size factor, {@code width}/{@code height} the span it gives, in pixels. */
+    void dock(float scale, int width, int height) {
+        if (docked && size == scale && span == width && dockedHeight == height) return;
+        docked = true; size = scale; span = Math.max(0, width); dockedHeight = height;
+        requestLayout(); invalidate();
+    }
+
+    /** text 13 dp (12 docked, like the bar's own) times {@code f} */
+    private void textSize(float f) {
+        text.setTextSize((docked ? 12 : 13) * d * f);
+        unit.setTextSize((docked ? 9.5f : 10) * d * f);
+    }
+
+    /** the readout's width at the current fit */
+    private float contentWidth() { return textWidth() + graphW; }
 
     @Override protected void onDetachedFromWindow() { removeCallbacks(tick); super.onDetachedFromWindow(); }
 
@@ -87,28 +115,50 @@ final class PerfOverlay extends View {
         }
     }
 
-    private float pad() { return 8 * d; }
-    private float gap() { return 10 * d; }
-    private float graphW() { return BARS * 1.5f * d; }
+    private float pad() { return 8 * d * k; }
+    private float gap() { return 10 * d * k; }
+
+    /** everything but the graph, at the current text size */
+    private float textWidth() {
+        float x = 2 * pad() + text.measureText("000") + unit.measureText(" FPS");
+        if (level >= 2) x += gap() + text.measureText("00.0") + unit.measureText(" ms") + gap();
+        if (level >= 3 && !temps.isEmpty()) x += gap() + text.measureText(temps);
+        return x;
+    }
 
     @Override protected void onMeasure(int w, int h) {
-        float x = pad() + text.measureText("000") + unit.measureText(" FPS");
-        if (level >= 2) x += gap() + text.measureText("00.0") + unit.measureText(" ms") + gap() + graphW();
-        if (level >= 3 && !temps.isEmpty()) x += gap() + text.measureText(temps);
-        setMeasuredDimension((int) Math.ceil(x + pad()), (int) Math.ceil(26 * d));
+        k = size;
+        textSize(k);
+        float fixed = textWidth();
+        graphW = level >= 2 ? BARS * 1.5f * d * k : 0;
+        if (fixed + graphW > span && level >= 2) graphW = Math.max(BARS * 0.75f * d * k, span - fixed);
+        if (fixed + graphW > span) {
+            // still too wide with the thinnest graph: the text, gaps and graph are all linear in k, so scaling k by the
+            // shortfall makes the readout as wide as the span (1 % less for the rounding of text widths)
+            float f = 0.99f * span / (fixed + graphW);
+            k *= f;
+            textSize(k);
+            graphW *= f;
+        }
+        if (docked) setMeasuredDimension(span, dockedHeight);
+        else setMeasuredDimension((int) Math.ceil(contentWidth()), (int) Math.ceil(26 * d));
     }
 
     @Override protected void onDraw(Canvas c) {
         float h = getHeight(), r = 7 * d;
-        box.set(0, 0, getWidth(), h);
-        c.drawRoundRect(box, r, r, fill);
-        float base = h / 2 - (text.descent() + text.ascent()) / 2, x = pad();
+        if (!docked) { // docked, the bar behind is the background
+            box.set(0, 0, getWidth(), h);
+            c.drawRoundRect(box, r, r, fill);
+        }
+        // docked, the readout is centred in the span this view covers
+        float base = h / 2 - (text.descent() + text.ascent()) / 2, x = (docked ? (getWidth() - contentWidth()) / 2 : 0) + pad();
         x = value(c, fps, " FPS", x, base, fpsColor());
         if (level >= 2) {
             x = value(c, ms, " ms", x + gap(), base, Exalt.INK);
             x += gap();
-            graph(c, x, 4 * d, graphW(), h - 8 * d);
-            x += graphW();
+            float inset = h * (docked ? 0.18f : 4f / 26);
+            graph(c, x, inset, graphW, h - 2 * inset);
+            x += graphW;
         }
         if (level >= 3 && !temps.isEmpty()) c.drawText(temps, x + gap(), base, text);
     }

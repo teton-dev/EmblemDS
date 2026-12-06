@@ -388,20 +388,23 @@ public final class GamePicker extends Activity implements DisplayManager.Display
             sp.bottomMargin = dp(this, 12);
             screen.addView(statusBar(), sp);
         }
+        // A phone held upright: the carts above the strip and its lines, which need the height more than the carts do
+        boolean upright = withList && getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT;
         LinearLayout across = new LinearLayout(this);
-        across.setOrientation(LinearLayout.HORIZONTAL);
+        across.setOrientation(upright ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams cartsLp = upright ? new LinearLayout.LayoutParams(-1, 0, 0.8f) : new LinearLayout.LayoutParams(0, -1, 1.15f);
         cartStage = CartStage.create(this);
         if (cartStage != null) {
-            across.addView(cartStage, new LinearLayout.LayoutParams(0, -1, 1.15f));
+            across.addView(cartStage, cartsLp);
             refreshCarts();
         } else {
             TextView name = Glass.text(this, "EmblemDS", 40, Glass.INK, true);
             name.setGravity(Gravity.CENTER);
-            across.addView(name, new LinearLayout.LayoutParams(0, -1, 1.15f));
+            across.addView(name, cartsLp);
         }
         if (withList) {
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1f);
-            lp.leftMargin = dp(this, 16);
+            LinearLayout.LayoutParams lp = upright ? new LinearLayout.LayoutParams(-1, 0, 1.2f) : new LinearLayout.LayoutParams(0, -1, 1f);
+            if (upright) lp.topMargin = dp(this, 12); else lp.leftMargin = dp(this, 16);
             across.addView(listScreen(this), lp);
         }
         screen.addView(across, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -417,6 +420,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         bar.setPadding(dp(this, 18), dp(this, 8), dp(this, 18), dp(this, 8));
         statusName = Glass.text(this, "", 16, Glass.INK, true);
         statusName.setSingleLine(true);
+        statusName.setEllipsize(android.text.TextUtils.TruncateAt.END); // a long name beside the clock on a phone held upright
         bar.addView(statusName, new LinearLayout.LayoutParams(0, -2, 1));
         statusClock = Glass.text(this, "", 16, Glass.INK, true);
         statusClock.setSingleLine(true);
