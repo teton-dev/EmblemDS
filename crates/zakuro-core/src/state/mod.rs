@@ -357,6 +357,13 @@ impl System {
         }
         self.cro = saved.cro;
         if let Some(library) = &mut self.recompiled {
+            // the executable's code as the state has it: an enhancement or cheat on when it was
+            // saved changed functions there, which the interpreter has to run. its cheats write
+            // the same words again and change nothing, so they would never ask for this check
+            if library.checks_itself() {
+                let stale = library.check(&mut self.memory);
+                log::info!("the state's code checked, {stale} functions run in the interpreter");
+            }
             for module in &self.cro.modules {
                 library.place(&module.name, module.base, &mut self.memory);
             }
