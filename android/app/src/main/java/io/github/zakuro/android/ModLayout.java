@@ -44,11 +44,11 @@ final class ModLayout {
 
     /**
      * The game's region as the names mods use for it in file names. EmblemDS's games are known by their cart codes
-     * (EmblemGames, per release), whose last letter is the region.
+     * (EmblemGames), whose last letter is the region.
      */
     private static String[] regionNames(String titleId) {
         EmblemGames.Entry game = EmblemGames.entry(titleId);
-        String code = game != null ? game.code(titleId) : "J";
+        String code = game != null ? game.code : "J";
         switch (code.charAt(code.length() - 1)) {
             case 'E': return new String[]{"na", "us", "usa"};
             case 'P': return new String[]{"eu", "pal", "eur"};

@@ -201,7 +201,7 @@ public final class ExaltHome extends Activity {
     }
 
     private String setupText() {
-        return "Choose your own decrypted copy of " + name() + " (the US release" + (entry == EmblemGames.FATES ? ", Special Edition" : "")
+        return "Choose your own decrypted copy of " + name() + " (the " + (entry == EmblemGames.AWAKENING_EUR ? "European" : "US") + " release" + (entry == EmblemGames.FATES ? ", Special Edition" : "")
                 + "). EmblemDS builds the game's code for this device from it: this takes about 5 to 15 minutes. "
                 + "Keep EmblemDS open and the device charging. Your saves stay as they are.";
     }
@@ -326,7 +326,7 @@ public final class ExaltHome extends Activity {
     private void pickSaves(boolean export) {
         if (busy) return;
         Intent i = new Intent(export ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(export ? "application/zip" : "*/*");
-        if (export) i.putExtra(Intent.EXTRA_TITLE, "EmblemDS-" + (entry == null ? id : entry.code(id).replace("CTR-P-", "")) + "-saves-"
+        if (export) i.putExtra(Intent.EXTRA_TITLE, "EmblemDS-" + (entry == null ? id : entry.code.replace("CTR-P-", "")) + "-saves-"
                 + new java.text.SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new java.util.Date()) + ".zip");
         startActivityForResult(i, export ? EXPORT_SAVES : RESTORE_SAVES);
     }

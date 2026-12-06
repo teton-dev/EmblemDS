@@ -127,7 +127,7 @@ final class CartArt {
         paint.setTextAlign(Paint.Align.RIGHT);
         paint.setTextSize(h * 0.055f);
         paint.setLetterSpacing(0.08f);
-        canvas.drawText(game.code(id).replace("CTR-P-", "CTR-") + "-" + game.region(id), w * 0.94f, h * 0.93f, paint);
+        canvas.drawText(game.code.replace("CTR-P-", "CTR-") + "-" + game.region(), w * 0.94f, h * 0.93f, paint);
         paint.setLetterSpacing(0f);
         if (id == null) {
             paint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));

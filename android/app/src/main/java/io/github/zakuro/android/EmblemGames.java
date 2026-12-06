@@ -19,18 +19,13 @@ final class EmblemGames {
     private EmblemGames() { }
 
     static final class Entry {
-        /** The title ID (16 uppercase hex digits) of the release the picker shows before it is set up. */
+        /** The title ID (16 uppercase hex digits). */
         final String id;
         final String name;
         /** The few words the picker writes under it before it is set up. */
         final String note;
-        /** That release's cartridge code, printed on the back of its cart in the picker. */
+        /** The cartridge's code, printed on the back of its cart in the picker. */
         final String code;
-        /**
-         * Every release setup takes for this game, as {title ID, cart code}, id and code first. One cart in the picker
-         * stands for any of them; whichever is set up is the game's installed title.
-         */
-        final String[][] releases;
         /** EmblemDS's Awakening-only mods: the feet, Naga's Tear and Recall Fate, Bonus Box. */
         final boolean awakeningMods;
         /**
@@ -45,30 +40,14 @@ final class EmblemGames {
         final boolean noGlow;
 
         Entry(String id, String name, String note, String code, boolean awakeningMods, String wide, String[][] combat, boolean hdMovies,
-                boolean noGlow, String[]... otherReleases) {
+                boolean noGlow) {
             this.id = id; this.name = name; this.note = note; this.code = code; this.awakeningMods = awakeningMods;
             this.wide = wide; this.combat = combat; this.hdMovies = hdMovies; this.noGlow = noGlow;
-            releases = new String[otherReleases.length + 1][];
-            releases[0] = new String[]{id, code};
-            System.arraycopy(otherReleases, 0, releases, 1, otherReleases.length);
         }
 
-        /** Whether a title ID is one of this game's releases. */
-        boolean has(String titleId) {
-            for (String[] r : releases) if (r[0].equalsIgnoreCase(titleId)) return true;
-            return false;
-        }
-
-        /** The cart code of a title ID's release; the first release's for null or a title of another game. */
-        String code(String titleId) {
-            if (titleId != null) for (String[] r : releases) if (r[0].equalsIgnoreCase(titleId)) return r[1];
-            return code;
-        }
-
-        /** The region a release is for ("USA", "EUR"), from the last letter of its cart code. */
-        String region(String titleId) {
-            String c = code(titleId);
-            switch (c.charAt(c.length() - 1)) {
+        /** The region the release is for ("USA", "EUR"), from the last letter of its cart code. */
+        String region() {
+            switch (code.charAt(code.length() - 1)) {
                 case 'P': return "EUR";
                 case 'J': return "JPN";
                 default: return "USA";
@@ -76,16 +55,20 @@ final class EmblemGames {
         }
     }
 
-    // Awakening: the US release, or the European one (EmblemDS's overrides relocated to its addresses, exalt-mods)
-    static final Entry AWAKENING = new Entry("00040000000A0500", "Fire Emblem Awakening", "US or European release", "CTR-P-AFEE", true,
-            "16:9", new String[][]{{"60 fps, original speed", "Combat 60 fps (original speed)"}, {"60 fps, faster", "Combat 60 fps (faster)"}}, true, true,
-            new String[]{"000400000009F100", "CTR-P-AFEP"});
+    private static final String[][] AWAKENING_COMBAT =
+            {{"60 fps, original speed", "Combat 60 fps (original speed)"}, {"60 fps, faster", "Combat 60 fps (faster)"}};
+    static final Entry AWAKENING = new Entry("00040000000A0500", "Fire Emblem Awakening", "US release", "CTR-P-AFEE", true,
+            "16:9", AWAKENING_COMBAT, true, true);
+    // the European release: the same mods and enhancements at its own addresses (exalt-mods' awakening_eur.txt,
+    // enhancements.txt), its own cart so both releases can be set up side by side
+    static final Entry AWAKENING_EUR = new Entry("000400000009F100", "Fire Emblem Awakening", "European release", "CTR-P-AFEP", true,
+            "16:9", AWAKENING_COMBAT, true, true);
     static final Entry ECHOES = new Entry("00040000001B4000", "Fire Emblem Echoes: Shadows of Valentia", "US release", "CTR-P-AJJE", false,
             "16:9", new String[][]{{"60 fps", "Combat 60 fps"}}, true, true);
     // Fates Special Edition: a "No glow" is still to be made for its own code (PLAN.MD)
     static final Entry FATES = new Entry("0004000000179800", "Fire Emblem Fates", "Special Edition (US): all three paths", "CTR-P-BFZE", false,
             "16:9", new String[][]{{"60 fps", "Combat 60 fps"}}, true, false);
-    static final Entry[] ALL = {AWAKENING, ECHOES, FATES};
+    static final Entry[] ALL = {AWAKENING, AWAKENING_EUR, ECHOES, FATES};
 
     /** The game's name without "Fire Emblem" and its subtitle, for where there is little room: "Awakening", "Echoes", "Fates". */
     static String shortName(Entry e) {
@@ -95,7 +78,7 @@ final class EmblemGames {
     }
 
     /** Whether a title is Awakening, either release (the only one with EmblemDS's own mods). */
-    static boolean isAwakening(String id) { return id != null && AWAKENING.has(id); }
+    static boolean isAwakening(String id) { Entry e = entry(id); return e != null && e.awakeningMods; }
 
     /** The installed games' title IDs. */
     static SortedSet<String> installed(Context c) { return GameImport.importedIds(c.getFilesDir()); }
@@ -103,7 +86,7 @@ final class EmblemGames {
     /** The entry a title ID belongs to, or null for a title EmblemDS doesn't play. */
     static Entry entry(String id) {
         if (id == null) return null;
-        for (Entry e : ALL) if (e.has(id)) return e;
+        for (Entry e : ALL) if (id.equalsIgnoreCase(e.id)) return e;
         return null;
     }
 
@@ -115,21 +98,18 @@ final class EmblemGames {
         Entry e = entry(found);
         if (e == null) throw new java.io.IOException("Setup found title " + found + ", which EmblemDS has no entry for. Nothing was changed.");
         Entry wanted = entry(expected);
-        if (expected != null && wanted == e && !found.equalsIgnoreCase(expected)) throw new java.io.IOException("This file is the " + e.region(found)
-                + " release of " + e.name + " (" + found + "), but the " + e.region(expected) + " release (" + expected + ") is set up, and its saves"
-                + " belong to it. Choose a file of the " + e.region(expected) + " release to set it up again. Nothing was changed.");
+        if (expected != null && wanted != null && wanted != e && wanted.name.equals(e.name)) throw new java.io.IOException("This file is the "
+                + e.region() + " release of " + e.name + " (" + found + "), not the " + wanted.region() + " release (" + expected + ") being set up"
+                + " again. Choose that release's file, or set up the " + e.region() + " release from its own cart in the game list. Nothing was changed.");
         if (expected != null && !found.equalsIgnoreCase(expected)) throw new java.io.IOException("This file is " + e.name + " (" + found + "), not "
                 + (wanted != null ? wanted.name + " (" + expected + ")" : expected) + ". Choose that game's file to set it up again, or set up "
                 + e.name + " from the game list. Nothing was changed.");
         return e;
     }
 
-    /** The installed title of an entry, or null when it isn't set up. With two of its releases set up, the one played last. */
+    /** The installed title of an entry, or null when it isn't set up. */
     static String installedId(Context c, Entry e) {
-        SortedSet<String> ids = installed(c);
-        String last = prefs(c).getString("last_game", null);
-        if (last != null && ids.contains(last) && e.has(last)) return last;
-        for (String id : ids) if (entry(id) == e) return id;
+        for (String id : installed(c)) if (entry(id) == e) return id;
         return null;
     }
 

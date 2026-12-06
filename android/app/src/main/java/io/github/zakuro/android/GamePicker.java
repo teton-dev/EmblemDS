@@ -274,8 +274,8 @@ public final class GamePicker extends Activity implements DisplayManager.Display
             EmblemGames.Entry game = EmblemGames.ALL[i];
             String id = ids.get(i);
             boolean art = id != null && CartArt.extracted(this, id);
-            cards.add(new CartStage.Card(game.code(id) + (id == null ? "" : art ? "/art" : "/set"),
-                    CartArt.label(this, game, id, stage.labelAspect()), CartArt.backCode(game.code(id))));
+            cards.add(new CartStage.Card(game.code + (id == null ? "" : art ? "/art" : "/set"),
+                    CartArt.label(this, game, id, stage.labelAspect()), CartArt.backCode(game.code)));
         }
         return cards;
     }

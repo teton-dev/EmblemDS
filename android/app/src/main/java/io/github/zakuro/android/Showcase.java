@@ -144,7 +144,7 @@ final class Showcase extends FrameLayout {
 
         chips.removeAllViews();
         List<String[]> facts = new ArrayList<>();
-        facts.add(new String[]{next.product != null && !next.product.isEmpty() ? next.product : next.game.code(next.id), ""});
+        facts.add(new String[]{next.product != null && !next.product.isEmpty() ? next.product : next.game.code, ""});
         if (next.id == null) facts.add(new String[]{"Not set up", ""});
         else {
             // only what is worth a glance: trouble, and files away from internal storage
