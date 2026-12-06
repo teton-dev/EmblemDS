@@ -82,9 +82,8 @@ final class CartArt {
     private static final int PAPER = 0xFFF0F0EC, INK = 0xFF1B2238, MUTED = 0xFF6B7287;
 
     /**
-     * The label, as a real one is laid out: a header strip, the game's HOME Menu icon large in the middle, the
-     * cartridge's code along the bottom. aspect is the sticker's width over its height. Without art (not set up)
-     * the game's name stands in for the icon.
+     * The label: the game's HOME Menu icon filling the sticker above a strip with the cartridge's code. aspect is
+     * the sticker's width over its height. Without art (not set up) the game's name stands in for the icon.
      */
     static Bitmap label(Context c, EmblemGames.Entry game, String id, float aspect) {
         int w = LABEL_WIDTH, h = Math.round(LABEL_WIDTH / aspect);
@@ -93,21 +92,10 @@ final class CartArt {
         canvas.drawColor(PAPER);
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
 
-        // header: the app's name, a rule under it
-        float header = h * 0.13f;
-        paint.setColor(INK);
-        paint.setTypeface(Typeface.create("sans-serif-black", Typeface.ITALIC));
-        paint.setTextSize(header * 0.55f);
-        paint.setTextAlign(Paint.Align.LEFT);
-        canvas.drawText("EmblemDS", w * 0.06f, header * 0.72f, paint);
-        paint.setStrokeWidth(Math.max(2f, h * 0.006f));
-        paint.setColor(0xFFC9A54E);
-        canvas.drawLine(w * 0.05f, header, w * 0.95f, header, paint);
-
         Bitmap icon = id == null ? null : icon(c, id);
-        RectF art = new RectF(w * 0.07f, header + h * 0.05f, w * 0.93f, h * 0.76f);
-        if (icon != null) drawIcon(canvas, icon, art);
+        if (icon != null) fillWithIcon(canvas, icon, new RectF(0, 0, w, h * 0.86f));
         else {
+            RectF art = new RectF(w * 0.07f, h * 0.06f, w * 0.93f, h * 0.76f);
             // the name, as large as fits on up to three lines
             paint.setColor(INK);
             paint.setTypeface(Typeface.create("serif", Typeface.BOLD));
@@ -139,19 +127,19 @@ final class CartArt {
     }
 
     /**
-     * The icon (48x48) as large as fits in the rectangle, centred and framed. Scaled by a whole number with no
-     * filtering, so its pixels stay even and sharp rather than blurred.
+     * The icon (48x48) covering the rectangle, centred, its overflow cut off. Scaled by the smallest whole number
+     * that covers it, with no filtering, so its pixels stay even and sharp rather than blurred.
      */
-    private static void drawIcon(Canvas canvas, Bitmap icon, RectF box) {
-        int scale = Math.max(1, (int) Math.min(box.width() / icon.getWidth(), box.height() / icon.getHeight()));
+    private static void fillWithIcon(Canvas canvas, Bitmap icon, RectF box) {
+        int scale = (int) Math.ceil(Math.max(box.width() / icon.getWidth(), box.height() / icon.getHeight()));
         float w = icon.getWidth() * scale, h = icon.getHeight() * scale;
         RectF to = new RectF(box.centerX() - w / 2, box.centerY() - h / 2, box.centerX() + w / 2, box.centerY() + h / 2);
         Paint pixels = new Paint();
         pixels.setFilterBitmap(false);
+        canvas.save();
+        canvas.clipRect(box);
         canvas.drawBitmap(icon, null, to, pixels);
-        Paint frame = new Paint(Paint.ANTI_ALIAS_FLAG);
-        frame.setStyle(Paint.Style.STROKE); frame.setColor(0x33000000); frame.setStrokeWidth(2f);
-        canvas.drawRect(to, frame);
+        canvas.restore();
     }
 
     private static boolean opaque(Bitmap b) {
