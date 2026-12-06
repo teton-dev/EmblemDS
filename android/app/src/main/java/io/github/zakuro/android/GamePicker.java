@@ -100,6 +100,8 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     private TextView noteText;
     /** A move waiting to be confirmed: to the card (true) or to internal storage (false); null for none. */
     private Boolean confirmMove;
+    /** The move's warning is shown (askMove measured), and whether it said the game is running (runMove rechecks). */
+    private boolean moveReady, moveWarnedRunning;
     private boolean moving;
     /** Play the chosen game once the picker shows (its home-screen icon was tapped while another game ran). */
     private boolean playWhenShown;
@@ -503,7 +505,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         if (confirmMove != null) {
             boolean toCard = confirmMove;
             noteText.setText(note);
-            action(context, toCard ? "Move to microSD card" : "Move to Internal Storage", () -> runMove(id, toCard));
+            action(context, toCard ? "Move to microSD card" : "Move to Internal Storage", () -> { if (moveReady) runMove(id, toCard); });
             action(context, "Cancel", () -> { confirmMove = null; note = null; refill(); });
             return;
         }
@@ -647,23 +649,27 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     /** The move's question: how much it copies, the free space, and that a running game ends. */
     private void askMove(String id, boolean toCard) {
         confirmMove = toCard;
+        moveReady = false;
         note = "Measuring the game's files…";
         refill();
         int asked = game;
         Context app = getApplicationContext();
         new Thread(() -> {
             String text;
+            boolean[] warned = {false};
             try {
                 long size = GameStorage.size(app, id);
                 long free = toCard ? GameStorage.cardFree(app) : GameStorage.internalFree(app);
                 text = String.format(java.util.Locale.ROOT, "Moves %.1f GB of the game's files (the game file, DLC, textures, HD movies and mods) to %s, which has %.1f GB free. "
                         + "Its code and saves stay on internal storage.", size / 1e9, toCard ? "the microSD card" : "internal storage", free / 1e9);
                 String running = runningGame(app);
-                if (id.equals(running)) text += "\n\n" + name(id) + " is running: moving its files ends it. Unsaved progress will be lost; in-game saves and save states are kept.";
+                warned[0] = id.equals(running);
+                if (warned[0]) text += "\n\n" + name(id) + " is running: moving its files ends it. Unsaved progress will be lost; in-game saves and save states are kept.";
             } catch (Exception e) { text = e.getMessage(); }
             String measured = text;
             handler.post(() -> {
                 if (isDestroyed() || game != asked || confirmMove == null || moving) return;
+                moveReady = true; moveWarnedRunning = warned[0];
                 note = measured;
                 if (noteText != null) noteText.setText(measured);
             });
@@ -679,7 +685,11 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         new Thread(() -> {
             String done;
             try {
-                if (id.equals(runningGame(app))) endGame(app);
+                if (id.equals(runningGame(app))) {
+                    // it started after the warning was shown: the player hasn't been told it ends
+                    if (!moveWarnedRunning) throw new java.io.IOException(name(id) + " is running now: moving its files ends it. Choose the move again to confirm.");
+                    endGame(app);
+                }
                 GameStorage.move(app, id, toCard, (copied, total) -> handler.post(() -> {
                     String text = String.format(java.util.Locale.ROOT, "Copying… %.1f of %.1f GB", copied / 1e9, total / 1e9);
                     note = text;
@@ -803,14 +813,16 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         if (GameStorage.place(this, id) == GameStorage.Place.CARD_MISSING) { refill(); return; }
         if (EmblemGames.launchFailed(this, id) || EmblemGames.setupUnfinished(this, id)) { openPage(id); return; }
         String running = runningGame(this);
-        if (running != null && !running.equals(id)) {
-            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Switch games?")
-                    .setMessage(name(running) + " is still running. Unsaved progress in it will be lost; in-game saves and save states are kept.")
-                    .setPositiveButton("Switch", (d, w) -> start(id))
-                    .setNegativeButton("Cancel", null).show();
-            return;
-        }
+        if (running != null && !running.equals(id)) { confirmSwitch(this, running, () -> start(id)); return; }
         start(id);
+    }
+
+    /** The one warning before a game's process ending (to start another game) throws away its unsaved progress. */
+    static void confirmSwitch(Context context, String running, Runnable proceed) {
+        new AlertDialog.Builder(context, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Switch games?")
+                .setMessage(name(running) + " is still running. Unsaved progress in it will be lost; in-game saves and save states are kept.")
+                .setPositiveButton("Switch", (d, w) -> proceed.run())
+                .setNegativeButton("Cancel", null).show();
     }
 
     /**

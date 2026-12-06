@@ -304,9 +304,26 @@ public final class ExaltHome extends Activity {
         if (busy) return;
         String game = id;
         busy = true;
+        android.content.Context app = getApplicationContext();
+        // another game may still run in the background (left with Home): ask before its process ends
+        new Thread(() -> {
+            String running = GamePicker.runningGame(app);
+            if (running != null && !running.equals(game)) {
+                runOnUiThread(() -> {
+                    busy = false;
+                    GamePicker.confirmSwitch(this, running, () -> start(game));
+                });
+                return;
+            }
+            runOnUiThread(() -> { busy = false; start(game); });
+        }, "emblem-check-running").start();
+    }
+
+    /** Ends another game's process (the player agreed, or none runs), then starts the game. */
+    private void start(String game) {
+        if (busy) return;
+        busy = true;
         EmblemGames.setCurrent(this, game);
-        // another game's process ends first (this page is only reached with no game open: through the game's menu,
-        // which warned, or from the picker)
         android.content.Context app = getApplicationContext();
         new Thread(() -> {
             try { GamePicker.endOtherGame(app, game); }
