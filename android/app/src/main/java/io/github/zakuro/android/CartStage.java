@@ -32,15 +32,15 @@ import javax.microedition.khronos.opengles.GL10;
  * The game picker's top screen (ported from the goldenrod-eterna/SinjohDS picker, adapted to 3DS cartridges): the
  * games as cartridges in a row, the chosen one in the middle under a spotlight. Each wears a label made from its own
  * icon and banner (CartArt) and, on its back, its cartridge code. The chosen cart turns and bobs in the light that
- * shines up out of a slot at the bottom centre of the screen; pointing at another slides the row. When a game is
- * chosen to play ({@link #seat}), its cart turns to the front and is pushed into the slot with a soft click.
+ * shines up from the bottom centre of the screen; pointing at another slides the row. When a game is chosen to play
+ * ({@link #seat}), its cart turns to the front and drops down off the screen, with a soft click as it goes.
  *
  * <p>The cart is one small mesh (about two hundred triangles, made by android/exalt/cart3ds.py from "3DS Cartridge"
  * by SGLilac, CC BY 4.0: assets/licenses/3DS-CARTRIDGE-MODEL.txt) with the model's colour texture, whose sample label
  * and back stamp are painted out; the shader puts each game's label on the sticker and its code on the back. Drawn
  * with OpenGL ES 3 in a view of its own, which renders only while it is attached and visible. The chosen cart is lit
  * from the upper left with a rim of light on the faces that turn away from the eye (Fresnel) and throws a soft shadow
- * down and to the right on the backdrop; the slot's beam of light is one blended shape and the dust in it a few
+ * down and to the right on the backdrop; the beam of light is one blended shape and the dust in it a few
  * dozen points. The stage is see-through: it is drawn over the picker's ground (the game's blurred backdrop, Glass),
  * its shadow darkening what is under it and its light adding to it. An app built without the asset has no stage ({@link #create} returns null). The click is made here
  * from a few decaying tones and a burst of noise: no sound file.
@@ -58,25 +58,23 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
     private static final float CAMERA_DISTANCE = 4.6f;
     private static final float HALF_HEIGHT = CAMERA_DISTANCE * (float) Math.tan(Math.toRadians(FOV_DEGREES / 2));
 
-    // Seating: when a game is chosen to play, its cart turns to face the front and is pushed down into the slot.
-    // Quick, in seconds from its start: the turn, the drop to just short of home, the push against the slot's spring
-    // (the click is there), then the spring's small give.
+    // Seating: when a game is chosen to play, its cart turns to face the front and drops down off the bottom of the
+    // screen, faster as it goes. In seconds from its start: the turn, and the drop, which ends with the cart out of
+    // sight (the click is there: it has gone into the console).
     private static final float SEAT_TURN = 0.14f;
-    private static final float SEAT_DROP_END = 0.24f;
-    private static final float SEAT_PUSH_END = 0.34f;
-    private static final float SEAT_CLICK_AT = 0.31f;
-    private static final float SEAT_SETTLE = 0.22f;
-    /** When the stage says the cart is seated (seat's callback). */
-    private static final float SEAT_DONE = 0.60f;
-    /** The stage's start: the slot's light comes on, and the chosen cart's turn gets up to speed, over these seconds. */
+    private static final float SEAT_DROP_END = 0.42f;
+    private static final float SEAT_CLICK_AT = SEAT_DROP_END;
+    /** When the stage says the cart is gone (seat's callback): a moment after it left. */
+    private static final float SEAT_DONE = 0.48f;
+    /** The stage's start: the light comes on, and the chosen cart's turn gets up to speed, over these seconds. */
     private static final float LIGHT_ON = 0.5f;
     private static final float SPIN_UP = 0.8f;
     private static final float SPIN_DEGREES_PER_SECOND = 55f;
     private static final float BOB_HEIGHT = 0.035f;
     private static final float BOB_SECONDS = 3.4f;
 
-    /** In the slot: the cart's centre this far above the screen's bottom edge (most of the cart below it). */
-    private static final float SLOT_Y = -HALF_HEIGHT + 0.12f;
+    /** Gone: the cart's centre this far down, so the whole cart (1 unit tall) and its shadow are below the screen. */
+    private static final float GONE_Y = -HALF_HEIGHT - 0.85f;
     private static final float REST_Y = 0.08f;
 
     // The row: the carts beside the chosen one are smaller, further back, dimmer and face the front
@@ -143,16 +141,13 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         + "  float shine = pow(max(dot(normal, normalize(light + view)), 0.0), 24.0);\n"
         // Fresnel: a face seen at a grazing angle reflects more of the (cool) light around it
         + "  float rim = pow(1.0 - max(dot(normal, view), 0.0), 3.0);\n"
-        // The slot's light, from below and in front: warm, and only on the chosen cart (uUplight)
+        // The beam's light, from below and in front: warm, and only on the chosen cart (uUplight)
         + "  float uplight = max(dot(normal, normalize(vec3(0.0, -0.80, 0.60))), 0.0);\n"
         + "  vec3 lit = base * (0.50 + 0.72 * diffuse) + vec3(0.20) * shine + vec3(0.42, 0.50, 0.66) * rim * 0.7\n"
         + "      + base * vec3(1.0, 0.93, 0.80) * (0.55 * uplight * uUplight);\n"
         + "  gl_FragColor = vec4(lit * uBrightness, 1.0);\n"
         + "}\n";
 
-    private static final String FLAT_VERTEX_SHADER =
-        "attribute vec2 aPosition;\n"
-        + "void main() { gl_Position = vec4(aPosition, 0.0, 1.0); }\n";
     private static final String FLAT_FRAGMENT_SHADER =
         "precision mediump float;\n"
         + "uniform vec4 uColor;\n"
@@ -179,15 +174,15 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
     private static final float SHADOW_CORE = 0.52f; // of the backdrop's brightness
     private static final float SHADOW_EDGE = 0.80f;
 
-    // The light: it shines up out of the slot onto the chosen cart, as light scattered in the air (one shape, added to
-    // the picture: as wide as the slot where it leaves it and only a little wider at its end, brightest at the slot
-    // and along its axis, with slow faint streaks). aPosition: across the beam (-1..1) and along it (0 at the slot,
-    // 1 at its end). Widths are in halves of the screen's height, so the beam keeps its shape on any screen.
-    private static final float SLOT_HALF_WIDTH = 0.62f; // in the scene's units: the cart is 1 wide
-    private static final float SLOT_LIP = 0.045f; // the slot's height above the screen's bottom edge (-1..1)
-    private static final float BEAM_TOP = -1f + SLOT_LIP;
+    // The light: it shines up from the screen's bottom edge onto the chosen cart, as light scattered in the air (one
+    // shape, added to the picture: a little wider than a cart where it starts and only a little wider at its end,
+    // brightest at its start and along its axis, with slow faint streaks). aPosition: across the beam (-1..1) and
+    // along it (0 at the bottom edge, 1 at its end). Widths are in halves of the screen's height, so the beam keeps
+    // its shape on any screen. BEAM_TOP is where it starts (the bottom edge), BEAM_BOTTOM where it ends.
+    private static final float BEAM_START_HALF_WIDTH = 0.62f; // in the scene's units: the cart is 1 wide
+    private static final float BEAM_TOP = -1f;
     private static final float BEAM_BOTTOM = 0.86f;
-    private static final float BEAM_TOP_HALF_WIDTH = SLOT_HALF_WIDTH / HALF_HEIGHT;
+    private static final float BEAM_TOP_HALF_WIDTH = BEAM_START_HALF_WIDTH / HALF_HEIGHT;
     private static final float BEAM_BOTTOM_HALF_WIDTH = BEAM_TOP_HALF_WIDTH * 1.22f;
     private static final String BEAM_VERTEX_SHADER =
         "uniform float uAspect;\n"
@@ -213,7 +208,7 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         + "  gl_FragColor = vec4(vec3(1.0, 0.95, 0.84) * (0.21 * core * streaks * along * uStrength), 0.0);\n"
         + "}\n";
 
-    // Dust in the beam: a few points that rise slowly from the slot and catch the light now and then. aSeed: two places and a
+    // Dust in the beam: a few points that rise slowly from the bottom edge and catch the light now and then. aSeed: two places and a
     // phase, each 0..1.
     private static final int DUST_COUNT = 26;
     private static final String DUST_VERTEX_SHADER =
@@ -224,7 +219,7 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         + "attribute vec3 aSeed;\n"
         + "varying float vGlow;\n"
         + "void main() {\n"
-        + "  float along = fract(aSeed.y + uTime * (0.006 + 0.010 * aSeed.z));\n" // 0 at the slot, 1 at the beam's end
+        + "  float along = fract(aSeed.y + uTime * (0.006 + 0.010 * aSeed.z));\n" // 0 at the bottom edge, 1 at the beam's end
         + "  float halfWidth = mix(" + BEAM_TOP_HALF_WIDTH + ", " + BEAM_BOTTOM_HALF_WIDTH + ", along) * 0.8;\n"
         + "  float across = (aSeed.x * 2.0 - 1.0) + 0.10 * sin(uTime * (0.11 + 0.2 * aSeed.z) + aSeed.z * 40.0);\n"
         + "  gl_Position = vec4(across * halfWidth / uAspect,\n"
@@ -298,10 +293,11 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
     /** A seating was asked for (seat): it starts with the next frame drawn. */
     private volatile boolean seatWanted;
     private volatile Runnable whenSeated;
+    /** A seating is to be undone (unseat): the cart is back in its place with the next frame. */
+    private volatile boolean unseatWanted;
 
     // GL thread only
     private int program;
-    private int flatProgram;
     private int shadowProgram;
     private int beamProgram;
     private int dustProgram;
@@ -325,8 +321,6 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
     private long seatStartMs;
     private float seatFromAngle;
     private boolean clickDue;
-    /** How much the slot's light is on (0..1): its opening glows with it. */
-    private float slotGlow;
 
     /** A stage, or null when the app has no cart model (or it can't be read). */
     static CartStage create(Context context) {
@@ -482,13 +476,20 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
     }
 
     /**
-     * The chosen game is to be played: its cart turns to face the front and is pushed into the slot, with a soft
-     * click. whenSeated runs on the main thread once it is home (about half a second later), only if the stage is
-     * drawing; a caller that must go on regardless keeps a timer of its own.
+     * The chosen game is to be played: its cart turns to face the front and drops down off the screen, with a soft
+     * click as it leaves. whenSeated runs on the main thread once it is gone (about half a second later), only if the
+     * stage is drawing; a caller that must go on regardless keeps a timer of its own.
      */
     void seat(Runnable whenSeated) {
         this.whenSeated = whenSeated;
         seatWanted = true;
+    }
+
+    /** The game did not start after all: the chosen cart is back in its place, floating in the light. */
+    void unseat() {
+        whenSeated = null;
+        seatWanted = false;
+        unseatWanted = true;
     }
 
     /**
@@ -509,7 +510,6 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         generation++;
         bodyTexture = texture(body);
         program = link(VERTEX_SHADER, FRAGMENT_SHADER);
-        flatProgram = link(FLAT_VERTEX_SHADER, FLAT_FRAGMENT_SHADER);
         shadowProgram = link(SHADOW_VERTEX_SHADER, FLAT_FRAGMENT_SHADER);
         beamProgram = link(BEAM_VERTEX_SHADER, BEAM_FRAGMENT_SHADER);
         dustProgram = link(DUST_VERTEX_SHADER, DUST_FRAGMENT_SHADER);
@@ -542,7 +542,7 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
     public void onDrawFrame(GL10 unused) {
         GLES20.glClearColor(0f, 0f, 0f, 0f);
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
-        if (program == 0 || flatProgram == 0 || shadowProgram == 0 || beamProgram == 0 || dustProgram == 0) {
+        if (program == 0 || shadowProgram == 0 || beamProgram == 0 || dustProgram == 0) {
             return;
         }
 
@@ -551,7 +551,6 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         lastFrameMs = now;
         Row current = row;
         if (current.slots.length == 0) {
-            drawSlot();
             return;
         }
         if (stageStartMs == 0) {
@@ -561,6 +560,11 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
             current.slots[current.chosen].appear = 1f;
         }
         float seconds = (now - stageStartMs) / 1000f;
+        if (unseatWanted) {
+            unseatWanted = false;
+            seatStartMs = 0;
+            clickDue = false;
+        }
         if (seatWanted) {
             seatWanted = false;
             seatStartMs = now;
@@ -581,14 +585,13 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
 
         // The row slides toward the chosen cart
         centre += (current.chosen - centre) * (1f - (float) Math.exp(-SLIDE_RATE * step));
-        // The slot's light comes on as the stage opens, and flares for a moment as a cart seats
+        // The light comes on as the stage opens, and flares for a moment as the cart leaves
         float light = smooth(seconds / LIGHT_ON);
-        slotGlow = light;
         if (seat >= SEAT_CLICK_AT) {
             light *= 1f + 0.35f * (float) Math.exp(-(seat - SEAT_CLICK_AT) / 0.14f);
         }
 
-        // The chosen cart's shadow and the beam behind the carts, then the carts, then the dust and the slot's mouth
+        // The chosen cart's shadow and the beam behind the carts, then the carts, then the dust
         int nearest = Math.max(0, Math.min(current.slots.length - 1, Math.round(centre)));
         for (int pass = 0; pass < 2; pass++) {
             for (int i = 0; i < current.slots.length; i++) {
@@ -617,7 +620,6 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
             }
         }
         drawDust(seconds, light);
-        drawSlot();
     }
 
     private static float smooth(float t) {
@@ -642,20 +644,10 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         }
     }
 
-    /** A cart's height at a time into its seating, from the height it floated at: the drop, the push, the give. */
+    /** A cart's height at a time into its seating, from the height it had: down, faster as it goes, until it is gone. */
     private static float seatHeight(float seat, float from) {
-        if (seat < SEAT_DROP_END) {
-            // Down, faster as it goes, to just short of home
-            float t = seat / SEAT_DROP_END;
-            return from + (SLOT_Y + 0.20f - from) * t * t;
-        }
-        if (seat < SEAT_PUSH_END) {
-            float t = (seat - SEAT_DROP_END) / (SEAT_PUSH_END - SEAT_DROP_END);
-            return SLOT_Y + 0.20f * (1f - t) * (1f - t);
-        }
-        // The spring gives it back a little, and it settles
-        float t = (seat - SEAT_PUSH_END) / SEAT_SETTLE;
-        return SLOT_Y + 0.04f * (float) (Math.exp(-3.5f * t) * Math.sin(Math.PI * Math.min(t, 1f) * 1.5f));
+        float t = Math.min(1f, seat / SEAT_DROP_END);
+        return from + (GONE_Y - from) * t * t;
     }
 
     /**
@@ -665,9 +657,13 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
     private void pose(Slot slot, float offset, float chosenness, float seconds, float seat) {
         float x = offset * ROW_SPACING + Math.signum(offset == 0f ? 1f : offset) * (1f - slot.appear) * APPEAR_FROM;
         float floating = REST_Y + BOB_HEIGHT * (float) Math.sin(2 * Math.PI * seconds / BOB_SECONDS);
-        float y = SIDE_Y + ((seat < 0f ? floating : seatHeight(seat, floating)) - SIDE_Y) * chosenness;
+        float y = SIDE_Y + (floating - SIDE_Y) * chosenness;
+        if (seat >= 0f) {
+            // From wherever it is, even still sliding into the middle, all the way out of sight
+            y = seatHeight(seat, y);
+        }
         float scale = SIDE_SCALE + (1f - SIDE_SCALE) * chosenness;
-        // Leaning back a little while it floats, upright as it goes into the slot
+        // Leaning back a little while it floats, upright as it drops
         float tilt = 8f * chosenness * (seat < 0f ? 1f : 1f - smooth(seat / SEAT_TURN));
         float turn = slot.angle - SIDE_TURN_DEGREES * Math.max(-1f, Math.min(1f, offset));
         Matrix.setIdentityM(model, 0);
@@ -796,27 +792,6 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
         }
     }
 
-    /** The slot's mouth along the bottom edge, over the cart: a dark opening with a lighter lip above it. */
-    private void drawSlot() {
-        GLES20.glDisable(GLES20.GL_DEPTH_TEST);
-        GLES20.glUseProgram(flatProgram);
-        int position = GLES20.glGetAttribLocation(flatProgram, "aPosition");
-        int color = GLES20.glGetUniformLocation(flatProgram, "uColor");
-        // As wide as the cart and a little more, in the screen's own coordinates (-1..1)
-        float halfWidth = SLOT_HALF_WIDTH / (HALF_HEIGHT * aspect);
-        float top = -1f + SLOT_LIP;
-        GLES20.glEnableVertexAttribArray(position);
-        flatQuad(position, -halfWidth - 0.012f, -1f, halfWidth + 0.012f, top + 0.012f);
-        GLES20.glUniform4f(color, 0.30f, 0.32f, 0.37f, 1f);
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-        flatQuad(position, -halfWidth, -1f, halfWidth, top);
-        // The opening glows with the light inside it
-        GLES20.glUniform4f(color, 0.02f + 0.80f * slotGlow, 0.02f + 0.74f * slotGlow, 0.03f + 0.60f * slotGlow, 1f);
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-        GLES20.glDisableVertexAttribArray(position);
-        GLES20.glEnable(GLES20.GL_DEPTH_TEST);
-    }
-
     private void flatQuad(int position, float left, float bottom, float right, float top) {
         quad.position(0);
         quad.put(left).put(bottom).put(right).put(bottom).put(left).put(top).put(right).put(top);
@@ -865,7 +840,7 @@ final class CartStage extends GLSurfaceView implements GLSurfaceView.Renderer {
     private static final float CLICK_VOLUME = 0.30f;
 
     /**
-     * A cart seating in its slot, softly: a muted tick (a short breath of noise and a mid tone, eased in over a
+     * A cart going into the console, softly: a muted tick (a short breath of noise and a mid tone, eased in over a
      * millisecond so it has no hard edge) over a low knock of the plastic, then a fainter second tick as the latch
      * catches.
      */
