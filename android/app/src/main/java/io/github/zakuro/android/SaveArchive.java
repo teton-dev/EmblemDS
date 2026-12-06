@@ -103,6 +103,17 @@ final class SaveArchive {
         }
     }
 
+    /** Restores a picked backup: a ZIP (starts "PK") as a whole backup, anything else as one loose save slot. */
+    static void restore(File filesDir, String titleId, String displayName, InputStream in) throws IOException {
+        BufferedInputStream buffered = new BufferedInputStream(in);
+        buffered.mark(4);
+        byte[] head = new byte[4];
+        int got = buffered.readNBytes(head, 0, 4);
+        buffered.reset();
+        boolean zip = got == 4 && head[0] == 'P' && head[1] == 'K' && head[2] == 3 && head[3] == 4;
+        if (zip) restoreZip(filesDir, titleId, buffered); else restoreFile(filesDir, titleId, displayName, buffered);
+    }
+
     static void restoreZip(File filesDir, String titleId, InputStream in) throws IOException {
         Path parent = parent(filesDir, titleId);
         Path work = Files.createTempDirectory(parent, "save-stage-");
@@ -114,28 +125,81 @@ final class SaveArchive {
             List<CentralEntry> entries = centralDirectory(archive);
             Files.createDirectory(staged);
             extract(archive, staged, titleId, entries);
-            // Validation finishes before recovery or any change to the live save/backup.
-            recover(filesDir, titleId);
-            Path user = parent.resolve("user"), previous = parent.resolve("user.previous");
-            Path retired = null;
-            boolean movedOld = false;
-            try {
-                if (exists(previous)) {
-                    retired = parent.resolve("user.retired-" + UUID.randomUUID());
-                    Files.move(previous, retired);
-                }
-                if (exists(user)) { Files.move(user, previous); movedOld = true; }
-                Files.move(staged, user);
-            } catch (IOException failure) {
-                try {
-                    if (movedOld && !exists(user)) Files.move(previous, user);
-                    if (retired != null && !exists(previous)) Files.move(retired, previous);
-                } catch (IOException rollback) { failure.addSuppressed(rollback); }
-                throw failure;
-            }
-            // Commit succeeded. A cleanup failure leaves an extra backup, not a failed restore.
-            if (retired != null) cleanup(retired);
+            commit(filesDir, titleId, parent, staged);
         } finally { cleanup(work); }
+    }
+
+    // Swaps the validated staged tree in as the live save, keeping the old one as user.previous.
+    private static void commit(File filesDir, String titleId, Path parent, Path staged) throws IOException {
+        // Validation finishes before recovery or any change to the live save/backup.
+        recover(filesDir, titleId);
+        Path user = parent.resolve("user"), previous = parent.resolve("user.previous");
+        Path retired = null;
+        boolean movedOld = false;
+        try {
+            if (exists(previous)) {
+                retired = parent.resolve("user.retired-" + UUID.randomUUID());
+                Files.move(previous, retired);
+            }
+            if (exists(user)) { Files.move(user, previous); movedOld = true; }
+            Files.move(staged, user);
+        } catch (IOException failure) {
+            try {
+                if (movedOld && !exists(user)) Files.move(previous, user);
+                if (retired != null && !exists(previous)) Files.move(retired, previous);
+            } catch (IOException rollback) { failure.addSuppressed(rollback); }
+            throw failure;
+        }
+        // Commit succeeded. A cleanup failure leaves an extra backup, not a failed restore.
+        if (retired != null) cleanup(retired);
+    }
+
+    /**
+     * Best guess for a loose save file (e.g. Azahar's .bin): it replaces that one slot in the existing save data and
+     * leaves every other slot alone. The slot comes from the file name (Global, Chapter0, ...), or from the "PMOC"
+     * magic that starts Awakening's Global file. Needs an existing save folder for the game, which holds the
+     * .format files this can't make up.
+     */
+    static void restoreFile(File filesDir, String titleId, String displayName, InputStream in) throws IOException {
+        Path parent = parent(filesDir, titleId);
+        Path work = Files.createTempDirectory(parent, "save-stage-");
+        try {
+            Path loose = work.resolve("loose.bin"), staged = work.resolve("user");
+            try (FileOutputStream output = new FileOutputStream(loose.toFile())) {
+                copy(in, output, MAX_RAW_BYTES); output.getFD().sync();
+            }
+            if (Files.size(loose) == 0) throw new IOException("The chosen save file is empty.");
+            String slot = slotName(displayName, loose);
+            recover(filesDir, titleId);
+            Path user = parent.resolve("user"), slots = user.resolve("savedata").resolve(titleId);
+            if (!Files.isDirectory(slots, NOFOLLOW))
+                throw new IOException("No existing save folder for this game. Start the game once, or restore a full backup ZIP, then import "
+                        + slot + " again.");
+            copyTree(user, staged);
+            Files.copy(loose, staged.resolve("savedata").resolve(titleId).resolve(slot), StandardCopyOption.REPLACE_EXISTING);
+            commit(filesDir, titleId, parent, staged);
+        } finally { cleanup(work); }
+    }
+
+    private static final long MAX_RAW_BYTES = 16L * 1024 * 1024;
+
+    private static String slotName(String displayName, Path loose) throws IOException {
+        String name = displayName == null ? "" : displayName.replaceAll("(?i)\\.(bin|sav|dat)$", "");
+        if (name.equals("Global") || name.matches("Chapter[0-9]{1,2}")) return name;
+        byte[] head = new byte[4];
+        try (InputStream in = Files.newInputStream(loose)) { if (in.readNBytes(head, 0, 4) == 4 && new String(head, StandardCharsets.ISO_8859_1).equals("PMOC")) return "Global"; }
+        throw new IOException("Can't tell which save slot \"" + displayName + "\" is. Rename it to Global, Chapter0, Chapter1 ... (as in an exported backup's savedata folder), or import a full backup ZIP.");
+    }
+
+    // Plain copy of the live tree; symlinks are refused like everywhere else in this class.
+    private static void copyTree(Path from, Path to) throws IOException {
+        if (Files.isSymbolicLink(from)) throw new IOException("Symlink in saves");
+        if (Files.isDirectory(from, NOFOLLOW)) {
+            Files.createDirectory(to);
+            try (DirectoryStream<Path> children = Files.newDirectoryStream(from)) {
+                for (Path child : children) copyTree(child, to.resolve(child.getFileName().toString()));
+            }
+        } else { checkFile(from); Files.copy(from, to); }
     }
 
     // An import picked while the game runs is restored at the game's next start, before any save opens. The picked ZIP

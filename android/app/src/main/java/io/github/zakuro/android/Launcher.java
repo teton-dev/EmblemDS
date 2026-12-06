@@ -639,7 +639,7 @@ public final class Launcher extends Activity {
                                 }
                             } else try (java.io.InputStream input = context.getContentResolver().openInputStream(uri)) {
                                 if (input == null) throw new java.io.IOException("Cannot read the selected backup.");
-                                SaveArchive.restoreZip(context.getFilesDir(), id, input);
+                                SaveArchive.restore(context.getFilesDir(), id, ExaltSetup.displayName(context, uri), input);
                             }
                         }
                     }

@@ -468,7 +468,7 @@ public final class ExaltHome extends Activity {
                     SaveArchive.exportZip(files, saves, out);
                 } else try (java.io.InputStream in = app.getContentResolver().openInputStream(uri)) {
                     if (in == null) throw new java.io.IOException("Cannot read the chosen file.");
-                    SaveArchive.restoreZip(files, saves, in);
+                    SaveArchive.restore(files, saves, ExaltSetup.displayName(app, uri), in);
                 }
             }
             return request == EXPORT_SAVES ? "Saves exported." : "Saves restored. Your previous saves are kept as a recovery copy.";
