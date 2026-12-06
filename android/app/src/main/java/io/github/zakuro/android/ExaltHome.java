@@ -275,20 +275,36 @@ public final class ExaltHome extends Activity {
         return row.getCurrent();
     }
 
-    private boolean aPressedHere;
+    /** The view A went down on and whether B went down here: a release acts only on the press it ends. */
+    private View aPressedOn;
+    private boolean bPressedHere;
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) { aPressedOn = null; bPressedHere = false; }
+    }
 
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
         // A press that opened this page (the picker acts on key down) goes on here as key repeats and ends as a key up;
-        // only a key down that starts on this page may click, or the held button would click the focused Play.
+        // only a key down that starts on this page may click, and only the view it went down on (a refresh can replace
+        // the focused button while A is held), or the held button would click whatever is focused when it is released.
+        boolean first = e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0;
         if (e.getKeyCode() == KeyEvent.KEYCODE_BUTTON_A) {
-            if (e.getAction() == KeyEvent.ACTION_DOWN) { if (e.getRepeatCount() == 0) aPressedHere = true; }
+            if (first) aPressedOn = getCurrentFocus();
             else if (e.getAction() == KeyEvent.ACTION_UP) {
-                boolean click = aPressedHere; aPressedHere = false;
-                if (click && getCurrentFocus() != null) getCurrentFocus().performClick();
+                View pressed = aPressedOn; aPressedOn = null;
+                if (pressed != null && !e.isCanceled() && pressed == getCurrentFocus() && pressed.isAttachedToWindow()) pressed.performClick();
             }
             return true;
         }
-        if (e.getKeyCode() == KeyEvent.KEYCODE_BUTTON_B) { if (e.getAction() == KeyEvent.ACTION_UP && !busy) games(); return true; }
+        if (e.getKeyCode() == KeyEvent.KEYCODE_BUTTON_B) {
+            if (first) bPressedHere = true;
+            else if (e.getAction() == KeyEvent.ACTION_UP) {
+                boolean pressed = bPressedHere; bPressedHere = false;
+                if (pressed && !e.isCanceled() && !busy) games();
+            }
+            return true;
+        }
         return super.dispatchKeyEvent(e);
     }
 

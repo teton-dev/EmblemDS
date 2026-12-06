@@ -22,6 +22,8 @@ final class ImportPlan {
     interface Source {
         List<Entry> children(String id) throws IOException;
         SeekableByteChannel open(String id) throws IOException;
+        /** The document's bytes in order, for a reader that needs no seeking (a provider may serve a pipe, which open refuses). */
+        default java.io.InputStream read(String id) throws IOException { return java.nio.channels.Channels.newInputStream(open(id)); }
     }
     static final class Item {
         final Entry source;

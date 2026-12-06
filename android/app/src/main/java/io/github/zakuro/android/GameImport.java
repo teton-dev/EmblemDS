@@ -88,6 +88,11 @@ final class GameImport {
         public SeekableByteChannel open(String id) throws IOException {
             return openDocument(resolver, DocumentsContract.buildDocumentUriUsingTree(tree, id));
         }
+        @Override public InputStream read(String id) throws IOException {
+            InputStream in = resolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, id));
+            if (in == null) throw new IOException("Cannot open source document");
+            return in;
+        }
     }
     /** A picked ZIP, read in place (large deflated entries are inflated into the app's cache, one at a time). */
     static ZipSource openZip(android.content.Context context, Uri uri) throws IOException {

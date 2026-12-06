@@ -100,6 +100,7 @@ public final class GamePicker extends Activity implements DisplayManager.Display
     private TextView noteText;
     /** A move waiting to be confirmed: to the card (true) or to internal storage (false); null for none. */
     private Boolean confirmMove;
+    private boolean bPressedHere;
     /** The move's warning is shown (askMove measured), and whether it said the game is running (runMove rechecks). */
     private boolean moveReady, moveWarnedRunning;
     private boolean moving;
@@ -770,6 +771,11 @@ public final class GamePicker extends Activity implements DisplayManager.Display
 
     // --- choosing ---------------------------------------------------------------------------------
 
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) bPressedHere = false;
+    }
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         int code = event.getKeyCode();
@@ -790,7 +796,11 @@ public final class GamePicker extends Activity implements DisplayManager.Display
                 if (down && event.getRepeatCount() == 0) activate();
                 return true;
             case KeyEvent.KEYCODE_BUTTON_B:
-                if (!down) {
+                // a release acts only on a press that began in this window (not on one held across a window change)
+                if (down && event.getRepeatCount() == 0) bPressedHere = true;
+                else if (!down) {
+                    boolean pressed = bPressedHere; bPressedHere = false;
+                    if (!pressed || event.isCanceled()) return true;
                     if (confirmMove != null) { confirmMove = null; note = null; refill(); }
                     else if (!moving) finish();
                 }

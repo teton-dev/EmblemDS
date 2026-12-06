@@ -1,7 +1,6 @@
 package io.github.zakuro.android;
 
 import java.io.*;
-import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
@@ -266,7 +265,7 @@ final class SaveArchive {
             copyFrom(source, slots, target, 0, totals);
             if (totals[1] == 0) throw new IOException("The Azahar save folder holds no save files.");
             if (metadata.size > 4096) throw new IOException("Unexpected Azahar save metadata size: " + metadata.size);
-            try (InputStream in = Channels.newInputStream(source.open(metadata.id))) {
+            try (InputStream in = source.read(metadata.id)) {
                 byte[] format = Streams.readUpTo(in, 4097);
                 if (format.length == 0 || format.length > 4096) throw new IOException("Unexpected Azahar save metadata size: " + format.length);
                 Files.write(savedata.resolve(titleId + ".format"), format);
@@ -312,7 +311,7 @@ final class SaveArchive {
             Path to = target.resolve(kid.name);
             if (exists(to)) throw new IOException("The chosen folder lists \"" + kid.name + "\" twice.");
             if (kid.directory) { copyFrom(source, kid, to, depth + 1, totals); continue; }
-            try (InputStream in = Channels.newInputStream(source.open(kid.id)); OutputStream out = new FileOutputStream(to.toFile())) {
+            try (InputStream in = source.read(kid.id); OutputStream out = new FileOutputStream(to.toFile())) {
                 long size = copy(in, out, MAX_BYTES - totals[2]);
                 totals[2] += size;
                 if (size > 0) totals[1]++;
