@@ -817,44 +817,76 @@ public final class GamePicker extends Activity implements DisplayManager.Display
         start(id);
     }
 
-    /** The cart slots in, then the game starts (its own process ended first if it runs another game). */
+    /**
+     * The game starts loading at once: its own process ended first if it runs another game, the files checked, then
+     * the game's process started with its code loaded (GameWarmup), all while the cart turns and drops out of sight.
+     * The game opens once both are done.
+     */
     private void start(String id) {
         starting = true;
         EmblemGames.setCurrent(this, id);
-        boolean[] launched = {false};
-        Runnable go = () -> {
-            if (launched[0]) return;
-            launched[0] = true;
-            Context app = getApplicationContext();
-            new Thread(() -> {
-                try { endOtherGame(app, id); }
-                catch (java.io.IOException e) {
-                    Log.w(TAG, "Ending the game's process to start " + id, e);
-                    handler.post(() -> { starting = false; showNote(e.getMessage()); });
-                    return;
-                }
-                handler.post(() -> launchNow(id));
-            }, "emblem-start").start();
+        Intent[] prepared = {null};
+        boolean[] cartGone = {false}, opened = {false};
+        Runnable openWhenReady = () -> {
+            if (opened[0] || prepared[0] == null || !cartGone[0]) return;
+            opened[0] = true;
+            try { open(prepared[0]); }
+            catch (RuntimeException e) { Log.w(TAG, "Starting " + id, e); startFailed(id); }
         };
-        if (cartStage != null) cartStage.seat(go);
-        handler.postDelayed(go, SEAT_TIMEOUT_MS);
+        Runnable gone = () -> { cartGone[0] = true; openWhenReady.run(); };
+        Context app = getApplicationContext();
+        new Thread(() -> {
+            try { endOtherGame(app, id); }
+            catch (java.io.IOException e) {
+                Log.w(TAG, "Ending the game's process to start " + id, e);
+                handler.post(() -> { opened[0] = true; starting = false; if (cartStage != null) cartStage.unseat(); showNote(e.getMessage()); });
+                return;
+            }
+            Intent intent;
+            try { intent = prepare(app, id); }
+            catch (Exception e) {
+                Log.w(TAG, "Preparing " + id + " to start", e);
+                handler.post(() -> { opened[0] = true; startFailed(id); });
+                return;
+            }
+            // after endOtherGame, which would end a warmed process that holds no game yet
+            GameWarmup.start(app);
+            handler.post(() -> { prepared[0] = intent; openWhenReady.run(); });
+        }, "emblem-start").start();
+        if (cartStage != null) cartStage.seat(gone);
+        handler.postDelayed(gone, SEAT_TIMEOUT_MS);
     }
 
+    /** The auto-start's way in (no cart to watch): ready the game and open it on this thread. */
     private void launchNow(String id) {
-        // also the auto-start's way in; on this thread, as it is a few file checks unless a setup or move was cut short
-        GameImport.recoverBeforeLaunch(this, id);
-        try {
-            EmblemGames.setCurrent(this, id);
-            GameLaunch.start(this, GameLaunch.intent(this, id));
-            releaseArt();
-            finish();
-        } catch (Exception e) {
-            if (GameStorage.place(this, id) == GameStorage.Place.CARD_MISSING) { starting = false; game = Math.max(0, ids.indexOf(id)); refill(); showGame(); return; }
-            EmblemGames.setLaunchFailed(this, id, true);
-            starting = false;
-            startActivity(new Intent(this, ExaltHome.class).putExtra(ExaltHome.EXTRA_GAME, id));
-            finish();
-        }
+        try { open(prepare(this, id)); }
+        catch (Exception e) { Log.w(TAG, "Starting " + id, e); startFailed(id); }
+    }
+
+    /**
+     * Readies a game to open: a setup or move that was cut short is settled, then its files are checked and its
+     * Intent made. A few file checks, so any thread.
+     */
+    private static Intent prepare(Context c, String id) throws Exception {
+        GameImport.recoverBeforeLaunch(c, id);
+        EmblemGames.setCurrent(c, id);
+        return GameLaunch.intent(c, id);
+    }
+
+    private void open(Intent game) {
+        GameLaunch.start(this, game);
+        releaseArt();
+        finish();
+    }
+
+    /** The game could not be readied: its card is out (the picker says so), else its page opens to fix its files. */
+    private void startFailed(String id) {
+        starting = false;
+        if (cartStage != null) cartStage.unseat();
+        if (GameStorage.place(this, id) == GameStorage.Place.CARD_MISSING) { game = Math.max(0, ids.indexOf(id)); refill(); showGame(); return; }
+        EmblemGames.setLaunchFailed(this, id, true);
+        startActivity(new Intent(this, ExaltHome.class).putExtra(ExaltHome.EXTRA_GAME, id));
+        finish();
     }
 
     // --- the game's process -----------------------------------------------------------------------

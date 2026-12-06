@@ -25,6 +25,7 @@
             <intent-filter><action android:name="android.content.action.DOCUMENTS_PROVIDER" /></intent-filter>
         </provider>
         <receiver android:name="io.github.zakuro.android.DebugSettings" android:exported="true" android:permission="android.permission.DUMP" />
+        <service android:name="io.github.zakuro.android.GameWarmup" android:exported="false" android:process=":game" />
         <activity android:name="io.github.zakuro.android.Game" android:exported="false" android:launchMode="singleTask" android:process=":game" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density" >
             <meta-data android:name="android.app.lib_name" android:value="zakuro_android" />
         </activity>
