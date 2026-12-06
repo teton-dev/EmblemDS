@@ -81,9 +81,14 @@ impl Pack {
         if !dir.is_dir() {
             return None;
         }
+        let started = std::time::Instant::now();
         let mut files = Vec::new();
-        let mut scanned = HashSet::from_iter(dir.canonicalize().ok());
-        scan(dir, 0, &mut list_all(dir), &mut scanned, &mut files);
+        let real = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let mut scanned = HashSet::from([real.clone()]);
+        let mut listings = list_all(dir);
+        let (listed, folders) = (started.elapsed(), listings.len());
+        scan(dir, &real, 0, &mut listings, &mut scanned, &mut files);
+        log::info!("texture pack: {folders} folders listed in {listed:?}, followed in {:?}", started.elapsed() - listed);
         // the pack.json at the top, or for a pack put in with the folders
         // around it, such as its title id's, the one nearest the top
         let top = dir.join("pack.json");
@@ -438,10 +443,10 @@ fn without_comments(text: &str) -> String {
     out
 }
 
-/// one folder's entries: upper-cased name, path, and whether it is a folder. The kind comes with the listing: a stat of
+/// one folder's entries: upper-cased name, path, whether it is a folder, and whether it is a link. The kind comes with the listing: a stat of
 /// every picture is slow where a pack is kept (a microSD card's folder), and this runs while the game starts. Only a
 /// link needs a stat, to see what it points to.
-type Listing = Vec<(String, PathBuf, bool)>;
+type Listing = Vec<(String, PathBuf, bool, bool)>;
 
 fn list(dir: &Path) -> Option<Listing> {
     let mut entries: Listing = std::fs::read_dir(dir)
@@ -449,12 +454,12 @@ fn list(dir: &Path) -> Option<Listing> {
         .filter_map(Result::ok)
         .map(|entry| {
             let path = entry.path();
-            let is_dir = match entry.file_type() {
-                Ok(kind) if kind.is_symlink() => path.is_dir(),
-                Ok(kind) => kind.is_dir(),
-                Err(_) => path.is_dir(),
+            let (is_dir, is_link) = match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => (path.is_dir(), true),
+                Ok(kind) => (kind.is_dir(), false),
+                Err(_) => (path.is_dir(), path.is_symlink()),
             };
-            (entry.file_name().to_string_lossy().to_uppercase(), path, is_dir)
+            (entry.file_name().to_string_lossy().to_uppercase(), path, is_dir, is_link)
         })
         .collect();
     entries.sort();
@@ -490,7 +495,7 @@ fn list_all(dir: &Path) -> HashMap<PathBuf, Listing> {
         level = Vec::new();
         for (folder, listing) in done.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
             // a folder that is a link is not followed here
-            level.extend(listing.iter().filter(|(_, path, is_dir)| *is_dir && !path.is_symlink()).map(|(_, path, _)| path.clone()));
+            level.extend(listing.iter().filter(|(_, _, is_dir, is_link)| *is_dir && !is_link).map(|(_, path, _, _)| path.clone()));
             listings.insert(folder, listing);
         }
     }
@@ -500,17 +505,19 @@ fn list_all(dir: &Path) -> HashMap<PathBuf, Listing> {
 /// every file under dir, each folder's entries in the order Windows lists
 /// them, which decides between pictures of the same hash as in Citra. links
 /// are followed, to a folder not scanned already. listings: the folders
-/// already listed (list_all), the others are listed here.
-fn scan(dir: &Path, depth: u32, listings: &mut HashMap<PathBuf, Listing>, scanned: &mut HashSet<PathBuf>, files: &mut Vec<PathBuf>) {
+/// already listed (list_all), the others are listed here. real: dir's own
+/// path with its links resolved; a folder reached without a link has its
+/// real path from its parent's, which saves asking the storage for it.
+fn scan(dir: &Path, real: &Path, depth: u32, listings: &mut HashMap<PathBuf, Listing>, scanned: &mut HashSet<PathBuf>, files: &mut Vec<PathBuf>) {
     let Some(entries) = listings.remove(dir).or_else(|| list(dir)) else { return };
-    for (_, path, is_dir) in entries {
-        if is_dir {
-            let new = path.canonicalize().is_ok_and(|real| scanned.insert(real));
-            if new && depth < 64 {
-                scan(&path, depth + 1, listings, scanned, files);
-            }
-        } else {
+    for (_, path, is_dir, is_link) in entries {
+        if !is_dir {
             files.push(path);
+            continue;
+        }
+        let real_path = if is_link { path.canonicalize().ok() } else { path.file_name().map(|own| real.join(own)) };
+        if real_path.as_ref().is_some_and(|real_path| scanned.insert(real_path.clone())) && depth < 64 {
+            scan(&path, real_path.as_deref().unwrap_or(&path), depth + 1, listings, scanned, files);
         }
     }
 }
