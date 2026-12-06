@@ -108,10 +108,9 @@ final class SaveArchive {
     static void restore(File filesDir, String titleId, String displayName, InputStream in) throws IOException {
         BufferedInputStream buffered = new BufferedInputStream(in);
         buffered.mark(4);
-        byte[] head = new byte[4];
-        int got = buffered.readNBytes(head, 0, 4);
+        byte[] head = readUpTo(buffered, 4);
         buffered.reset();
-        boolean zip = got == 4 && head[0] == 'P' && head[1] == 'K' && head[2] == 3 && head[3] == 4;
+        boolean zip = head.length == 4 && head[0] == 'P' && head[1] == 'K' && head[2] == 3 && head[3] == 4;
         if (zip) restoreZip(filesDir, titleId, buffered); else restoreFile(filesDir, titleId, displayName, buffered);
     }
 
@@ -232,7 +231,9 @@ final class SaveArchive {
             if (totals[1] == 0) throw new IOException("The Azahar save folder holds no save files.");
             if (metadata.size > 4096) throw new IOException("Unexpected Azahar save metadata size: " + metadata.size);
             try (InputStream in = Channels.newInputStream(source.open(metadata.id))) {
-                Files.write(savedata.resolve(titleId + ".format"), in.readNBytes(4097));
+                byte[] format = readUpTo(in, 4097);
+                if (format.length == 0 || format.length > 4096) throw new IOException("Unexpected Azahar save metadata size: " + format.length);
+                Files.write(savedata.resolve(titleId + ".format"), format);
             }
             commit(filesDir, titleId, parent, staged);
         } finally { cleanup(work); }
@@ -260,10 +261,19 @@ final class SaveArchive {
     private static String slotName(String displayName, Path loose) throws IOException {
         String name = displayName == null ? "" : displayName.replaceAll("(?i)\\.(bin|sav|dat)$", "");
         if (name.equals("Global") || name.matches("Chapter[0-9]{1,2}")) return name;
-        byte[] head = new byte[4];
-        try (InputStream in = Files.newInputStream(loose)) { if (in.readNBytes(head, 0, 4) == 4 && new String(head, StandardCharsets.ISO_8859_1).equals("PMOC")) return "Global"; }
+        try (InputStream in = Files.newInputStream(loose)) {
+            if (new String(readUpTo(in, 4), StandardCharsets.ISO_8859_1).equals("PMOC")) return "Global";
+        }
         // Nothing in the name or header says which slot it is; Chapter0 is the game's main save.
         return "Chapter0";
+    }
+
+    // InputStream.readNBytes needs API 33; the app supports API 30.
+    private static byte[] readUpTo(InputStream in, int max) throws IOException {
+        byte[] buffer = new byte[max];
+        int total = 0, n;
+        while (total < max && (n = in.read(buffer, total, max - total)) > 0) total += n;
+        return Arrays.copyOf(buffer, total);
     }
 
     // Plain copy of the live tree; symlinks are refused like everywhere else in this class.
