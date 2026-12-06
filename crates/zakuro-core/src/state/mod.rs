@@ -361,8 +361,9 @@ impl System {
             // saved changed functions there, which the interpreter has to run. its cheats write
             // the same words again and change nothing, so they would never ask for this check
             if library.checks_itself() {
+                let started = std::time::Instant::now();
                 let stale = library.check(&mut self.memory);
-                log::info!("the state's code checked, {stale} functions run in the interpreter");
+                log::info!("the state's code checked in {:.1} ms, {stale} functions run in the interpreter", started.elapsed().as_secs_f64() * 1000.0);
             }
             for module in &self.cro.modules {
                 library.place(&module.name, module.base, &mut self.memory);
