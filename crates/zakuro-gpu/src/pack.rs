@@ -83,7 +83,7 @@ impl Pack {
         }
         let mut files = Vec::new();
         let mut scanned = HashSet::from_iter(dir.canonicalize().ok());
-        scan(dir, 0, &mut scanned, &mut files);
+        scan(dir, 0, &mut list_all(dir), &mut scanned, &mut files);
         // the pack.json at the top, or for a pack put in with the folders
         // around it, such as its title id's, the one nearest the top
         let top = dir.join("pack.json");
@@ -438,15 +438,14 @@ fn without_comments(text: &str) -> String {
     out
 }
 
-/// every file under dir, each folder's entries in the order Windows lists
-/// them, which decides between pictures of the same hash as in Citra. links
-/// are followed, to a folder not scanned already.
-fn scan(dir: &Path, depth: u32, scanned: &mut HashSet<PathBuf>, files: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    // the kind of each entry comes with the listing: a stat of every picture is slow where the pack is kept (a microSD
-    // card's folder takes about 10 ms each), and this runs while the game starts. Only a link needs a stat, to see
-    // what it points to.
-    let mut entries: Vec<(String, PathBuf, bool)> = entries
+/// one folder's entries: upper-cased name, path, and whether it is a folder. The kind comes with the listing: a stat of
+/// every picture is slow where a pack is kept (a microSD card's folder), and this runs while the game starts. Only a
+/// link needs a stat, to see what it points to.
+type Listing = Vec<(String, PathBuf, bool)>;
+
+fn list(dir: &Path) -> Option<Listing> {
+    let mut entries: Listing = std::fs::read_dir(dir)
+        .ok()?
         .filter_map(Result::ok)
         .map(|entry| {
             let path = entry.path();
@@ -459,11 +458,56 @@ fn scan(dir: &Path, depth: u32, scanned: &mut HashSet<PathBuf>, files: &mut Vec<
         })
         .collect();
     entries.sort();
+    Some(entries)
+}
+
+/// how many folders are listed at once: a folder on a microSD card takes tens of milliseconds to list, which is waiting
+/// on the card, not work, so listing them side by side makes a pack of a hundred folders start in a fraction of the time.
+const LIST_THREADS: usize = 8;
+
+/// the listing of every real folder under dir, taken a level at a time with the folders of a level listed side by
+/// side. Links are left for scan to list when it follows them (it decides which are new).
+fn list_all(dir: &Path) -> HashMap<PathBuf, Listing> {
+    let mut listings: HashMap<PathBuf, Listing> = HashMap::new();
+    let mut level = vec![dir.to_path_buf()];
+    for _ in 0..64 {
+        if level.is_empty() {
+            break;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let done: Mutex<Vec<(PathBuf, Listing)>> = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..LIST_THREADS.min(level.len()) {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(folder) = level.get(i) else { break };
+                    if let Some(listing) = list(folder) {
+                        done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((folder.clone(), listing));
+                    }
+                });
+            }
+        });
+        level = Vec::new();
+        for (folder, listing) in done.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            // a folder that is a link is not followed here
+            level.extend(listing.iter().filter(|(_, path, is_dir)| *is_dir && !path.is_symlink()).map(|(_, path, _)| path.clone()));
+            listings.insert(folder, listing);
+        }
+    }
+    listings
+}
+
+/// every file under dir, each folder's entries in the order Windows lists
+/// them, which decides between pictures of the same hash as in Citra. links
+/// are followed, to a folder not scanned already. listings: the folders
+/// already listed (list_all), the others are listed here.
+fn scan(dir: &Path, depth: u32, listings: &mut HashMap<PathBuf, Listing>, scanned: &mut HashSet<PathBuf>, files: &mut Vec<PathBuf>) {
+    let Some(entries) = listings.remove(dir).or_else(|| list(dir)) else { return };
     for (_, path, is_dir) in entries {
         if is_dir {
             let new = path.canonicalize().is_ok_and(|real| scanned.insert(real));
             if new && depth < 64 {
-                scan(&path, depth + 1, scanned, files);
+                scan(&path, depth + 1, listings, scanned, files);
             }
         } else {
             files.push(path);
