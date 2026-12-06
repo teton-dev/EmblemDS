@@ -301,12 +301,18 @@ mod tests {
         let found = tones(id, "rev0");
         assert_eq!((found.len(), found[0].0.as_str(), found[0].1.input, found[0].1.output, found[0].1.size), (1, "No glow", 0x1800_0000, 0x1800_0000, 0x6_4000));
         // the copy's line width carries the glow's strength through the swirls, up to the
-        // whole copy, 0x6400 units of 16 bytes: the cave's 0x6400 / 255^2 and its clamp
+        // whole copy, 0x6400 units of 16 bytes: the cave's 0x6400 / (255^2 * 128^2), so a
+        // battle's glow weight of 0x80, squared, gives the whole copy, and its clamp
         assert!(found[0].1.faded);
-        let units = plain.lines.iter().find(|line| line.starts_with("005271B0")).unwrap();
+        let units = plain.lines.iter().find(|line| line.starts_with("005271C4")).unwrap();
         let units = f32::from_bits(u32::from_str_radix(&units[9..], 16).unwrap());
-        assert!((units * 255.0 * 255.0 - 0x6400 as f32).abs() < 0.5, "{units}");
-        assert!(plain.lines.contains(&"00527158 83A01B19".to_owned()), "movhi r1, #0x6400");
+        assert!((units * 255.0 * 255.0 * 128.0 * 128.0 - 0x6400 as f32).abs() < 0.5, "{units}");
+        assert!(plain.lines.contains(&"0052716C 83A01B19".to_owned()), "movhi r1, #0x6400");
+        // the strength taken by the scene's own glow weight squared: ldrb r1, [r12, #0x10];
+        // mul r2, r1, r1, a village's 0x40 a quarter of a battle's 0x80
+        assert!(plain.lines.contains(&"00527144 E5DC1010".to_owned()) && plain.lines.contains(&"00527148 E0020191".to_owned()));
+        // the cave stays clear of Combat 60 fps's at 0x527200
+        assert!(plain.lines.iter().filter(|line| line.starts_with("00527")).all(|line| u32::from_str_radix(&line[..8], 16).unwrap() < 0x0052_7200));
     }
 
     #[test]

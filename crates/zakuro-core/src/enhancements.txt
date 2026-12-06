@@ -267,7 +267,7 @@ Combat 60 fps (original speed) | rev0 | Awakening-Port | As Combat 60 fps (faste
 002FB67C 3F000000
 
 = 00040000001B4000 Fire Emblem Echoes: Shadows of Valentia (USA)
-No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its battles' 3D, a haze meant for the console's small screen, on every frame, the swirls into and out of a battle and a special attack's flash too. Its pass shrinks the scene three times and blurs it, which on this hardware means reading the picture back from the GPU several times a frame. In its place the GPU lays a light bloom of its own over the scene, after the 3D and before the battle's 2D, softer than the game's, and through the swirls into and out of a battle only as much of it as the game's own glow would lay, which keeps the map turning into the battle from flaring. The swirls and the trail a special attack leaves still draw with the game's own pass, its glow taken out of the picture
+No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its battles' 3D, a haze meant for the console's small screen, on every frame, the swirls into and out of a battle and a special attack's flash too. Its pass shrinks the scene three times and blurs it, which on this hardware means reading the picture back from the GPU several times a frame. In its place the GPU lays a light bloom of its own over the scene, after the 3D and before the battle's 2D, softer than the game's, and through the swirls into and out of a battle only as much of it as the game's own glow would lay, which keeps the map turning into the battle from flaring. Outside battles, in villages and the like, the game sets its glow lighter, and the GPU's bloom follows it, so the 3D there is not washed out. The swirls and the trail a special attack leaves still draw with the game's own pass, its glow taken out of the picture
 # the code at 0x527100 (the zeros after the text), its source; assembled with the NDK's clang
 # (--target=armv6k-none-eabi -mfloat-abi=hard -mfpu=vfpv2) and ld.lld -Ttext=0x527100, the
 # game's functions by --defsym:
@@ -290,7 +290,12 @@ No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its ba
 #           vcvt.f32.u32 s1, s1        @ last and what is laid over it builds up
 #           vmul.f32 s0, s0, s1
 #           vmul.f32 s0, s0, s1
-#           vldr s1, units             @ 0x6400 / 255^2
+#           ldrb r1, [r12, #0x10]      @ the first blur's weight (0x19B0C8), 0x80 in a battle,
+#           mul r2, r1, r1             @ 0x40 in a village: what the glow is set to in the scene,
+#           vmov s1, r2                @ squared, as the tone at that share of the battle's
+#           vcvt.f32.u32 s1, s1        @ matches the game's glow in a village; without it the
+#           vmul.f32 s0, s0, s1        @ battle's whole tone washed the village out
+#           vldr s1, units             @ 0x6400 / (255^2 * 128^2)
 #           vmul.f32 s0, s0, s1
 #           vcvt.u32.f32 s0, s0
 #           vmov r1, s0                @ the line width in 16-byte units, 1 to 0x6400
@@ -317,7 +322,7 @@ No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its ba
 #           bxeq lr                    @ no effect: the pass is left out
 #           push {r4-r11, lr}          @ the pass's own first instruction, then the pass
 #           b 0x19AF34
-#   units:  .float 0.393695
+#   units:  .float 0.0000240292
 # the copy of the scene onto itself marks where the GPU lays its bloom, and how much of it:
 # the swirl into a battle first turns the map, drawn bright already, which the game's glow
 # all but leaves alone (its strength eases up from 0, then the trail of the map covers two
@@ -325,6 +330,12 @@ No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its ba
 # battle save (desktop, 1x): the swirl's mean brightness within 5 levels of the game's glow
 # where the full bloom took it 35-43 above; the battle's coming in and going out a little
 # darker than the game's (70-83 against 90-94, about 0.2 s each).
+# outside battles the same pass draws the glow of a village's 3D (slot 1 of the Duo, Ram Village,
+# 4x, top screen mean): the scene 112, the game's glow 121, the battle's whole tone 152, which
+# washed the village out (the 0xA byte is set there too, so the whole strength was taken). the
+# glow's first blur draws with the 0x10 byte times the strength (0x19B0C8): 0x80 in a battle,
+# 0x40 there. the tone at 0.25 of the way gives 124 (0.5: 135), so the strength is taken by the
+# byte's share of 0x80, squared; a battle's 0x80 leaves it as it was.
 # the pass's composite (0x19A918) adds the glow, its texture 1, as tex1.a * k + tex1.a (combiner stage 0, k its
 # state's +0x12) times tex1 onto the scene (stage 1): stage 0 multiplies by k = 0 instead,
 # which leaves the scene, then the colour matrix and the trail as the game draws them. the radial
@@ -335,7 +346,7 @@ No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its ba
 0052710C EBEFB15C
 00527110 EBEF9096
 00527114 E1A03000
-00527118 E59FC094
+00527118 E59FC0A8
 0052711C ED9C0A03
 00527120 E5DC100A
 00527124 E5DC2009
@@ -346,35 +357,40 @@ No glow | rev0 | Awakening-Port | Leaves out the bloom the game lays over its ba
 00527138 EEF80A60
 0052713C EE200A20
 00527140 EE200A20
-00527144 EDDF0A19
-00527148 EE200A20
-0052714C EEBC0AC0
-00527150 EE101A10
-00527154 E3510B19
-00527158 83A01B19
-0052715C E3510000
-00527160 03A01001
-00527164 E1A01201
-00527168 E3A02919
-0052716C E58D1000
-00527170 E58D2008
-00527174 E3A02000
-00527178 E58D2004
-0052717C EBFF0F96
-00527180 E1A00004
-00527184 E28DD010
-00527188 E8BD4010
-0052718C E59FC020
-00527190 E5DC1009
-00527194 E5DC200A
-00527198 E1811002
-0052719C E5DC2014
-005271A0 E1911002
-005271A4 012FFF1E
-005271A8 E92D4FF0
-005271AC EAF1CF60
-005271B0 3EC99264
-005271B4 005F0D9C
+00527144 E5DC1010
+00527148 E0020191
+0052714C EE002A90
+00527150 EEF80A60
+00527154 EE200A20
+00527158 EDDF0A19
+0052715C EE200A20
+00527160 EEBC0AC0
+00527164 EE101A10
+00527168 E3510B19
+0052716C 83A01B19
+00527170 E3510000
+00527174 03A01001
+00527178 E1A01201
+0052717C E3A02919
+00527180 E58D1000
+00527184 E58D2008
+00527188 E3A02000
+0052718C E58D2004
+00527190 EBFF0F91
+00527194 E1A00004
+00527198 E28DD010
+0052719C E8BD4010
+005271A0 E59FC020
+005271A4 E5DC1009
+005271A8 E5DC200A
+005271AC E1811002
+005271B0 E5DC2014
+005271B4 E1911002
+005271B8 012FFF1E
+005271BC E92D4FF0
+005271C0 EAF1CF5B
+005271C4 37C99250
+005271C8 005F0D9C
 0019A998 E3A01000
 0019A9F4 E3A01001
 0019ADF8 E3A01000
