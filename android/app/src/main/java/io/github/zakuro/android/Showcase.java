@@ -66,7 +66,7 @@ final class Showcase extends FrameLayout {
         strip.setGravity(Gravity.CENTER_VERTICAL);
         strip.setBackground(Glass.panel(c, Glass.CHIP_RADIUS + 4));
         strip.setPadding(dp(18), dp(8), dp(18), dp(8));
-        brand = Glass.heading(c, "EmblemDS");
+        brand = Glass.brand(c);
         strip.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
         clock = Glass.text(c, "", 15, Glass.INK, true);
         strip.addView(clock);

@@ -115,6 +115,18 @@ final class Glass {
         return t;
     }
 
+    /** The app's name as a heading, followed by its version, smaller and muted ("EMBLEMDS  v1.1.0"). */
+    static TextView brand(Context c) {
+        TextView t = heading(c, "EmblemDS");
+        String name = t.getText().toString(), version = "  v" + ExaltUpdater.currentVersion(c);
+        android.text.SpannableString s = new android.text.SpannableString(name + version);
+        int end = s.length();
+        s.setSpan(new android.text.style.ForegroundColorSpan(MUTED), name.length(), end, 0);
+        s.setSpan(new android.text.style.StyleSpan(Typeface.NORMAL), name.length(), end, 0);
+        t.setText(s);
+        return t;
+    }
+
     static TextView text(Context c, String text, float sp, int color, boolean bold) {
         TextView t = new TextView(c);
         t.setText(text);

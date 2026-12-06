@@ -80,7 +80,7 @@ public final class ExaltHome extends Activity {
         pane.setPadding(dp(28), dp(22), dp(28), dp(20));
         page.addView(pane, new LinearLayout.LayoutParams(dp(520), -2));
 
-        TextView brand = Glass.heading(this, "EmblemDS");
+        TextView brand = Glass.brand(this);
         brand.setGravity(Gravity.CENTER);
         pane.addView(brand);
         heading = Glass.text(this, "", 26, Glass.INK, true);
