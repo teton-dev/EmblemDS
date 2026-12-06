@@ -875,7 +875,8 @@ public final class GamePicker extends Activity implements DisplayManager.Display
 
     private void open(Intent game) {
         GameLaunch.start(this, game);
-        releaseArt();
+        // the art goes in onDestroy, once the fade to the game is over: let go of it here and the fade starts from a
+        // bare navy window
         finish();
     }
 
