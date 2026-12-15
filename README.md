@@ -1,3 +1,5 @@
+**EmblemDS is now [3comp](https://github.com/teton-dev/3comp).** Already have EmblemDS? Use Check for updates in the in-game menu, or install 3comp over it. Don't uninstall first. New releases are published on 3comp.
+
 ![](docs/screenshots/emblemds-banner.png "EmblemDS")
 
 **Fire Emblem Awakening, Shadows of Valentia and Fates, rebuilt to run natively on dual-screen Android handhelds.**
